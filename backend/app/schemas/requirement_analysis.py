@@ -34,20 +34,28 @@ SUPPORTED_COMPONENTS_LIST: List[SupportedComponent] = [
     "Output",
 ]
 
+# Supported / Registered External Tools in AgentForge AI
+REGISTERED_TOOLS: List[str] = [
+    "web_search",
+    "python_interpreter",
+    "http_request",
+    "custom",
+]
+
 
 class TaskDecompositionItem(BaseModel):
     """An ordered, executable task decomposed from requirements."""
 
     task_id: str = Field(..., description="Unique task identifier, e.g. T1, T2")
-    task_name: str = Field(..., description="Concise human-readable task name")
+    task_name: Optional[str] = Field(default="", description="Concise human-readable task name")
     description: str = Field(default="", description="Detailed explanation of what the task performs")
     task_description: str = Field(default="", description="Alias for description for backward/forward compatibility")
-    component: SupportedComponent = Field(..., description="Required canonical workflow component")
-    component_type: Optional[SupportedComponent] = Field(
+    component: str = Field(..., description="Required canonical workflow component")
+    component_type: Optional[str] = Field(
         default=None,
         description="Alias for component matching Member 2 task decomposition specification"
     )
-    required_component: Optional[SupportedComponent] = Field(
+    required_component: Optional[str] = Field(
         default=None,
         description="Alias for component for contract compatibility"
     )
@@ -57,7 +65,7 @@ class TaskDecompositionItem(BaseModel):
         default_factory=list,
         description="List of prerequisite task IDs that must complete before this task executes"
     )
-    execution_order: int = Field(..., ge=1, description="1-based topological execution sequence order")
+    execution_order: int = Field(default=1, ge=1, description="1-based topological execution sequence order")
     component_config_hints: Optional[Dict[str, Any]] = Field(
         default_factory=dict,
         description="Configuration parameters and hints for Member 3's node configuration"
@@ -65,6 +73,10 @@ class TaskDecompositionItem(BaseModel):
 
     @model_validator(mode="after")
     def sync_aliases(self):
+        # Fallback task_name if empty
+        if not self.task_name:
+            self.task_name = f"Task {self.task_id}"
+
         # Sync description and task_description
         if not self.description and self.task_description:
             self.description = self.task_description
@@ -171,9 +183,21 @@ class ExecutionPlanResponse(BaseModel):
     """Structured execution plan output, ready for handoff to Member 3 (Workflow Generation)."""
 
     project_objective: str = Field(..., description="Understood high-level objective of the agent")
-    status: Literal["ready", "needs_clarification"] = Field(
+    status: Literal["ready", "needs_clarification", "invalid", "error"] = Field(
         default="ready",
-        description="Status of planning: ready for workflow generation or needs user clarification"
+        description="Status of planning: ready for workflow generation, needs user clarification, or invalid"
+    )
+    is_valid: bool = Field(
+        default=True,
+        description="Whether the workflow plan passed strict structural and contract validations"
+    )
+    validation_errors: List[str] = Field(
+        default_factory=list,
+        description="List of critical validation errors preventing plan readiness"
+    )
+    corrective_actions: List[str] = Field(
+        default_factory=list,
+        description="List of actionable corrective recommendations to resolve validation errors"
     )
     requirements: RequirementsBreakdown = Field(
         default_factory=RequirementsBreakdown,
@@ -187,11 +211,11 @@ class ExecutionPlanResponse(BaseModel):
         default=None,
         description="Alias for tasks for Member 3 / Member 5 execution plan format"
     )
-    required_components: List[SupportedComponent] = Field(
+    required_components: List[str] = Field(
         default_factory=list,
         description="Deduplicated list of required canonical components"
     )
-    components: Optional[List[SupportedComponent]] = Field(
+    components: Optional[List[str]] = Field(
         default=None,
         description="Alias for required_components"
     )

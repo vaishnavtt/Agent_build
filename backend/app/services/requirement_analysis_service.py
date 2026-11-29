@@ -11,7 +11,7 @@ Implements:
 Connected via LangGraph StateGraph with conditional routing for clarification.
 """
 
-from typing import List, Dict, Any, Optional, TypedDict
+from typing import List, Dict, Any, Optional, TypedDict, Tuple, Set
 import json
 import logging
 import re
@@ -20,6 +20,7 @@ from langgraph.graph import StateGraph, START, END
 from app.schemas.requirement_analysis import (
     SupportedComponent,
     SUPPORTED_COMPONENTS_LIST,
+    REGISTERED_TOOLS,
     TaskDecompositionItem,
     RequirementsBreakdown,
     AcceptanceCriterion,
@@ -28,10 +29,25 @@ from app.schemas.requirement_analysis import (
     ClarificationQuestion,
     ExecutionPlanResponse,
 )
-from app.core.gemini_client import call_gemini_json
+from app.core.gemini_client import (
+    call_gemini_json,
+    call_gemini_json_with_provenance,
+    call_gemini_with_provenance,
+)
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+# Canonical component port definitions matching shared/node_definitions.json
+CANONICAL_PORTS: Dict[str, Dict[str, List[str]]] = {
+    "Input": {"inputs": [], "outputs": ["output"]},
+    "Document Reader": {"inputs": ["filePath"], "outputs": ["content", "metadata"]},
+    "LLM": {"inputs": ["prompt", "context"], "outputs": ["response", "tokens"]},
+    "Tool": {"inputs": ["params"], "outputs": ["result", "error"]},
+    "Condition": {"inputs": ["input"], "outputs": ["true", "false"]},
+    "Human Approval": {"inputs": ["payload"], "outputs": ["approved", "rejected"]},
+    "Output": {"inputs": ["input"], "outputs": []},
+}
 
 
 # ---------------------------------------------------------------------------
@@ -59,9 +75,11 @@ class RequirementAnalysisState(TypedDict, total=False):
 
     # Validation state
     is_valid: bool
-    status: str  # "ready" | "needs_clarification"
+    status: str  # "ready" | "needs_clarification" | "invalid" | "error"
     clarification_questions: List[Dict[str, Any]]
     validation_notes: List[str]
+    validation_errors: List[str]
+    corrective_actions: List[str]
 
     # Extended synthesis state
     acceptance_criteria: List[Dict[str, Any]]
@@ -964,7 +982,7 @@ def _heuristic_task_decomposition(
             "expected_output": "External sync response status",
             "dependencies": [prev_id],
             "execution_order": order,
-            "component_config_hints": {"toolAction": "sync_record"}
+            "component_config_hints": {"toolAction": "sync_record", "toolName": "http_request"}
         })
         prev_id = t_tool_id
         order += 1
@@ -1138,17 +1156,289 @@ Respond with JSON:
   ]
 }}
 """
-    gemini_data = call_gemini_json(prompt=prompt, temperature=0.2)
-    raw_tasks = []
-    if gemini_data and isinstance(gemini_data, dict) and "tasks" in gemini_data:
-        raw_tasks = gemini_data.get("tasks", [])
+    # Allow override from context or state (for testing and direct plan execution)
+    if state.get("tasks"):
+        raw_tasks = state.get("tasks")
+    elif state.get("context", {}).get("tasks"):
+        raw_tasks = state["context"]["tasks"]
+    else:
+        gemini_data = call_gemini_json(prompt=prompt, temperature=0.2)
+        raw_tasks = []
+        if gemini_data and isinstance(gemini_data, dict) and "tasks" in gemini_data:
+            raw_tasks = gemini_data.get("tasks", [])
 
-    if not raw_tasks or not isinstance(raw_tasks, list) or len(raw_tasks) < 2:
-        raw_tasks = _heuristic_task_decomposition(objective, requirements, description)
+        if not raw_tasks or not isinstance(raw_tasks, list) or len(raw_tasks) < 2:
+            raw_tasks = _heuristic_task_decomposition(objective, requirements, description)
 
     return {
         "tasks": raw_tasks,
     }
+
+
+# ---------------------------------------------------------------------------
+# Strict Workflow Plan Validation Function (Task 1)
+# ---------------------------------------------------------------------------
+def validate_workflow_plan(
+    tasks: List[Dict[str, Any]],
+    requirements: Optional[Dict[str, Any]] = None,
+    context: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, List[str], List[str]]:
+    """
+    Performs comprehensive structural, topological, port, tool, and policy validation
+    on the proposed tasks in accordance with Task 1 requirements.
+    
+    Returns (is_valid, validation_errors, corrective_actions).
+    """
+    errors: List[str] = []
+    actions: List[str] = []
+    requirements = requirements or {}
+    context = context or {}
+
+    if not tasks:
+        errors.append("Workflow plan has no tasks defined.")
+        actions.append("Decompose requirements into executable tasks.")
+        return False, errors, actions
+
+    # 1. Unique Task IDs
+    seen_ids = set()
+    duplicate_ids = set()
+    for t in tasks:
+        tid = str(t.get("task_id", "")).strip()
+        if not tid:
+            errors.append("Encountered task without a task_id.")
+            actions.append("Assign a unique task_id (e.g. T1, T2) to every task.")
+        elif tid in seen_ids:
+            duplicate_ids.add(tid)
+        else:
+            seen_ids.add(tid)
+
+    if duplicate_ids:
+        errors.append(f"Duplicate task ID(s) detected: {', '.join(sorted(duplicate_ids))}.")
+        actions.append("Ensure each task possesses a unique, distinct task_id.")
+
+    task_map = {str(t.get("task_id", "")).strip(): t for t in tasks if t.get("task_id")}
+    all_task_ids = set(task_map.keys())
+
+    # 2. Strict Canonical Component Types
+    for t in tasks:
+        tid = str(t.get("task_id", "Unknown"))
+        comp = str(t.get("component") or t.get("component_type") or "").strip()
+        if comp not in SUPPORTED_COMPONENTS_LIST:
+            errors.append(
+                f"Invalid component type '{comp}' in task '{tid}'. "
+                f"Supported canonical components are: {', '.join(SUPPORTED_COMPONENTS_LIST)}."
+            )
+            actions.append(
+                f"Replace invalid component '{comp}' in task '{tid}' with one of {SUPPORTED_COMPONENTS_LIST}."
+            )
+
+    # 3. Registered Tools Validation
+    for t in tasks:
+        tid = str(t.get("task_id", "Unknown"))
+        comp = str(t.get("component") or t.get("component_type") or "").strip()
+        if comp == "Tool":
+            hints = t.get("component_config_hints") or {}
+            tool_name = str(hints.get("toolName") or t.get("toolName") or t.get("tool") or "").strip()
+            if not tool_name or tool_name not in REGISTERED_TOOLS:
+                errors.append(
+                    f"Unregistered tool '{tool_name}' in task '{tid}'. "
+                    f"Registered tools are: {', '.join(REGISTERED_TOOLS)}."
+                )
+                actions.append(
+                    f"Configure task '{tid}' to use one of the registered tools: {', '.join(REGISTERED_TOOLS)}."
+                )
+
+    # 4. Dependency References (Missing, Self, Circular)
+    for t in tasks:
+        tid = str(t.get("task_id", "Unknown"))
+        deps = t.get("dependencies") or []
+        if not isinstance(deps, list):
+            errors.append(f"Task '{tid}' dependencies must be a list of task IDs.")
+            actions.append(f"Format dependencies of task '{tid}' as a list.")
+            continue
+
+        for dep in deps:
+            dep_str = str(dep).strip()
+            # Check self-dependency
+            if dep_str == tid:
+                errors.append(f"Task '{tid}' has a self-referencing dependency on itself.")
+                actions.append(f"Remove task '{tid}' from its own dependencies list.")
+            # Check missing dependency
+            elif dep_str not in all_task_ids:
+                errors.append(f"Task '{tid}' references non-existent dependency '{dep_str}'.")
+                actions.append(f"Remove or fix invalid dependency '{dep_str}' on task '{tid}'.")
+
+    # Cycle Detection (DFS)
+    graph = {tid: [str(d).strip() for d in t.get("dependencies", []) if str(d).strip() in all_task_ids] for tid, t in task_map.items()}
+    visited: Dict[str, int] = {}  # 0: unvisited, 1: visiting, 2: visited
+    cycle_detected: List[str] = []
+
+    def dfs_cycle(curr: str, path: List[str]):
+        visited[curr] = 1
+        path.append(curr)
+        for dep in graph.get(curr, []):
+            if dep == curr:
+                continue
+            if visited.get(dep, 0) == 1:
+                # Cycle found
+                cycle_idx = path.index(dep) if dep in path else 0
+                cycle_slice = path[cycle_idx:] + [dep]
+                if not cycle_detected:
+                    cycle_detected.extend(cycle_slice)
+                return True
+            elif visited.get(dep, 0) == 0:
+                if dfs_cycle(dep, path):
+                    return True
+        path.pop()
+        visited[curr] = 2
+        return False
+
+    for node in all_task_ids:
+        if visited.get(node, 0) == 0:
+            if dfs_cycle(node, []):
+                break
+
+    if cycle_detected:
+        errors.append(f"Circular dependency detected in tasks: {' -> '.join(cycle_detected)}.")
+        actions.append("Refactor task dependencies to form a valid Directed Acyclic Graph (DAG).")
+
+    # 5. Port Validation Between Connected Components
+    for t in tasks:
+        tid = str(t.get("task_id", "Unknown"))
+        comp = str(t.get("component") or "").strip()
+        deps = [str(d).strip() for d in t.get("dependencies", []) if str(d).strip() in task_map]
+
+        # Input component cannot have input dependencies
+        if comp == "Input" and deps:
+            errors.append(
+                f"Task '{tid}' of type 'Input' cannot have upstream dependencies "
+                f"because 'Input' components have no input ports."
+            )
+            actions.append(f"Remove dependencies {deps} from root 'Input' task '{tid}'.")
+
+        # Downstream tasks cannot depend on Output component
+        for dep in deps:
+            dep_task = task_map.get(dep)
+            if dep_task and str(dep_task.get("component", "")).strip() == "Output":
+                errors.append(
+                    f"Task '{tid}' depends on task '{dep}' of type 'Output', "
+                    f"but 'Output' produces no outputs (invalid port connection)."
+                )
+                actions.append(f"Disconnect task '{tid}' from terminal 'Output' task '{dep}'.")
+
+        # Explicit port validation if port hints exist
+        hints = t.get("component_config_hints") or {}
+        if "source_port" in hints and "target_port" in hints and deps:
+            src_port = hints["source_port"]
+            tgt_port = hints["target_port"]
+            dep_comp = str(task_map[deps[0]].get("component", "")).strip()
+            if dep_comp in CANONICAL_PORTS and src_port not in CANONICAL_PORTS[dep_comp]["outputs"]:
+                errors.append(
+                    f"Invalid output port '{src_port}' referenced from upstream task '{deps[0]}' ({dep_comp})."
+                )
+                actions.append(f"Select a valid output port from {CANONICAL_PORTS[dep_comp]['outputs']}.")
+            if comp in CANONICAL_PORTS and tgt_port not in CANONICAL_PORTS[comp]["inputs"]:
+                errors.append(
+                    f"Invalid input port '{tgt_port}' on task '{tid}' ({comp})."
+                )
+                actions.append(f"Select a valid input port from {CANONICAL_PORTS[comp]['inputs']}.")
+
+    # 6. Explicit Branch Targets for Condition Nodes
+    for t in tasks:
+        tid = str(t.get("task_id", "Unknown"))
+        comp = str(t.get("component") or "").strip()
+        if comp == "Condition":
+            hints = t.get("component_config_hints") or {}
+            true_target = hints.get("true_target")
+            false_target = hints.get("false_target")
+
+            if true_target is not None or false_target is not None:
+                if not true_target or not false_target:
+                    errors.append(
+                        f"Condition task '{tid}' has incomplete branch targets (both true_target and false_target are required)."
+                    )
+                    actions.append(
+                        f"Specify valid task IDs for both 'true_target' and 'false_target' in Condition task '{tid}'."
+                    )
+                else:
+                    if str(true_target).strip() not in all_task_ids:
+                        errors.append(f"Condition task '{tid}' true_target '{true_target}' does not exist.")
+                        actions.append(f"Point true_target of '{tid}' to an existing task ID.")
+                    if str(false_target).strip() not in all_task_ids:
+                        errors.append(f"Condition task '{tid}' false_target '{false_target}' does not exist.")
+                        actions.append(f"Point false_target of '{tid}' to an existing task ID.")
+            else:
+                downstream = [other_t["task_id"] for other_t in tasks if tid in [str(d).strip() for d in other_t.get("dependencies", [])]]
+                if len(downstream) < 1:
+                    errors.append(
+                        f"Condition task '{tid}' is missing explicit branch targets for true/false pathways."
+                    )
+                    actions.append(
+                        f"Define downstream target tasks or specify explicit true_target and false_target for Condition task '{tid}'."
+                    )
+
+    # 7. Mandatory Human Approval Domination (Dominate Every Path Requiring Approval)
+    constraints = requirements.get("constraints", []) if isinstance(requirements, dict) else []
+    constraints_text = " ".join(str(c).lower() for c in constraints)
+    explicit_approval_required = (
+        context.get("require_human_approval") is True
+        or any(w in constraints_text for w in ["approval", "human", "sign-off", "signoff", "manager", "review"])
+        or any(t.get("component") == "Human Approval" for t in tasks)
+    )
+
+    if explicit_approval_required:
+        approval_tasks = [t["task_id"] for t in tasks if str(t.get("component", "")).strip() == "Human Approval"]
+        if not approval_tasks:
+            errors.append(
+                "Mandatory human approval is required by constraints, but no 'Human Approval' component exists in the workflow plan."
+            )
+            actions.append("Add a 'Human Approval' task to gate the execution before terminal delivery.")
+        else:
+            # Forward adjacency: parent -> children
+            forward: Dict[str, List[str]] = {tid: [] for tid in all_task_ids}
+            for tid, t in task_map.items():
+                for dep in t.get("dependencies", []):
+                    dep_s = str(dep).strip()
+                    if dep_s in forward:
+                        forward[dep_s].append(tid)
+
+            root_nodes = [tid for tid, t in task_map.items() if not t.get("dependencies")]
+            output_nodes = [tid for tid, t in task_map.items() if str(t.get("component", "")).strip() == "Output"]
+
+            if not output_nodes:
+                output_nodes = [tid for tid, children in forward.items() if not children]
+
+            approval_set = set(approval_tasks)
+            bypass_paths: List[List[str]] = []
+
+            def find_paths(curr: str, target: str, current_path: List[str]):
+                if curr == target:
+                    if not any(node in approval_set for node in current_path):
+                        bypass_paths.append(list(current_path))
+                    return
+
+                for nxt in forward.get(curr, []):
+                    if nxt not in current_path:
+                        current_path.append(nxt)
+                        find_paths(nxt, target, current_path)
+                        current_path.pop()
+
+            for r in root_nodes:
+                for out in output_nodes:
+                    if r != out:
+                        find_paths(r, out, [r])
+
+            if bypass_paths:
+                first_bypass = bypass_paths[0]
+                errors.append(
+                    f"Approval bypass detected: execution path {' -> '.join(first_bypass)} reaches terminal Output without passing through Human Approval gate."
+                )
+                actions.append(
+                    "Ensure mandatory Human Approval dominates every execution pathway leading to Output."
+                )
+
+    is_valid = len(errors) == 0
+    return is_valid, errors, actions
 
 
 def component_selection_node(state: RequirementAnalysisState) -> RequirementAnalysisState:
@@ -1210,20 +1500,24 @@ def component_selection_node(state: RequirementAnalysisState) -> RequirementAnal
             task.get("component") or
             task.get("component_type") or
             task.get("required_component") or
-            "LLM"
+            ""
         ).strip()
         comp_lower = raw_comp.lower()
 
-        # Normalize to canonical 7
+        # Normalize to canonical 7 if known
         matched_comp = normalization_map.get(comp_lower)
         if not matched_comp:
             for canonical in SUPPORTED_COMPONENTS_LIST:
-                if canonical.lower() in comp_lower or comp_lower in canonical.lower():
+                if canonical.lower() == comp_lower or canonical.lower() in comp_lower:
                     matched_comp = canonical
                     break
 
-        canonical_comp: SupportedComponent = matched_comp or "LLM"
-        selected_components_set.add(canonical_comp)
+        # CRITICAL: Do NOT silently convert unknown types to "LLM"
+        if matched_comp:
+            canonical_comp = matched_comp
+            selected_components_set.add(canonical_comp)
+        else:
+            canonical_comp = raw_comp or "UnknownComponent"
 
         sanitized_task = dict(task)
         sanitized_task["component"] = canonical_comp
@@ -1245,50 +1539,81 @@ def component_selection_node(state: RequirementAnalysisState) -> RequirementAnal
 def requirement_validation_node(state: RequirementAnalysisState) -> RequirementAnalysisState:
     """
     Node 5: Requirement Validation Node.
-    Detects missing or ambiguous requirements.
-    If important information is missing and no clarification answers provided:
-    - Generates relevant clarification questions
-    - Explains why clarification is needed
-    - Sets is_valid = False, status = "needs_clarification"
-    Otherwise sets is_valid = True, status = "ready".
+    Performs rigorous two-tier validation:
+    1. Detects missing or ambiguous requirements needing user clarification.
+    2. Performs strict typed validation of tasks, components, registered tools,
+       dependencies, cycles, port compatibility, condition branches, and human approval domination.
+    
+    If critical validation fails:
+    - Sets is_valid = False, status = "invalid"
+    - Records safe, understandable error messages and corrective actions
+    - Never marks an invalid plan as ready.
     """
-    logger.info("[LangGraph:Node 5] Requirement Validation Node executing...")
+    logger.info("[LangGraph:Node 5] Requirement Validation Node executing strict validation...")
 
     description = state.get("description", "")
     clarification_answers = state.get("clarification_answers", {})
     requirements = state.get("requirements", {})
+    context = state.get("context", {})
+    tasks = state.get("tasks", [])
 
-    # Detect missing requirements
+    # Tier 1: Strict Workflow Plan Validation (Task 1)
+    # Critical structural errors (duplicate IDs, cycles, unregistered tools, invalid components, bypass)
+    # take precedence and immediately reject the invalid draft.
+    is_valid, validation_errors, corrective_actions = validate_workflow_plan(
+        tasks=tasks,
+        requirements=requirements,
+        context=context,
+    )
+
+    if not is_valid:
+        logger.warning(
+            f"[LangGraph:Node 5] Plan rejected: {len(validation_errors)} critical validation error(s) detected."
+        )
+        return {
+            "is_valid": False,
+            "status": "invalid",
+            "clarification_questions": [],
+            "validation_errors": validation_errors,
+            "corrective_actions": corrective_actions,
+            "confidence_score": 0.0,
+            "validation_notes": validation_errors,
+        }
+
+    # Tier 2: Detect missing input/output requirements
     clarification_questions = _detect_missing_and_clarifications(
         description,
         clarification_answers,
         extracted_requirements=requirements,
     )
 
-    # If critical information is missing and questions remain unanswered
     if clarification_questions:
         logger.info(f"[LangGraph:Node 5] Missing info detected. Generated {len(clarification_questions)} clarification questions.")
         return {
             "is_valid": False,
             "status": "needs_clarification",
             "clarification_questions": clarification_questions,
+            "validation_errors": [],
+            "corrective_actions": [],
             "confidence_score": 0.55,
             "validation_notes": ["Missing input or output specifications require user clarification before planning."],
         }
 
-    logger.info("[LangGraph:Node 5] Validation passed. Requirements are clear and complete.")
+    logger.info("[LangGraph:Node 5] Validation passed. Plan is topologically valid, component-safe, and ready.")
     return {
         "is_valid": True,
         "status": "ready",
         "clarification_questions": [],
+        "validation_errors": [],
+        "corrective_actions": [],
         "confidence_score": 0.95,
-        "validation_notes": ["Requirements complete, verified against canonical component model."],
+        "validation_notes": ["Requirements complete, verified against canonical component model and contract."],
     }
 
 
 def route_after_validation(state: RequirementAnalysisState) -> str:
-    """Conditional routing edge: routes to planning if valid, or output if clarification needed."""
-    if state.get("is_valid", False):
+    """Conditional routing edge: routes to planning only if valid and ready; routes to output otherwise."""
+    if state.get("is_valid", False) and state.get("status") == "ready":
         return "planning"
     return "output"
 
@@ -1354,11 +1679,28 @@ def output_node(state: RequirementAnalysisState) -> RequirementAnalysisState:
     """
     Node 7: Output Node.
     Assembles the final structured ExecutionPlanResponse ready for Member 3 and Member 5.
+    Guarantees that an invalid plan is NEVER marked as ready.
     """
     logger.info("[LangGraph:Node 7] Output Node packaging final response.")
 
     objective = state.get("project_objective", "Custom AI Agent Workflow")
     status = state.get("status", "ready")
+    is_valid = state.get("is_valid", True)
+    validation_errors = state.get("validation_errors", [])
+    corrective_actions = state.get("corrective_actions", [])
+
+    if validation_errors or status == "invalid":
+        status = "invalid"
+        is_valid = False
+        confidence_score = 0.0
+    elif status == "needs_clarification":
+        is_valid = False
+        confidence_score = state.get("confidence_score", 0.55)
+    else:
+        status = "ready"
+        is_valid = True
+        confidence_score = state.get("confidence_score", 0.95)
+
     req_dict = state.get("requirements", {})
 
     requirements = RequirementsBreakdown(
@@ -1410,13 +1752,16 @@ def output_node(state: RequirementAnalysisState) -> RequirementAnalysisState:
     assumptions_out = state.get("assumptions", [])
 
     selected_comps = state.get("selected_components", [])
-    valid_comps: List[SupportedComponent] = [
+    valid_comps: List[str] = [
         c for c in selected_comps if c in SUPPORTED_COMPONENTS_LIST
     ]
 
     final_response = ExecutionPlanResponse(
         project_objective=objective,
         status=status,
+        is_valid=is_valid,
+        validation_errors=validation_errors,
+        corrective_actions=corrective_actions,
         requirements=requirements,
         tasks=tasks_out,
         execution_plan=tasks_out,
@@ -1427,7 +1772,7 @@ def output_node(state: RequirementAnalysisState) -> RequirementAnalysisState:
         edge_cases=edge_cases_out,
         test_scenarios=test_scenarios_out,
         assumptions=assumptions_out,
-        confidence_score=state.get("confidence_score", 0.95),
+        confidence_score=confidence_score,
         architecture_summary=state.get("architecture_summary"),
         ai_provider=state.get("ai_provider", "deterministic_engine"),
         model_used=state.get("model_used"),
@@ -1490,6 +1835,17 @@ class RequirementAnalysisService:
     def __init__(self):
         self.graph = requirement_graph
 
+    def validate_plan(
+        self,
+        tasks: List[Dict[str, Any]],
+        requirements: Optional[Dict[str, Any]] = None,
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bool, List[str], List[str]]:
+        """
+        Directly validates a workflow plan draft and returns (is_valid, validation_errors, corrective_actions).
+        """
+        return validate_workflow_plan(tasks, requirements or {}, context or {})
+
     def analyze_requirements(
         self,
         description: str,
@@ -1500,11 +1856,14 @@ class RequirementAnalysisService:
         Executes the LangGraph AI requirement analysis workflow.
         Returns a validated ExecutionPlanResponse compatible with Member 3.
         """
+        initial_context = context or {}
         initial_state: RequirementAnalysisState = {
             "description": description,
             "clarification_answers": clarification_answers or {},
-            "context": context or {},
+            "context": initial_context,
         }
+        if "tasks" in initial_context:
+            initial_state["tasks"] = initial_context["tasks"]
 
         result = self.graph.invoke(initial_state)
         final_dict = result.get("final_plan") or {}

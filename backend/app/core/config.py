@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     # AI Configuration (Placeholders for Member 3 & Member 5)
     GEMINI_API_KEY: str = ""
     GEMINI_DEFAULT_MODEL: str = "gemini-1.5-pro"
+    GEMINI_REQUEST_TIMEOUT_SECONDS: int = 30
+    GEMINI_MAX_RETRIES: int = 2
+    GEMINI_DIAGNOSIS_MODEL: str = "gemini-1.5-pro"
 
     # Execution Engine Configuration (Member 5 & Member 6)
     DEFAULT_TIMEOUT_SECONDS: int = 300
