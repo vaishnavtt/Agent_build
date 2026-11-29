@@ -209,7 +209,33 @@ flowchart TD
 
 ---
 
-## 5. Member 5 Test Harness & Resilience Contract
+## 5. Strict Workflow Plan Validation (Task 1)
+
+The module enforces strict typed, topological, and contract validations before marking any plan ready:
+1. **Unique Task & Component IDs**: Rejects duplicate task IDs across all plan nodes.
+2. **Canonical Component Validation**: Strictly enforces the 7 canonical components; rejects unsupported components without silent LLM conversion.
+3. **Registered Tool Enforcement**: Enforces registered tools (`web_search`, `python_interpreter`, `http_request`, `custom`) for all `Tool` tasks.
+4. **Dependency & Cycle Validation**: Rejects missing dependencies, self-dependencies, and circular dependency loops via DFS cycle detection.
+5. **Port Compatibility**: Enforces handle constraints (e.g. `Input` cannot have upstream dependencies, `Output` cannot have dependents).
+6. **Explicit Conditional Branches**: Requires explicit targets for both `true` and `false` pathways of `Condition` nodes.
+7. **Mandatory Human Approval Domination**: Analyzes all execution pathways to `Output` to guarantee that mandatory approval cannot be bypassed through alternative branches.
+8. **Rejection Policy**: Any critical validation failure sets `status="invalid"`, `is_valid=False`, `confidence_score=0.0`, and returns actionable `corrective_actions`. An invalid plan is **never marked as ready**.
+
+---
+
+## 6. Modernized Gemini API Boundary (Task 2)
+
+Integrated through `app.core.gemini_client`:
+1. **Modern SDK**: Uses `google.genai` SDK (`genai.Client`) with automatic urllib HTTPS fallback.
+2. **Centralized Configuration**: Centralized settings in `app.core.config.Settings` (`GEMINI_API_KEY`, `GEMINI_DEFAULT_MODEL`, `GEMINI_REQUEST_TIMEOUT_SECONDS=30`, `GEMINI_MAX_RETRIES=2`).
+3. **Bounded Retries**: Maximum 2 retries for transient errors (HTTP 429, 503, timeouts); immediate failure for authentication (HTTP 401/403) and model not found (404) errors.
+4. **Credential Redaction**: Automatic masking of API keys and Bearer tokens in error messages and log outputs.
+5. **Provenance Transparency**: Response objects clearly distinguish `"google-gemini"`, `"mock"`, and `"deterministic_engine"`.
+6. **Health Endpoint Isolation**: `GET /api/v1/health` remains 100% operational (HTTP 200) regardless of Gemini API status.
+
+---
+
+## 7. Member 5 Test Harness & Resilience Contract
 
 The module produces structured validation data directly consumed by Member 5 (Automated Testing & Self-Repair):
 1. **Acceptance Criteria**: Formulates explicit, verifiable rules (`id`, `requirement_id`, `criteria`, `pass_condition`).
@@ -218,7 +244,7 @@ The module produces structured validation data directly consumed by Member 5 (Au
 
 ---
 
-## 6. Environment Configuration
+## 8. Environment Configuration
 
 In `.env`:
 ```ini
@@ -227,15 +253,23 @@ GEMINI_API_KEY=your_gemini_api_key_here
 
 # Configurable Default Model
 GEMINI_DEFAULT_MODEL=gemini-1.5-pro
+
+# Bounded Provider Settings
+GEMINI_REQUEST_TIMEOUT_SECONDS=30
+GEMINI_MAX_RETRIES=2
 ```
 
 ---
 
-## 7. Testing
+## 9. Testing & Verification
 
-Run the automated test suite:
+Run the comprehensive backend test suite:
 ```bash
-python -m pytest backend/tests/test_requirement_analysis.py -v
+python -m pytest backend/tests -v
 ```
 
-All 15 Member 2 tests run without requiring a live Gemini API key, using mock patches and the built-in deterministic semantic engine. Total backend test coverage consists of 34 passing tests across agents, workflows, executions, and database layers.
+Total backend test coverage consists of **57 passing tests** (100% passing):
+- `test_requirement_analysis.py` (15 tests)
+- `test_strict_plan_validation.py` (11 regression tests for Task 1)
+- `test_gemini_modern_boundary.py` (12 regression tests for Task 2)
+- `test_agents.py`, `test_backend_database.py`, `test_execution_and_repair.py`, `test_health.py`, `test_workflows.py` (19 tests)
