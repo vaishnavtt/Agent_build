@@ -66,8 +66,9 @@ class WorkflowValidator:
     SCORE_FORMULA = (
         "Deterministic score (0-100) = Structural (30) + Connection (30) + Configuration (40). "
         "Empty workflows score 0. Structural deducts 15 for missing Input, 15 for missing Output, "
-        "10 for no path to Output, 10 per unsupported node (max 30), and 5 per disconnected/unreachable "
-        "node (max 20). Connection deducts 10 per invalid edge (max 30) and 5 per missing required I/O "
+        "10 for no path to Output, 15 per cycle, 15 per approval policy violation, "
+        "10 per unsupported node (max 30), and 5 per disconnected/unreachable node (max 20). "
+        "Connection deducts 10 per invalid edge or incompatible port mapping (max 30) and 5 per missing required I/O "
         "(max 20). Configuration deducts 10 per missing/invalid required field (max 40) and 5 per warning."
     )
 
@@ -76,6 +77,7 @@ class WorkflowValidator:
         nodes: List[Dict[str, Any]],
         edges: List[Dict[str, Any]],
         workflow_id: Optional[str] = None,
+        approval_policy: Optional[Dict[str, Any]] = None,
     ) -> FullWorkflowValidationResponse:
         errors: List[ValidationIssueDetail] = []
         warnings: List[ValidationIssueDetail] = []
@@ -290,6 +292,39 @@ class WorkflowValidator:
             errors.extend(io_errs)
             io_issue_count += len(io_errs)
 
+        # 5b. Directed graph cycle detection (multi-node cycles, including disconnected sections)
+        cycle_errs, cycle_node_ids = self._detect_cycles(node_map, outgoing_valid)
+        errors.extend(cycle_errs)
+
+        # 5c. Port data-type compatibility validation (where authoritative metadata exists)
+        (
+            port_errs,
+            incompatible_port_connection_ids,
+            unverified_port_connection_ids,
+            port_compatibility_status,
+            port_notices,
+        ) = self._validate_port_type_compatibility(valid_edges, node_map, node_types)
+        errors.extend(port_errs)
+
+        # 5d. Mandatory human approval policy validation (where authoritative policy metadata exists)
+        (
+            approval_errs,
+            approval_violation_node_ids,
+            approval_policy_status,
+            approval_policy_source,
+            approval_notices,
+        ) = self._validate_approval_policies(
+            node_map=node_map,
+            node_types=node_types,
+            valid_edges=valid_edges,
+            outgoing_valid=outgoing_valid,
+            input_node_ids=input_node_ids,
+            approval_policy=approval_policy,
+        )
+        errors.extend(approval_errs)
+
+        metadata_notices = port_notices + approval_notices
+
         # 6. Deterministic Readiness Score
         structural_score = 30
         if not has_input_node:
@@ -298,12 +333,14 @@ class WorkflowValidator:
             structural_score -= 15
         if has_input_node and has_output_node and not has_path_to_output:
             structural_score -= 10
+        structural_score -= len(cycle_errs) * 15
+        structural_score -= len(approval_errs) * 15
         structural_score -= min(len(unsupported_node_ids) * 10, 30)
         structural_score -= min((len(disconnected_node_ids) + len(unreachable_node_ids)) * 5, 20)
         structural_score = max(0, structural_score)
 
         connection_score = 30
-        connection_score -= min(len(invalid_connection_ids) * 10, 30)
+        connection_score -= min((len(invalid_connection_ids) + len(incompatible_port_connection_ids)) * 10, 30)
         connection_score -= min(io_issue_count * 5, 20)
         connection_score = max(0, connection_score)
 
@@ -320,6 +357,14 @@ class WorkflowValidator:
             unreachable_node_ids=unreachable_node_ids,
             unsupported_node_ids=unsupported_node_ids,
             invalid_connection_ids=invalid_connection_ids,
+            cycle_node_ids=cycle_node_ids,
+            incompatible_port_connection_ids=incompatible_port_connection_ids,
+            unverified_port_connection_ids=unverified_port_connection_ids,
+            approval_violation_node_ids=approval_violation_node_ids,
+            port_compatibility_status=port_compatibility_status,
+            approval_policy_status=approval_policy_status,
+            approval_policy_source=approval_policy_source,
+            metadata_notices=metadata_notices,
             has_input_node=has_input_node,
             has_output_node=has_output_node,
             has_path_to_output=has_path_to_output,
@@ -726,3 +771,508 @@ class WorkflowValidator:
             )
 
         return errs
+
+    def _detect_cycles(
+        self,
+        node_map: Dict[str, Dict[str, Any]],
+        outgoing_valid: Dict[str, List[Dict[str, Any]]],
+    ) -> Tuple[List[ValidationIssueDetail], List[str]]:
+        """Detect directed multi-node cycles using iterative Tarjan's SCC algorithm."""
+        node_order = list(node_map.keys())
+        order_idx = {nid: i for i, nid in enumerate(node_order)}
+
+        index_counter = 0
+        indices: Dict[str, int] = {}
+        lowlink: Dict[str, int] = {}
+        on_stack: Set[str] = set()
+        stack: List[str] = []
+        cycle_sccs: List[List[str]] = []
+
+        # Iterative Tarjan's SCC to avoid recursion depth issues on large graphs
+        for start_node in node_order:
+            if start_node in indices:
+                continue
+
+            call_stack: List[Tuple[str, int]] = [(start_node, 0)]
+            indices[start_node] = lowlink[start_node] = index_counter
+            index_counter += 1
+            stack.append(start_node)
+            on_stack.add(start_node)
+
+            while call_stack:
+                v, edge_pos = call_stack[-1]
+                neighbors = [e["target"] for e in outgoing_valid.get(v, []) if e["target"] in node_map]
+                if edge_pos < len(neighbors):
+                    call_stack[-1] = (v, edge_pos + 1)
+                    w = neighbors[edge_pos]
+                    if w not in indices:
+                        indices[w] = lowlink[w] = index_counter
+                        index_counter += 1
+                        stack.append(w)
+                        on_stack.add(w)
+                        call_stack.append((w, 0))
+                    elif w in on_stack:
+                        lowlink[v] = min(lowlink[v], indices[w])
+                else:
+                    call_stack.pop()
+                    if call_stack:
+                        parent = call_stack[-1][0]
+                        lowlink[parent] = min(lowlink[parent], lowlink[v])
+
+                    if lowlink[v] == indices[v]:
+                        scc: List[str] = []
+                        while True:
+                            w = stack.pop()
+                            on_stack.remove(w)
+                            scc.append(w)
+                            if w == v:
+                                break
+                        if len(scc) > 1:
+                            scc.sort(key=lambda nid: order_idx[nid])
+                            cycle_sccs.append(scc)
+
+        cycle_sccs.sort(key=lambda scc: order_idx[scc[0]])
+        cycle_node_ids: List[str] = []
+        seen_cycle_nodes: Set[str] = set()
+        errs: List[ValidationIssueDetail] = []
+
+        for scc in cycle_sccs:
+            for nid in scc:
+                if nid not in seen_cycle_nodes:
+                    seen_cycle_nodes.add(nid)
+                    cycle_node_ids.append(nid)
+            errs.append(
+                ValidationIssueDetail(
+                    issue_type="CYCLE_DETECTED",
+                    severity="error",
+                    message=(
+                        f"Directed cycle detected involving nodes: {', '.join(scc)}. "
+                        "Workflows must be acyclic (DAG)."
+                    ),
+                    affected_node_id=scc[0],
+                )
+            )
+
+        return errs, cycle_node_ids
+
+    @staticmethod
+    def _resolve_port_type_info(
+        node: Dict[str, Any],
+        node_def: Optional[Dict[str, Any]],
+        handle: Optional[str],
+        direction: str,
+        edge: Dict[str, Any],
+    ) -> Tuple[Optional[str], bool, Optional[str]]:
+        """Resolve port type with authoritative component definitions taking precedence over caller annotations.
+
+        Returns `(effective_type, is_authoritative, conflict_message)`.
+        """
+        edge_key = "sourceType" if direction == "output" else "targetType"
+        map_key = "outputTypes" if direction == "output" else "inputTypes"
+        default_handles_key = "defaultOutputs" if direction == "output" else "defaultInputs"
+
+        effective_handle = handle
+        if effective_handle is None and node_def:
+            defaults = node_def.get(default_handles_key, [])
+            if len(defaults) == 1:
+                effective_handle = defaults[0]
+
+        auth_type: Optional[str] = None
+        if effective_handle and node_def and isinstance(node_def.get(map_key), dict):
+            raw_auth = node_def[map_key].get(effective_handle)
+            if isinstance(raw_auth, str) and raw_auth.strip():
+                auth_type = raw_auth.strip().lower()
+
+        caller_node_type: Optional[str] = None
+        if effective_handle:
+            data = node.get("data") if isinstance(node.get("data"), dict) else {}
+            for container in (node.get(map_key), data.get(map_key)):
+                if isinstance(container, dict):
+                    raw_val = container.get(effective_handle)
+                    if isinstance(raw_val, str) and raw_val.strip():
+                        caller_node_type = raw_val.strip().lower()
+                        break
+
+        caller_edge_type: Optional[str] = None
+        if isinstance(edge.get(edge_key), str) and edge[edge_key].strip():
+            caller_edge_type = edge[edge_key].strip().lower()
+
+        conflict_msg: Optional[str] = None
+        if auth_type is not None:
+            if caller_edge_type is not None and caller_edge_type != auth_type:
+                conflict_msg = (
+                    f"Edge {edge_key} '{caller_edge_type}' conflicts with authoritative "
+                    f"component {direction} port type '{auth_type}'."
+                )
+            elif caller_node_type is not None and caller_node_type != auth_type:
+                conflict_msg = (
+                    f"Node {map_key} '{caller_node_type}' conflicts with authoritative "
+                    f"component {direction} port type '{auth_type}'."
+                )
+            return auth_type, True, conflict_msg
+
+        if caller_node_type is not None and caller_edge_type is not None and caller_node_type != caller_edge_type:
+            conflict_msg = (
+                f"Edge {edge_key} '{caller_edge_type}' conflicts with node "
+                f"{map_key} '{caller_node_type}'."
+            )
+            return caller_node_type, False, conflict_msg
+
+        effective = caller_node_type or caller_edge_type
+        return effective, False, None
+
+    @staticmethod
+    def _are_port_types_compatible(src_type: str, tgt_type: str) -> bool:
+        """Check whether two normalized port data types are compatible under Member 4 runtime contracts."""
+        if src_type == tgt_type or src_type in ("any", "*") or tgt_type in ("any", "*"):
+            return True
+
+        text_group = {"text", "string", "str", "markdown", "raw_text", "prompt"}
+        json_group = {"json", "json_object", "object", "dict", "payload"}
+        int_group = {"int", "integer"}
+        float_group = {"number", "float"}
+        boolean_group = {"boolean", "bool"}
+        local_file_group = {"file", "file_path", "filepath", "local_file_path", "path"}
+        url_group = {"file_url", "url", "http_url", "uri"}
+        doc_content_group = {"document_content", "bytes", "pdf_bytes", "binary"}
+
+        for group in (
+            text_group,
+            json_group,
+            int_group,
+            float_group,
+            boolean_group,
+            local_file_group,
+            url_group,
+            doc_content_group,
+        ):
+            if src_type in group and tgt_type in group:
+                return True
+
+        # Safe numeric widening: int/integer -> number/float (narrowing float -> int is rejected)
+        if src_type in int_group and tgt_type in float_group:
+            return True
+
+        # Supported runtime serialization: JSON, numeric, boolean, and URLs can be formatted into text/prompts.
+        # Raw binary document_content is NOT implicitly compatible with text or local_file_path,
+        # and HTTP URLs are NOT compatible with local_file_path (DocumentReader reads local paths/bytes).
+        if tgt_type in text_group and src_type in (json_group | int_group | float_group | boolean_group | url_group):
+            return True
+
+        return False
+
+    def _validate_port_type_compatibility(
+        self,
+        valid_edges: List[Dict[str, Any]],
+        node_map: Dict[str, Dict[str, Any]],
+        node_types: Dict[str, Optional[str]],
+    ) -> Tuple[List[ValidationIssueDetail], List[str], List[str], str, List[str]]:
+        """Validate source output and target input data-type compatibility where authoritative metadata exists."""
+        if not valid_edges:
+            return [], [], [], "not_applicable", []
+
+        errs: List[ValidationIssueDetail] = []
+        incompatible_ids: List[str] = []
+        unverified_ids: List[str] = []
+
+        for idx, edge in enumerate(valid_edges):
+            edge_id = str(edge.get("id") or f"edge-index-{idx}")
+            src_id = edge["source"]
+            tgt_id = edge["target"]
+            src_node = node_map[src_id]
+            tgt_node = node_map[tgt_id]
+            src_def = get_node_definition(node_types.get(src_id))
+            tgt_def = get_node_definition(node_types.get(tgt_id))
+
+            src_type, src_auth, src_conflict = self._resolve_port_type_info(
+                src_node, src_def, edge.get("sourceHandle"), "output", edge
+            )
+            tgt_type, tgt_auth, tgt_conflict = self._resolve_port_type_info(
+                tgt_node, tgt_def, edge.get("targetHandle"), "input", edge
+            )
+
+            if src_conflict:
+                incompatible_ids.append(edge_id)
+                errs.append(
+                    ValidationIssueDetail(
+                        issue_type="PORT_METADATA_CONFLICT",
+                        severity="error",
+                        message=f"Connection '{edge_id}' (source '{src_id}'): {src_conflict}",
+                        affected_node_id=src_id,
+                        affected_connection_id=edge_id,
+                    )
+                )
+
+            if tgt_conflict:
+                if edge_id not in incompatible_ids:
+                    incompatible_ids.append(edge_id)
+                errs.append(
+                    ValidationIssueDetail(
+                        issue_type="PORT_METADATA_CONFLICT",
+                        severity="error",
+                        message=f"Connection '{edge_id}' (target '{tgt_id}'): {tgt_conflict}",
+                        affected_node_id=tgt_id,
+                        affected_connection_id=edge_id,
+                    )
+                )
+
+            if not src_type or not tgt_type:
+                unverified_ids.append(edge_id)
+                continue
+
+            if not (src_auth and tgt_auth):
+                unverified_ids.append(edge_id)
+
+            if not self._are_port_types_compatible(src_type, tgt_type):
+                if edge_id not in incompatible_ids:
+                    incompatible_ids.append(edge_id)
+                errs.append(
+                    ValidationIssueDetail(
+                        issue_type="INCOMPATIBLE_PORT_MAPPING",
+                        severity="error",
+                        message=(
+                            f"Connection '{edge_id}' maps incompatible port types: "
+                            f"source '{src_id}' outputs '{src_type}' which is incompatible with "
+                            f"target '{tgt_id}' input '{tgt_type}'."
+                        ),
+                        affected_node_id=tgt_id,
+                        affected_connection_id=edge_id,
+                    )
+                )
+
+        notices: List[str] = []
+        if incompatible_ids:
+            status_val = "incompatible"
+        elif unverified_ids:
+            status_val = "unverified_insufficient_metadata"
+            notices.append(
+                f"Port data-type compatibility could not be independently verified for {len(unverified_ids)} "
+                "connection(s) because authoritative port type metadata is not defined in "
+                "shared/node_definitions.json."
+            )
+        else:
+            status_val = "verified"
+
+        return errs, incompatible_ids, unverified_ids, status_val, notices
+
+    @staticmethod
+    def _node_requires_approval(
+        node_id: str,
+        node: Dict[str, Any],
+        comp_type: Optional[str],
+        approval_policy: Optional[Dict[str, Any]],
+    ) -> bool:
+        """Return True only when explicit node metadata or an authoritative approval policy requires approval."""
+        data = node.get("data") if isinstance(node.get("data"), dict) else {}
+        config = _extract_node_config(node)
+
+        for container in (node, data, config):
+            for key in ("requiresApproval", "requires_approval", "approvalRequired", "approval_required"):
+                if container.get(key) is True:
+                    return True
+
+        if isinstance(approval_policy, dict):
+            req_ids = set(approval_policy.get("requireApprovalForNodeIds") or [])
+            req_types = set(approval_policy.get("requireApprovalForNodeTypes") or [])
+            req_tools = set(approval_policy.get("requireApprovalForTools") or [])
+            if node_id in req_ids:
+                return True
+            if comp_type and comp_type in req_types:
+                return True
+            if comp_type == "Tool":
+                tool_name = config.get("toolName") or config.get("tool")
+                if tool_name and tool_name in req_tools:
+                    return True
+
+        return False
+
+    def _validate_approval_policies(
+        self,
+        node_map: Dict[str, Dict[str, Any]],
+        node_types: Dict[str, Optional[str]],
+        valid_edges: List[Dict[str, Any]],
+        outgoing_valid: Dict[str, List[Dict[str, Any]]],
+        input_node_ids: List[str],
+        approval_policy: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[List[ValidationIssueDetail], List[str], str, str, List[str]]:
+        """Verify that every executable path to an approval-required node passes through a Human Approval gate."""
+        is_trusted_policy = isinstance(approval_policy, dict) and approval_policy.get("trusted") is True
+        sensitive_node_ids = [
+            nid
+            for nid, node in node_map.items()
+            if node_types.get(nid) != "Human Approval"
+            and self._node_requires_approval(nid, node, node_types.get(nid), approval_policy)
+        ]
+
+        if not sensitive_node_ids:
+            if is_trusted_policy:
+                return [], [], "verified", "trusted_host_policy", []
+            policy_source = "caller_annotations_only" if isinstance(approval_policy, dict) else "none"
+            return (
+                [],
+                [],
+                "unverified_insufficient_metadata",
+                policy_source,
+                [
+                    "No trusted host approval policy or approval-annotated actions were provided; "
+                    "mandatory approval compliance for unannotated nodes could not be verified."
+                ],
+            )
+
+        policy_source = "trusted_host_policy" if is_trusted_policy else "caller_annotations_only"
+        approval_node_ids = {nid for nid, t in node_types.items() if t == "Human Approval"}
+
+        # 1. Reachability from Input nodes WITHOUT passing through a Human Approval gate
+        bypass_reachable: Set[str] = set()
+        if input_node_ids:
+            queue = deque(input_node_ids)
+            bypass_reachable.update(input_node_ids)
+            while queue:
+                curr = queue.popleft()
+                if curr in approval_node_ids:
+                    # Do not traverse past a Human Approval node when searching for unapproved bypass paths
+                    continue
+                for edge in outgoing_valid.get(curr, []):
+                    tgt = edge["target"]
+                    if tgt not in bypass_reachable:
+                        bypass_reachable.add(tgt)
+                        queue.append(tgt)
+
+        # 2. Reachability WITH valid Human Approval ('approved' or unspecified handle, never 'rejected')
+        approved_reachable_from_gate: Set[str] = set()
+        gate_queue: deque[str] = deque()
+        for gate_id in approval_node_ids:
+            for edge in outgoing_valid.get(gate_id, []):
+                if str(edge.get("sourceHandle") or "").lower() == "rejected":
+                    continue
+                tgt = edge["target"]
+                if tgt not in approved_reachable_from_gate:
+                    approved_reachable_from_gate.add(tgt)
+                    gate_queue.append(tgt)
+        while gate_queue:
+            curr = gate_queue.popleft()
+            for edge in outgoing_valid.get(curr, []):
+                if curr in approval_node_ids and str(edge.get("sourceHandle") or "").lower() == "rejected":
+                    continue
+                tgt = edge["target"]
+                if tgt not in approved_reachable_from_gate:
+                    approved_reachable_from_gate.add(tgt)
+                    gate_queue.append(tgt)
+
+        # 3. Reachability via a 'rejected' Human Approval branch
+        rejected_reachable_from_gate: Set[str] = set()
+        rej_queue: deque[str] = deque()
+        for gate_id in approval_node_ids:
+            for edge in outgoing_valid.get(gate_id, []):
+                if str(edge.get("sourceHandle") or "").lower() != "rejected":
+                    continue
+                tgt = edge["target"]
+                if tgt not in rejected_reachable_from_gate:
+                    rejected_reachable_from_gate.add(tgt)
+                    rej_queue.append(tgt)
+        while rej_queue:
+            curr = rej_queue.popleft()
+            for edge in outgoing_valid.get(curr, []):
+                tgt = edge["target"]
+                if tgt not in rejected_reachable_from_gate:
+                    rejected_reachable_from_gate.add(tgt)
+                    rej_queue.append(tgt)
+
+        errs: List[ValidationIssueDetail] = []
+        violation_ids: List[str] = []
+
+        for target_id in sensitive_node_ids:
+            label = _extract_node_label(node_map[target_id])
+            reachable_without_approval = target_id in bypass_reachable
+            reachable_after_approval = target_id in approved_reachable_from_gate
+            reachable_after_rejection = target_id in rejected_reachable_from_gate
+
+            if reachable_after_rejection:
+                violation_ids.append(target_id)
+                errs.append(
+                    ValidationIssueDetail(
+                        issue_type="UNAUTHORIZED_APPROVAL_PATH",
+                        severity="error",
+                        message=(
+                            f"Action node '{label}' requires Human Approval, but a 'rejected' "
+                            "approval branch can reach and execute it."
+                        ),
+                        affected_node_id=target_id,
+                    )
+                )
+                continue
+
+            if not reachable_without_approval and reachable_after_approval:
+                continue
+
+            violation_ids.append(target_id)
+            if reachable_without_approval and reachable_after_approval:
+                errs.append(
+                    ValidationIssueDetail(
+                        issue_type="APPROVAL_BYPASS_DETECTED",
+                        severity="error",
+                        message=(
+                            f"Action node '{label}' requires Human Approval, but an alternative execution "
+                            "path bypasses the approval gate."
+                        ),
+                        affected_node_id=target_id,
+                    )
+                )
+            elif approval_node_ids and self._is_node_upstream_of_any(target_id, approval_node_ids, outgoing_valid):
+                errs.append(
+                    ValidationIssueDetail(
+                        issue_type="MISPLACED_APPROVAL_NODE",
+                        severity="error",
+                        message=(
+                            f"Action node '{label}' requires Human Approval before execution, "
+                            "but the Human Approval node is positioned downstream of it."
+                        ),
+                        affected_node_id=target_id,
+                    )
+                )
+            else:
+                errs.append(
+                    ValidationIssueDetail(
+                        issue_type="MISSING_MANDATORY_APPROVAL",
+                        severity="error",
+                        message=(
+                            f"Action node '{label}' requires a preceding Human Approval gate, "
+                            "but no valid approval path precedes it."
+                        ),
+                        affected_node_id=target_id,
+                    )
+                )
+
+        notices: List[str] = []
+        if errs:
+            status_val = "violation"
+        elif is_trusted_policy:
+            status_val = "verified"
+        else:
+            status_val = "unverified_insufficient_metadata"
+            notices.append(
+                "Approval gate placement was checked against caller-supplied annotations only; "
+                "authoritative host approval policy verification is not yet bound."
+            )
+
+        return errs, violation_ids, status_val, policy_source, notices
+
+    @staticmethod
+    def _is_node_upstream_of_any(
+        start_id: str,
+        targets: Set[str],
+        outgoing_valid: Dict[str, List[Dict[str, Any]]],
+    ) -> bool:
+        """Return True if any node in `targets` is reachable downstream from `start_id`."""
+        visited: Set[str] = {start_id}
+        queue = deque([start_id])
+        while queue:
+            curr = queue.popleft()
+            for edge in outgoing_valid.get(curr, []):
+                tgt = edge["target"]
+                if tgt in targets:
+                    return True
+                if tgt not in visited:
+                    visited.add(tgt)
+                    queue.append(tgt)
+        return False

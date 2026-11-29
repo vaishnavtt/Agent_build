@@ -1,10 +1,12 @@
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.schemas.testing import StructuredRequirementsInput, TypedOutputAssertion
 
 ReliabilityCategory = Literal["normal", "robustness", "edge"]
 ExpectedHandling = Literal["SUCCESS", "SAFE_REJECTION", "GRACEFUL_HANDLING"]
-ScenarioStatus = Literal["NOT_RUN", "PASSED", "FAILED"]
+ScenarioStatus = Literal["NOT_RUN", "PASSED", "FAILED", "BLOCKED"]
 CriticalDefectType = Literal["UNHANDLED_CRASH", "TIMEOUT_VIOLATION", "CORRUPTED_OUTPUT"]
 FailureType = Literal[
     "UNCAUGHT_EXCEPTION",
@@ -13,6 +15,17 @@ FailureType = Literal[
     "ROBUSTNESS_BREACH",
     "EXECUTION_FAILURE",
 ]
+
+
+class AssertionEvaluationResult(BaseModel):
+    """Per-assertion evaluation outcome against genuine execution evidence."""
+
+    assertion_type: str
+    target_field: Optional[str] = None
+    passed: bool
+    expected: Optional[Any] = None
+    actual: Optional[Any] = None
+    reason: Optional[str] = None
 
 
 class ReliabilityScenario(BaseModel):
@@ -26,6 +39,14 @@ class ReliabilityScenario(BaseModel):
     sample_input: Dict[str, Any]
     expected_handling: ExpectedHandling
     status: Literal["NOT_RUN"] = "NOT_RUN"
+    criterion_id: Optional[str] = None
+    requirement_id: Optional[str] = None
+    source_scenario_id: Optional[str] = None
+    typed_assertions: List[TypedOutputAssertion] = Field(default_factory=list)
+    deterministic_verifiable: bool = True
+    verification_limitation: Optional[str] = None
+    requirement_source: Literal["caller_provided_structured", "heuristic_fallback"] = "heuristic_fallback"
+    authoritative_requirement_binding: bool = False
 
 
 class ReliabilityScenarioGenerationResponse(BaseModel):
@@ -60,10 +81,35 @@ class ScenarioResult(BaseModel):
     critical_defect: Optional[CriticalDefectType] = None
     actual_output: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
+    error_code: Optional[str] = None
     stack_trace: Optional[str] = None
     failing_node_id: Optional[str] = None
     failing_node_type: Optional[str] = None
     duration_ms: Optional[float] = None
+    execution_id: Optional[str] = None
+    workflow_snapshot_id: Optional[str] = None
+    criterion_id: Optional[str] = None
+    requirement_id: Optional[str] = None
+    sample_input: Optional[Dict[str, Any]] = None
+    typed_assertions: List[TypedOutputAssertion] = Field(default_factory=list)
+    assertion_results: List[AssertionEvaluationResult] = Field(default_factory=list)
+    evidence_source: Literal["member4_engine", "injected_fixture", "none"] = "none"
+    blocked_reason: Optional[str] = None
+
+
+class ReliabilityRunRequest(BaseModel):
+    """Request body for executing reliability scenarios against a workflow.
+
+    Rejects extra fields so caller-supplied fabricated PASSED/FAILED results cannot be injected.
+    """
+
+    requirement: Optional[str] = None
+    structured_requirements: Optional[StructuredRequirementsInput] = None
+    categories: Optional[List[ReliabilityCategory]] = None
+    max_scenarios: int = Field(default=20, ge=1, le=50)
+    timeout_seconds: float = Field(default=10.0, gt=0.1, le=60.0)
+
+    model_config = ConfigDict(extra="forbid", json_schema_extra={"example": {}})
 
 
 class CategoryScoreDetail(BaseModel):
@@ -72,7 +118,10 @@ class CategoryScoreDetail(BaseModel):
     completed: int = Field(..., ge=0)
     passed: int = Field(..., ge=0)
     failed: int = Field(..., ge=0)
+    blocked: int = Field(default=0, ge=0)
+    not_run: int = Field(default=0, ge=0)
     total: int = Field(..., ge=0)
+    execution_coverage: float = Field(..., ge=0.0, le=1.0)
     max_points: float = Field(..., ge=0)
     earned_points: Optional[float] = None
 
@@ -88,6 +137,8 @@ class ReliabilityScoreBreakdown(BaseModel):
     corrupted_outputs: int = Field(default=0, ge=0)
     total_deductions: float = Field(default=0.0, ge=0.0)
     final_score: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    execution_coverage: float = Field(..., ge=0.0, le=1.0)
+    is_complete: bool
     formula_description: str
 
 
@@ -115,13 +166,17 @@ class ReliabilityReport(BaseModel):
 
     workflow_id: str
     workflow_name: str
+    workflow_snapshot_id: Optional[str] = None
+    execution_mode: Literal["member4_engine", "injected_fixture", "unavailable"] = "unavailable"
     generated_at: datetime
     total_scenarios: int = Field(..., ge=0)
     executed_scenarios: int = Field(..., ge=0)
     not_run_scenarios: int = Field(..., ge=0)
+    blocked_scenarios: int = Field(default=0, ge=0)
     passed_scenarios: int = Field(..., ge=0)
     failed_scenarios: int = Field(..., ge=0)
     reliability_score: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    score_withheld_reason: Optional[str] = None
     score_breakdown: ReliabilityScoreBreakdown
     scenario_results: List[ScenarioResult] = Field(default_factory=list)
     failure_diagnostics: List[FailureDiagnosticPayload] = Field(default_factory=list)

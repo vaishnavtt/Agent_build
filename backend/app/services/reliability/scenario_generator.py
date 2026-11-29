@@ -5,6 +5,7 @@ from app.schemas.reliability import (
     ReliabilityCategory,
     ReliabilityScenario,
 )
+from app.schemas.testing import StructuredRequirementsInput
 from app.services.testing.test_case_generator import TestCaseGenerator
 from app.services.validation.workflow_validator import (
     _extract_node_config,
@@ -54,13 +55,19 @@ class ReliabilityScenarioGenerator:
         edges: List[Dict[str, Any]],
         requirement: Optional[str] = None,
         workflow_name: str = "Workflow",
+        structured_requirements: Optional[StructuredRequirementsInput] = None,
     ) -> Tuple[Dict[ReliabilityCategory, List[ReliabilityScenario]], str, bool]:
-        base_cases, _, input_type, input_required = self._base_generator.generate(
+        meta = self._base_generator.generate_detailed(
             nodes=nodes,
             edges=edges,
             requirement=requirement,
             workflow_name=workflow_name,
+            structured_requirements=structured_requirements,
         )
+        base_cases = meta["test_cases"]
+        input_type = meta["input_type_detected"]
+        input_required = meta["input_required"]
+        req_source = meta["requirement_source"]
 
         input_node = next((n for n in nodes if _extract_node_type(n) == "Input"), None)
         input_config = _extract_node_config(input_node) if input_node else {}
@@ -79,10 +86,10 @@ class ReliabilityScenarioGenerator:
         }
 
         for tc in base_cases:
-            if tc.category == "normal":
+            if tc.category in ("normal", "boundary", "conditional", "approval"):
                 rel_cat: ReliabilityCategory = "normal"
                 expected_handling: ExpectedHandling = "SUCCESS"
-            elif tc.category == "invalid":
+            elif tc.category == "invalid" or tc.expected_outcome == "SAFE_REJECTION":
                 rel_cat = "robustness"
                 expected_handling = "SAFE_REJECTION"
             else:
@@ -101,6 +108,14 @@ class ReliabilityScenarioGenerator:
                     sample_input=tc.sample_input,
                     expected_handling=expected_handling,
                     status="NOT_RUN",
+                    criterion_id=tc.criterion_id,
+                    requirement_id=tc.requirement_id,
+                    source_scenario_id=tc.source_scenario_id,
+                    typed_assertions=tc.typed_assertions,
+                    deterministic_verifiable=tc.deterministic_verifiable,
+                    verification_limitation=tc.verification_limitation,
+                    requirement_source=req_source,
+                    authoritative_requirement_binding=False,
                 )
             )
 

@@ -64,7 +64,7 @@ export interface RequirementCoverageItem {
   requirement: string;
   mappedComponent: string;
   covered: boolean;
-  status: 'passed' | 'missing';
+  status: 'passed' | 'missing' | 'not_run' | 'partial';
 }
 
 export interface TestCase {
@@ -74,8 +74,12 @@ export interface TestCase {
   inputSample: string;
   expectedOutput: string;
   actualOutput: string;
-  status: 'passed' | 'failed' | 'running' | 'pending';
+  status: 'passed' | 'failed' | 'running' | 'pending' | 'blocked' | 'unavailable';
   duration: string;
+  criterionId?: string;
+  requirementId?: string;
+  typedAssertions?: string[];
+  verificationLimitation?: string;
 }
 
 export interface ExecutionLogEntry {

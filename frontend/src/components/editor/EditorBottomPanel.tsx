@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Sparkles,
   Activity,
+  HelpCircle,
 } from 'lucide-react';
 import { useWorkflow } from '../../context/WorkflowContext';
 import { ElevatedButton } from '../common/ElevatedButton';
@@ -31,6 +32,14 @@ export const EditorBottomPanel: React.FC = () => {
 
   const errorCount = validationIssues.filter((i) => i.severity === 'error').length;
   const warningCount = validationIssues.filter((i) => i.severity === 'warning').length;
+
+  const testStatusIcon = (status: string) => {
+    if (status === 'passed') return <CheckCircle2 className="w-3 h-3 text-emerald-600" />;
+    if (status === 'failed') return <AlertTriangle className="w-3 h-3 text-rose-600" />;
+    if (status === 'running') return <RotateCcw className="w-3 h-3 text-amber-600 animate-spin" />;
+    if (status === 'blocked' || status === 'unavailable') return <AlertTriangle className="w-3 h-3 text-amber-600" />;
+    return <HelpCircle className="w-3 h-3 text-slate-600" />;
+  };
 
   return (
     <div className="border-t border-[#EAE8E5] bg-white flex flex-col z-20 shadow-glass transition-all duration-200">
@@ -202,10 +211,14 @@ export const EditorBottomPanel: React.FC = () => {
                               ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                               : tc.status === 'running'
                               ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                              : tc.status === 'pending'
+                              ? 'bg-slate-50 text-slate-700 border border-slate-200'
+                              : tc.status === 'unavailable' || tc.status === 'blocked'
+                              ? 'bg-amber-50 text-amber-800 border border-amber-200'
                               : 'bg-rose-50 text-rose-800 border border-rose-200'
                           }`}
                         >
-                          <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                          {testStatusIcon(tc.status)}
                           <span>{tc.status.toUpperCase()}</span>
                         </span>
                       </td>

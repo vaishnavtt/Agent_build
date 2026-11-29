@@ -292,8 +292,12 @@ def test_report_generation_and_failure_diagnostic_payload():
     assert report.executed_scenarios == 2
     assert report.passed_scenarios == 1
     assert report.failed_scenarios == 1
-    # 40 (normal) + 0 (robustness) - 15 (crash) = 25.0
-    assert report.reliability_score == 25.0
+    # The historical formula would be 25, but seven scenarios remain NOT_RUN.
+    # Partial evidence must never publish a misleading reliability score.
+    assert report.reliability_score is None
+    assert report.score_withheld_reason is not None
+    assert report.score_breakdown.execution_coverage < 1.0
+    assert report.score_breakdown.is_complete is False
     assert len(report.failure_diagnostics) == 1
 
     diag = report.failure_diagnostics[0]

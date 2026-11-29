@@ -47,6 +47,20 @@ class ValidationDetails(BaseModel):
     unreachable_node_ids: List[str] = Field(default_factory=list)
     unsupported_node_ids: List[str] = Field(default_factory=list)
     invalid_connection_ids: List[str] = Field(default_factory=list)
+    cycle_node_ids: List[str] = Field(default_factory=list)
+    incompatible_port_connection_ids: List[str] = Field(default_factory=list)
+    unverified_port_connection_ids: List[str] = Field(default_factory=list)
+    approval_violation_node_ids: List[str] = Field(default_factory=list)
+    port_compatibility_status: Literal[
+        "verified", "unverified_insufficient_metadata", "incompatible", "not_applicable"
+    ] = "not_applicable"
+    approval_policy_status: Literal[
+        "verified", "unverified_insufficient_metadata", "violation"
+    ] = "unverified_insufficient_metadata"
+    approval_policy_source: Literal[
+        "trusted_host_policy", "caller_annotations_only", "none"
+    ] = "none"
+    metadata_notices: List[str] = Field(default_factory=list)
     has_input_node: bool = False
     has_output_node: bool = False
     has_path_to_output: bool = False

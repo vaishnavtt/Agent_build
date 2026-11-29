@@ -29,10 +29,8 @@ import {
   COMPONENT_DEFINITIONS,
   INITIAL_NODES,
   INITIAL_EDGES,
-  INITIAL_REQUIREMENT_COVERAGE,
   SAMPLE_FAILURE_LOGS,
   SAMPLE_TEMPLATES,
-  MOCK_TEST_CASES,
   MOCK_EXECUTION_HISTORY,
   RECENT_AGENTS,
 } from '../data/mockData';
@@ -46,6 +44,7 @@ export interface ToastMessage {
 
 interface ValidationMetrics {
   totalComponents: number;
+  totalConnections: number;
   missingConfigsCount: number;
   invalidConnectionsCount: number;
   warningsCount: number;
@@ -57,7 +56,57 @@ interface ValidationMetrics {
   connectionScore: number;
   coverageScore: number;
   overallReadiness: number;
+  totalErrors: number;
+  totalWarnings: number;
+  configurationIssueCount: number;
+  structuralIssueCount: number;
+  uniqueConfigurationNodeCount: number;
+  validConnectionsCount: number;
+  hasPathToOutput: boolean;
 }
+
+type ValidationStatus = 'not_validated' | 'valid' | 'invalid' | 'stale' | 'unavailable';
+
+interface ReliabilityLabState {
+  totalScenarios: number;
+  executedScenarios: number;
+  blockedScenarios: number;
+  notRunScenarios: number;
+  passedScenarios: number;
+  failedScenarios: number;
+  score: number | null;
+  scoreWithheldReason?: string | null;
+  executionMode?: string;
+  summary?: string;
+}
+
+interface RegressionState {
+  status: 'unavailable' | 'ready';
+  message: string;
+}
+
+const EMPTY_VALIDATION_METRICS: ValidationMetrics = {
+  totalComponents: 0,
+  totalConnections: 0,
+  missingConfigsCount: 0,
+  invalidConnectionsCount: 0,
+  warningsCount: 0,
+  totalTests: 0,
+  passedTests: 0,
+  failedTests: 0,
+  structuralScore: 0,
+  configScore: 0,
+  connectionScore: 0,
+  coverageScore: 0,
+  overallReadiness: 0,
+  totalErrors: 0,
+  totalWarnings: 0,
+  configurationIssueCount: 0,
+  structuralIssueCount: 0,
+  uniqueConfigurationNodeCount: 0,
+  validConnectionsCount: 0,
+  hasPathToOutput: false,
+};
 
 interface WorkflowContextType {
   currentPage: PageView;
@@ -96,14 +145,21 @@ interface WorkflowContextType {
   isGenerating: boolean;
   generationStep: number;
   testCases: TestCase[];
-  generateRequirementTests: () => void;
+  generateRequirementTests: () => Promise<void>;
   runTestCases: () => Promise<void>;
   isTesting: boolean;
   validationIssues: ValidationIssue[];
   requirementCoverage: RequirementCoverageItem[];
   validationMetrics: ValidationMetrics;
-  runValidation: () => void;
+  validationStatus: ValidationStatus;
+  runValidation: () => Promise<void>;
   isValidating: boolean;
+  member5Error: string | null;
+  reliabilityLab: ReliabilityLabState | null;
+  isReliabilityRunning: boolean;
+  runReliabilityLab: () => Promise<void>;
+  regressionState: RegressionState | null;
+  checkRegressionAvailability: () => Promise<void>;
   executionHistory: ExecutionRecord[];
   currentExecution: ExecutionRecord | null;
   runAgentExecution: () => Promise<void>;
@@ -189,10 +245,19 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   // Validation, Requirement Coverage & Testing
   const [validationIssues, setValidationIssues] = useState<ValidationIssue[]>([]);
-  const [requirementCoverage, setRequirementCoverage] = useState<RequirementCoverageItem[]>(INITIAL_REQUIREMENT_COVERAGE);
+  const [requirementCoverage, setRequirementCoverage] = useState<RequirementCoverageItem[]>([]);
   const [isValidating, setIsValidating] = useState<boolean>(false);
-  const [testCases, setTestCases] = useState<TestCase[]>(MOCK_TEST_CASES);
+  const [validationMetrics, setValidationMetrics] = useState<ValidationMetrics>(EMPTY_VALIDATION_METRICS);
+  const [validationStatus, setValidationStatus] = useState<ValidationStatus>('not_validated');
+  const [lastValidatedSnapshotKey, setLastValidatedSnapshotKey] = useState<string | null>(null);
+  const [testCases, setTestCases] = useState<TestCase[]>([]);
   const [isTesting, setIsTesting] = useState<boolean>(false);
+  const [member5WorkflowId, setMember5WorkflowId] = useState<string | null>(null);
+  const [member5SnapshotKey, setMember5SnapshotKey] = useState<string | null>(null);
+  const [member5Error, setMember5Error] = useState<string | null>(null);
+  const [reliabilityLab, setReliabilityLab] = useState<ReliabilityLabState | null>(null);
+  const [isReliabilityRunning, setIsReliabilityRunning] = useState(false);
+  const [regressionState, setRegressionState] = useState<RegressionState | null>(null);
 
   // Execution & Self-Repair
   const [executionHistory, setExecutionHistory] = useState<ExecutionRecord[]>(MOCK_EXECUTION_HISTORY);
@@ -680,6 +745,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     const metrics: ValidationMetrics = {
       totalComponents: nodes.length,
+      totalConnections: edges.length,
       missingConfigsCount: errorCount,
       invalidConnectionsCount: isolatedCount,
       warningsCount: warningCount,
@@ -691,120 +757,329 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       connectionScore: connScore,
       coverageScore: 100,
       overallReadiness: overall,
+      totalErrors: errorCount,
+      totalWarnings: warningCount,
+      configurationIssueCount: errorCount,
+      structuralIssueCount: 0,
+      uniqueConfigurationNodeCount: 0,
+      validConnectionsCount: Math.max(0, edges.length - isolatedCount),
+      hasPathToOutput: false,
     };
 
     return { issues, metrics };
   }, [nodes, edges, testCases]);
 
-  const { issues: computedIssues, metrics: validationMetrics } = calculateValidation();
+  const member5Request = useCallback(async (path: string, init?: RequestInit): Promise<Response> => {
+    try {
+      const response = await fetch(path, init);
+      if (response.status !== 404) return response;
+    } catch {
+      // The Vite server has no API proxy in some local setups; use FastAPI directly.
+    }
+    return fetch(`http://localhost:8000${path}`, init);
+  }, []);
 
-  // Run Validation
+  const currentWorkflowPayload = useCallback(() => ({
+    name: activeAgentName,
+    description: activePrompt,
+    version: '1.0.0',
+    nodes: nodes.map((n) => ({
+      id: n.id,
+      type: n.type || 'customWorkflow',
+      position: n.position,
+      data: n.data,
+    })),
+    edges: edges.map((e) => ({
+      id: e.id,
+      source: e.source,
+      target: e.target,
+      sourceHandle: e.sourceHandle,
+      targetHandle: e.targetHandle,
+    })),
+  }), [activeAgentName, activePrompt, nodes, edges]);
+
+  const currentWorkflowSnapshotKey = useCallback(() => {
+    const payload = currentWorkflowPayload();
+    return JSON.stringify({ nodes: payload.nodes, edges: payload.edges, description: payload.description });
+  }, [currentWorkflowPayload]);
+
+  const responseMessage = useCallback(async (response: Response): Promise<string> => {
+    try {
+      const body = await response.json();
+      const detail = body?.detail;
+      if (typeof detail === 'string') return detail;
+      if (detail?.message) return detail.message;
+      return body?.message || `Request failed (${response.status}).`;
+    } catch {
+      return `Request failed (${response.status}).`;
+    }
+  }, []);
+
+  const ensureMember5Workflow = useCallback(async (): Promise<string> => {
+    const payload = currentWorkflowPayload();
+    const snapshotKey = currentWorkflowSnapshotKey();
+    if (member5WorkflowId && member5SnapshotKey === snapshotKey) return member5WorkflowId;
+
+    const response = await member5Request('/api/v1/workflows', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error(await responseMessage(response));
+    const saved = await response.json();
+    setMember5WorkflowId(saved.id);
+    setMember5SnapshotKey(snapshotKey);
+    return saved.id;
+  }, [currentWorkflowPayload, currentWorkflowSnapshotKey, member5Request, member5SnapshotKey, member5WorkflowId, responseMessage]);
+
+  useEffect(() => {
+    if (lastValidatedSnapshotKey && lastValidatedSnapshotKey !== currentWorkflowSnapshotKey()) {
+      setValidationStatus('stale');
+    }
+  }, [currentWorkflowSnapshotKey, lastValidatedSnapshotKey]);
+
+  const mapValidationIssue = useCallback((issue: any): ValidationIssue => {
+    const issueType = String(issue.issue_type || 'VALIDATION_ISSUE').toUpperCase();
+    const connectionTypes = new Set([
+      'INVALID_TARGET_HANDLE', 'INVALID_SOURCE_HANDLE', 'INVALID_CONNECTION',
+      'INCOMPATIBLE_PORT', 'UNVERIFIED_PORT_CONNECTION', 'INVALID_EDGE',
+    ]);
+    const structuralTypes = new Set([
+      'DISCONNECTED_NODE', 'UNREACHABLE_NODE', 'NO_PATH_TO_OUTPUT',
+      'CYCLE_DETECTED', 'MISSING_INPUT_NODE', 'MISSING_OUTPUT_NODE',
+    ]);
+    return {
+      id: `${issueType}-${issue.affected_node_id || issue.affected_connection_id || issue.message}`,
+      nodeId: issue.affected_node_id,
+      componentName: issue.affected_node_id || issue.affected_connection_id || 'Workflow',
+      category: connectionTypes.has(issueType) ? 'connection' : structuralTypes.has(issueType) ? 'structural' : 'configuration',
+      severity: issue.severity,
+      title: issueType,
+      description: issue.message,
+      suggestedFix: 'Review the backend validation detail and update the affected workflow configuration.',
+      canAutoFix: false,
+    };
+  }, []);
+
+  // Member 5 validation is always sourced from the backend response. Local
+  // heuristics remain available only as editor hints and are never presented as
+  // verified validation or readiness evidence.
   const runValidation = useCallback(async () => {
     setIsValidating(true);
+    setMember5Error(null);
     try {
-      if (backendStatus === 'connected') {
-        const payload = {
-          nodes: nodes.map((n) => ({
-            id: n.id,
-            type: (n.data as any)?.componentType || n.type,
-            data: n.data,
-          })),
-          edges: edges.map((e) => ({
-            id: e.id,
-            source: e.source,
-            target: e.target,
-          })),
-        };
-        try {
-          const res = await fetch('/api/v1/workflows/validate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-          });
-          if (res.ok) {
-            setValidationIssues(computedIssues);
-            setIsValidating(false);
-            showToast('Validation Complete', `Readiness score: ${validationMetrics.overallReadiness}%. Verified by backend engine.`, 'info');
-            return;
-          }
-        } catch {
-          // Fall back to local
-        }
-      }
-    } catch {
-      // Fall back to local
-    }
-    setTimeout(() => {
-      setValidationIssues(computedIssues);
+      const workflowId = await ensureMember5Workflow();
+      const response = await member5Request(`/api/v1/workflows/${workflowId}/validate-full`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      if (!response.ok) throw new Error(await responseMessage(response));
+      const report = await response.json();
+      const issues = [...(report.errors || []), ...(report.warnings || [])].map(mapValidationIssue);
+      const details = report.validation_details || {};
+      const invalidConnectionIds = new Set(details.invalid_connection_ids || []);
+      const configurationIssues = issues.filter((issue) => issue.category === 'configuration' && issue.severity === 'error');
+      const structuralIssues = issues.filter((issue) => issue.category === 'structural' && issue.severity === 'error');
+      const configurationNodeIds = new Set(
+        configurationIssues.map((issue) => issue.nodeId).filter((nodeId): nodeId is string => Boolean(nodeId))
+      );
+      setValidationIssues(issues);
+      setValidationMetrics({
+        totalComponents: report.total_nodes,
+        totalConnections: report.total_connections,
+        missingConfigsCount: configurationIssues.length,
+        invalidConnectionsCount: invalidConnectionIds.size,
+        warningsCount: (report.warnings || []).length,
+        totalTests: testCases.length,
+        passedTests: testCases.filter((item) => item.status === 'passed').length,
+        failedTests: testCases.filter((item) => item.status === 'failed').length,
+        structuralScore: details.score_breakdown?.structural_score ?? 0,
+        configScore: details.score_breakdown?.configuration_score ?? 0,
+        connectionScore: details.score_breakdown?.connection_score ?? 0,
+        coverageScore: 0,
+        overallReadiness: report.readiness_score,
+        totalErrors: (report.errors || []).length,
+        totalWarnings: (report.warnings || []).length,
+        configurationIssueCount: configurationIssues.length,
+        structuralIssueCount: structuralIssues.length,
+        uniqueConfigurationNodeCount: configurationNodeIds.size,
+        validConnectionsCount: Math.max(0, report.total_connections - invalidConnectionIds.size),
+        hasPathToOutput: Boolean(details.has_path_to_output),
+      });
+      setLastValidatedSnapshotKey(currentWorkflowSnapshotKey());
+      setValidationStatus(report.is_valid ? 'valid' : 'invalid');
+      showToast('Validation Complete', `Backend readiness score: ${report.readiness_score}%.`, report.is_valid ? 'info' : 'warning');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Backend validation is unavailable.';
+      setMember5Error(message);
+      setValidationIssues([]);
+      setValidationStatus('unavailable');
+      showToast('Validation Unavailable', message, 'warning');
+    } finally {
       setIsValidating(false);
-      showToast('Validation Complete', `Calculated readiness: ${validationMetrics.overallReadiness}%. ${validationMetrics.missingConfigsCount} errors, ${validationMetrics.warningsCount} warnings.`, 'info');
-    }, 450);
-  }, [backendStatus, nodes, edges, computedIssues, validationMetrics, showToast]);
+    }
+  }, [currentWorkflowSnapshotKey, ensureMember5Workflow, mapValidationIssue, member5Request, responseMessage, showToast, testCases]);
 
-  // Generate Requirement-Based Test Cases (Step 9)
-  const generateRequirementTests = useCallback(() => {
-    const generated: TestCase[] = [
-      {
-        id: `tc-gen-1`,
-        name: 'Requirement 1: PDF Resume Ingestion & Parsing',
-        targetComponent: 'Read Resume PDF',
-        inputSample: 'candidate_resume.pdf with technical skills section',
-        expectedOutput: 'Extracted structured text, skills list, and work experience',
-        actualOutput: 'Extracted 1,420 words and 24 skills verified',
-        status: 'passed',
-        duration: '0.4s',
-      },
-      {
-        id: `tc-gen-2`,
-        name: 'Requirement 2: Gemini Skill Benchmarking & Score',
-        targetComponent: 'Evaluate Fit (Gemini)',
-        inputSample: 'Skills: React, TypeScript, Python against Senior Fullstack job description',
-        expectedOutput: 'Objective suitability score between 1-10 with detailed pros/cons',
-        actualOutput: 'Fit Score: 8.5/10 — Full engineering alignment',
-        status: 'passed',
-        duration: '1.1s',
-      },
-      {
-        id: `tc-gen-3`,
-        name: 'Requirement 3: Threshold Evaluation (Score >= 7)',
-        targetComponent: 'Check Score Threshold',
-        inputSample: 'Score = 8.5',
-        expectedOutput: 'Route to interview approval gate',
-        actualOutput: 'Branch to True: Interview Approval dispatched',
-        status: 'passed',
-        duration: '0.1s',
-      },
-      {
-        id: `tc-gen-4`,
-        name: 'Requirement 4: Evaluation Report Synthesis & Delivery',
-        targetComponent: 'Evaluation Report',
-        inputSample: 'Candidate scorecard and decision status',
-        expectedOutput: 'Complete evaluation brief delivered to hiring dashboard',
-        actualOutput: 'Evaluation summary scorecard published successfully',
-        status: 'passed',
-        duration: '0.3s',
-      },
-    ];
+  // Generate structured NOT_RUN test cases from the backend. They become a
+  // visible contract, not execution proof.
+  const generateRequirementTests = useCallback(async () => {
+    setIsTesting(true);
+    setMember5Error(null);
+    try {
+      const workflowId = await ensureMember5Workflow();
+      const response = await member5Request(`/api/v1/workflows/${workflowId}/tests/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requirement: activePrompt }),
+      });
+      if (!response.ok) throw new Error(await responseMessage(response));
+      const report = await response.json();
+      const generated: TestCase[] = (report.test_cases || []).map((item: any) => ({
+        id: item.test_case_id,
+        name: item.name,
+        targetComponent: item.criterion_id || item.requirement_id || 'Workflow',
+        inputSample: JSON.stringify(item.sample_input),
+        expectedOutput: item.expected_behavior,
+        actualOutput: 'NOT_RUN — ready for controlled server-side execution.',
+        status: 'pending',
+        duration: '—',
+        criterionId: item.criterion_id || undefined,
+        requirementId: item.requirement_id || undefined,
+        typedAssertions: (item.typed_assertions || []).map((assertion: any) => assertion.assertion_type),
+        verificationLimitation: item.verification_limitation || undefined,
+      }));
+      setTestCases(generated);
+      setRequirementCoverage((report.criterion_ids_covered || []).map((criterionId: string) => ({
+        id: criterionId,
+        requirement: criterionId,
+        mappedComponent: 'Structured backend test generation',
+        covered: true,
+        status: report.partially_verifiable_criterion_ids?.includes(criterionId) ? 'partial' : 'not_run',
+      })));
+      setValidationMetrics((previous) => ({ ...previous, totalTests: generated.length }));
+      showToast('Tests Generated', `${generated.length} backend test case(s) created with status NOT_RUN.`, 'info');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Backend test generation is unavailable.';
+      setMember5Error(message);
+      showToast('Test Generation Unavailable', message, 'warning');
+    } finally {
+      setIsTesting(false);
+    }
+  }, [activePrompt, ensureMember5Workflow, member5Request, responseMessage, showToast]);
 
-    setTestCases(generated);
-    showToast('Test Cases Generated', `Synthesized 4 test cases covering all original agent requirements.`, 'success');
-  }, [showToast]);
-
-  // Run Test Cases Simulation (Step 10)
+  // Execute backend-generated tests through the same controlled adapter used by
+  // Reliability Lab. BLOCKED is shown as evidence unavailable, never as pass.
   const runTestCases = useCallback(async () => {
     setIsTesting(true);
-    setTestCases((prev) => prev.map((tc) => ({ ...tc, status: 'running' })));
-
-    for (let i = 0; i < testCases.length; i++) {
-      await new Promise((r) => setTimeout(r, 450));
-      setTestCases((prev) =>
-        prev.map((tc, idx) => (idx === i ? { ...tc, status: 'passed' } : tc))
+    setMember5Error(null);
+    try {
+      const workflowId = await ensureMember5Workflow();
+      const response = await member5Request(`/api/v1/workflows/${workflowId}/tests/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requirement: activePrompt }),
+      });
+      if (!response.ok) throw new Error(await responseMessage(response));
+      const report = await response.json();
+      const resultById = new Map<string, any>((report.results || []).map((item: any) => [item.test_case_id, item]));
+      const executedCases: TestCase[] = (report.test_cases || []).map((item: any) => {
+        const result = resultById.get(item.test_case_id);
+        const status = result?.status === 'PASSED' ? 'passed'
+          : result?.status === 'FAILED' ? 'failed'
+          : result?.status === 'BLOCKED' ? 'blocked' : 'unavailable';
+        return {
+          id: item.test_case_id,
+          name: item.name,
+          targetComponent: item.criterion_id || item.requirement_id || 'Workflow',
+          inputSample: JSON.stringify(item.sample_input),
+          expectedOutput: item.expected_behavior,
+          actualOutput: result?.blocked_reason || result?.error_message || result?.actual_status || 'No execution evidence returned.',
+          status,
+          duration: result?.duration_ms == null ? '—' : `${result.duration_ms}ms`,
+          criterionId: item.criterion_id || undefined,
+          requirementId: item.requirement_id || undefined,
+          typedAssertions: (item.typed_assertions || []).map((assertion: any) => assertion.assertion_type),
+          verificationLimitation: item.verification_limitation || undefined,
+        };
+      });
+      setTestCases(executedCases);
+      setValidationMetrics((previous) => ({
+        ...previous,
+        totalTests: report.total_tests,
+        passedTests: report.passed_tests,
+        failedTests: report.failed_tests,
+      }));
+      showToast(
+        report.blocked_tests > 0 ? 'Test Execution Blocked' : 'Test Execution Complete',
+        report.summary,
+        report.blocked_tests > 0 ? 'warning' : 'info',
       );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Generated test execution is unavailable.';
+      setMember5Error(message);
+      showToast('Test Execution Unavailable', message, 'warning');
+    } finally {
+      setIsTesting(false);
     }
+  }, [activePrompt, ensureMember5Workflow, member5Request, responseMessage, showToast]);
 
-    setIsTesting(false);
-    showToast('Tests Completed', 'All test scenarios passed successfully with 100% requirement coverage.', 'success');
-  }, [testCases.length, showToast]);
+  const runReliabilityLab = useCallback(async () => {
+    setIsReliabilityRunning(true);
+    setMember5Error(null);
+    try {
+      const workflowId = await ensureMember5Workflow();
+      const scenarioResponse = await member5Request(`/api/v1/workflows/${workflowId}/reliability/scenarios`, {
+        method: 'POST',
+      });
+      if (!scenarioResponse.ok) throw new Error(await responseMessage(scenarioResponse));
+      const scenarios = await scenarioResponse.json();
+      const runResponse = await member5Request(`/api/v1/workflows/${workflowId}/reliability/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      if (!runResponse.ok) throw new Error(await responseMessage(runResponse));
+      const report = await runResponse.json();
+      setReliabilityLab({
+        totalScenarios: report.total_scenarios ?? scenarios.total_scenarios,
+        executedScenarios: report.executed_scenarios,
+        blockedScenarios: report.blocked_scenarios,
+        notRunScenarios: report.not_run_scenarios,
+        passedScenarios: report.passed_scenarios,
+        failedScenarios: report.failed_scenarios,
+        score: report.reliability_score,
+        scoreWithheldReason: report.score_withheld_reason,
+        executionMode: report.execution_mode,
+        summary: report.summary,
+      });
+      showToast(
+        report.reliability_score === null ? 'Reliability Evidence Incomplete' : 'Reliability Lab Complete',
+        report.score_withheld_reason || report.summary,
+        report.reliability_score === null ? 'warning' : 'info',
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Reliability Lab is unavailable.';
+      setMember5Error(message);
+      showToast('Reliability Lab Unavailable', message, 'warning');
+    } finally {
+      setIsReliabilityRunning(false);
+    }
+  }, [ensureMember5Workflow, member5Request, responseMessage, showToast]);
+
+  const checkRegressionAvailability = useCallback(async () => {
+    try {
+      const workflowId = await ensureMember5Workflow();
+      const response = await member5Request(`/api/v1/workflows/${workflowId}/regression/compare`, { method: 'POST' });
+      const message = await responseMessage(response);
+      setRegressionState(response.status === 503
+        ? { status: 'unavailable', message: `REGRESSION_EVIDENCE_UNAVAILABLE — ${message}` }
+        : { status: 'ready', message });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Regression verification is unavailable.';
+      setRegressionState({ status: 'unavailable', message });
+    }
+  }, [ensureMember5Workflow, member5Request, responseMessage]);
 
   // Live Agent Execution Simulation
   const runAgentExecution = useCallback(async () => {
@@ -1126,8 +1401,15 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         validationIssues,
         requirementCoverage,
         validationMetrics,
+        validationStatus,
         runValidation,
         isValidating,
+        member5Error,
+        reliabilityLab,
+        isReliabilityRunning,
+        runReliabilityLab,
+        regressionState,
+        checkRegressionAvailability,
         executionHistory,
         currentExecution,
         runAgentExecution,

@@ -203,3 +203,313 @@ def test_generate_tests_invalid_workflow_returns_400():
 def test_generate_tests_nonexistent_workflow_returns_404():
     res = client.post("/api/v1/workflows/does-not-exist-999/tests/generate")
     assert res.status_code == 404
+
+
+def test_structured_requirements_ingestion_traceability_and_typed_assertions():
+    wf_id = _create_workflow(input_type="json", required=True)
+    try:
+        payload = {
+            "structured_requirements": {
+                "project_objective": "Evaluate candidate fit and route approvals.",
+                "acceptance_criteria": [
+                    {
+                        "id": "AC1",
+                        "requirement_id": "REQ-1",
+                        "criteria": "Return JSON scorecard with score and summary",
+                        "pass_condition": "Output contains score and summary",
+                    },
+                    {
+                        "id": "AC2",
+                        "requirement_id": "REQ-2",
+                        "criteria": "Score must stay within 0 to 100",
+                        "min_value": 0.0,
+                        "max_value": 100.0,
+                        "sample_input": {"input": {"score": 100}},
+                    },
+                    {
+                        "id": "AC3",
+                        "requirement_id": "REQ-3",
+                        "criteria": "Route high scores to approved branch",
+                        "expected_branch": "true",
+                        "sample_input": {"input": {"score": 85}},
+                    },
+                    {
+                        "id": "AC4",
+                        "requirement_id": "REQ-4",
+                        "criteria": "Pause for human approval before hiring offer",
+                        "expected_approval_state": "WAITING_FOR_APPROVAL",
+                        "sample_input": {"input": {"candidate_id": "c-42"}},
+                    },
+                    {
+                        "id": "AC5",
+                        "requirement_id": "REQ-5",
+                        "criteria": "The tone should feel empathetic and encouraging",
+                    },
+                ],
+                "test_scenarios": [
+                    {
+                        "test_id": "TS1",
+                        "requirement_id": "AC1",
+                        "test_description": "Valid candidate JSON produces scorecard",
+                        "test_input": {"input": {"skills": ["Python"]}},
+                        "expected_output": {"score": 90, "summary": "Strong"},
+                        "expected_status": "SUCCESS",
+                        "pass_fail_condition": "Scorecard returned",
+                        "scenario_type": "positive",
+                    },
+                    {
+                        "test_id": "TS2",
+                        "requirement_id": "AC1",
+                        "test_description": "Empty candidate payload is safely rejected",
+                        "test_input": {"input": {}},
+                        "expected_output": "",
+                        "expected_status": "FAILED",
+                        "pass_fail_condition": "Safe rejection on empty payload",
+                        "scenario_type": "negative",
+                    },
+                ],
+                "edge_cases": [
+                    {
+                        "scenario_id": "EC1",
+                        "description": "Null payload boundary",
+                        "input_condition": "null input",
+                        "expected_outcome": "SAFE_REJECTION",
+                    }
+                ],
+            }
+        }
+        res = client.post(f"/api/v1/workflows/{wf_id}/tests/generate", json=payload)
+        assert res.status_code == 200
+        body = res.json()
+
+        assert body["requirement_source"] == "caller_provided_structured"
+        assert body["authoritative_requirement_binding"] is False
+        assert set(body["criterion_ids_covered"]) == {"AC1", "AC2", "AC3", "AC4"}
+        assert body["unverifiable_criterion_ids"] == ["AC5"]
+
+        tcs = body["test_cases"]
+        assert all(tc["status"] == "NOT_RUN" for tc in tcs)
+
+        # Multiple tests linked to AC1
+        ac1_tests = [tc for tc in tcs if tc["criterion_id"] == "AC1"]
+        assert len(ac1_tests) == 2
+        assert {tc["source_scenario_id"] for tc in ac1_tests} == {"TS1", "TS2"}
+        ts1 = next(tc for tc in ac1_tests if tc["source_scenario_id"] == "TS1")
+        assert ts1["category"] == "normal"
+        assert ts1["expected_outcome"] == "SUCCESS"
+        assert any(a["assertion_type"] == "required_fields" and set(a["required_fields"]) == {"score", "summary"} for a in ts1["typed_assertions"])
+
+        ts2 = next(tc for tc in ac1_tests if tc["source_scenario_id"] == "TS2")
+        assert ts2["category"] == "invalid"
+        assert ts2["expected_outcome"] == "SAFE_REJECTION"
+
+        # Boundary, Conditional, Approval, Unverifiable, Edge
+        ac2 = next(tc for tc in tcs if tc["criterion_id"] == "AC2")
+        assert ac2["category"] == "boundary"
+        assert any(a["assertion_type"] == "numeric_range" and a["min_value"] == 0.0 and a["max_value"] == 100.0 for a in ac2["typed_assertions"])
+
+        ac3 = next(tc for tc in tcs if tc["criterion_id"] == "AC3")
+        assert ac3["category"] == "conditional"
+        assert any(a["assertion_type"] == "conditional_branch" and a["expected_branch"] == "true" for a in ac3["typed_assertions"])
+
+        ac4 = next(tc for tc in tcs if tc["criterion_id"] == "AC4")
+        assert ac4["category"] == "approval"
+        assert ac4["expected_outcome"] == "WAITING_FOR_APPROVAL"
+        assert any(a["assertion_type"] == "approval_state" and a["expected_approval_state"] == "WAITING_FOR_APPROVAL" for a in ac4["typed_assertions"])
+
+        ac5 = next(tc for tc in tcs if tc["criterion_id"] == "AC5")
+        assert ac5["deterministic_verifiable"] is False
+        assert ac5["expected_outcome"] == "UNVERIFIABLE_SEMANTIC"
+        assert ac5["verification_limitation"] is not None
+
+        ec1 = next(tc for tc in tcs if tc["source_scenario_id"] == "EC1")
+        assert ec1["category"] == "edge"
+        assert ec1["expected_outcome"] == "SAFE_REJECTION"
+    finally:
+        client.delete(f"/api/v1/workflows/{wf_id}")
+
+
+def test_duplicate_or_malformed_criterion_ids_rejected():
+    wf_id = _create_workflow(input_type="text", required=True)
+    try:
+        dup_payload = {
+            "structured_requirements": {
+                "acceptance_criteria": [
+                    {"id": "AC1", "criteria": "First"},
+                    {"id": "AC1", "criteria": "Duplicate"},
+                ]
+            }
+        }
+        res_dup = client.post(f"/api/v1/workflows/{wf_id}/tests/generate", json=dup_payload)
+        assert res_dup.status_code == 400
+        assert "Duplicate AcceptanceCriterion id" in res_dup.json()["detail"]
+
+        empty_payload = {
+            "structured_requirements": {
+                "acceptance_criteria": [
+                    {"id": "   ", "criteria": "Missing ID"},
+                ]
+            }
+        }
+        res_empty = client.post(f"/api/v1/workflows/{wf_id}/tests/generate", json=empty_payload)
+        assert res_empty.status_code == 400
+        assert "empty or malformed" in res_empty.json()["detail"]
+    finally:
+        client.delete(f"/api/v1/workflows/{wf_id}")
+
+
+def test_missing_structured_requirements_uses_heuristic_fallback():
+    wf_id = _create_workflow(input_type="text", required=True)
+    try:
+        res = client.post(f"/api/v1/workflows/{wf_id}/tests/generate", json={})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["requirement_source"] == "heuristic_fallback"
+        assert body["authoritative_requirement_binding"] is False
+        assert body["criterion_ids_covered"] == []
+        assert body["executed_verified_criterion_ids"] == []
+        assert all(tc["generation_source"] == "heuristic_fallback" for tc in body["test_cases"])
+        assert all(tc["status"] == "NOT_RUN" for tc in body["test_cases"])
+    finally:
+        client.delete(f"/api/v1/workflows/{wf_id}")
+
+
+def test_requirement_to_criterion_mapping_ambiguous_unknown_and_partial_coverage():
+    wf_id = _create_workflow(input_type="json", required=True)
+    try:
+        payload = {
+            "structured_requirements": {
+                "acceptance_criteria": [
+                    {"id": "AC_SINGLE", "requirement_id": "FR_UNIQUE", "criteria": "Unique FR mapping"},
+                    {"id": "AC_S1", "requirement_id": "FR_SHARED", "criteria": "First shared criterion"},
+                    {"id": "AC_S2", "requirement_id": "FR_SHARED", "criteria": "Second shared criterion"},
+                    {"id": "AC_PARTIAL", "requirement_id": "FR_PARTIAL", "criteria": "Partially verifiable criterion"},
+                ],
+                "test_scenarios": [
+                    {
+                        "test_id": "TS_UNIQ",
+                        "requirement_id": "FR_UNIQUE",
+                        "test_description": "Exact output check via unique FR",
+                        "test_input": {"input": {"x": 1}},
+                        "expected_output": {"score": 95, "status": "ok"},
+                        "assert_exact_output": True,
+                        "expected_status": "SUCCESS",
+                        "pass_fail_condition": "Exact match required",
+                        "scenario_type": "positive",
+                    },
+                    {
+                        "test_id": "TS_AMB",
+                        "requirement_id": "FR_SHARED",
+                        "test_description": "Shared FR reference is ambiguous",
+                        "test_input": {"input": {"x": 2}},
+                        "expected_output": {"ok": True},
+                        "expected_status": "SUCCESS",
+                        "pass_fail_condition": "Returns ok",
+                        "scenario_type": "positive",
+                    },
+                    {
+                        "test_id": "TS_ORPHAN",
+                        "requirement_id": "REQ-DOES-NOT-EXIST",
+                        "test_description": "Orphaned reference",
+                        "test_input": {"input": {"x": 3}},
+                        "expected_output": "Illustrative text only",
+                        "expected_status": "SUCCESS",
+                        "pass_fail_condition": "Looks good",
+                        "scenario_type": "positive",
+                    },
+                    {
+                        "test_id": "TS_P1",
+                        "requirement_id": "AC_PARTIAL",
+                        "test_description": "Deterministic part",
+                        "test_input": {"input": {"x": 4}},
+                        "expected_output": {"total": 10},
+                        "assert_exact_output": True,
+                        "expected_status": "SUCCESS",
+                        "pass_fail_condition": "total == 10",
+                        "scenario_type": "positive",
+                    },
+                    {
+                        "test_id": "TS_P2",
+                        "requirement_id": "AC_PARTIAL",
+                        "test_description": "Semantic illustrative part",
+                        "test_input": {"input": {"x": 5}},
+                        "expected_output": "Helpful and polite summary",
+                        "expected_status": "SUCCESS",
+                        "pass_fail_condition": "Tone is polite",
+                        "scenario_type": "positive",
+                    },
+                ],
+            }
+        }
+        res = client.post(f"/api/v1/workflows/{wf_id}/tests/generate", json=payload)
+        assert res.status_code == 200
+        body = res.json()
+
+        assert body["executed_verified_criterion_ids"] == []
+        assert body["criterion_ids_covered"] == ["AC_SINGLE"]
+        assert body["partially_verifiable_criterion_ids"] == ["AC_PARTIAL"]
+        assert set(body["unverifiable_criterion_ids"]) == {"AC_S1", "AC_S2"}
+        assert body["ambiguous_reference_ids"] == ["TS_AMB"]
+        assert body["unknown_reference_ids"] == ["TS_ORPHAN"]
+        assert len(body["reference_warnings"]) == 2
+
+        tcs = body["test_cases"]
+        assert all(tc["status"] == "NOT_RUN" for tc in tcs)
+
+        ts_uniq = next(tc for tc in tcs if tc["source_scenario_id"] == "TS_UNIQ")
+        assert ts_uniq["criterion_id"] == "AC_SINGLE"
+        assert ts_uniq["requirement_id"] == "FR_UNIQUE"
+        # Exact expected values preserved (not weakened to required_fields only)
+        assert any(
+            a["assertion_type"] == "exact_value" and a["target_field"] == "score" and a["expected_value"] == 95
+            for a in ts_uniq["typed_assertions"]
+        )
+
+        ts_amb = next(tc for tc in tcs if tc["source_scenario_id"] == "TS_AMB")
+        assert ts_amb["criterion_id"] is None
+        assert ts_amb["requirement_id"] == "FR_SHARED"
+
+        ts_orphan = next(tc for tc in tcs if tc["source_scenario_id"] == "TS_ORPHAN")
+        assert ts_orphan["criterion_id"] is None
+        assert ts_orphan["deterministic_verifiable"] is False
+        assert ts_orphan["expected_outcome"] == "UNVERIFIABLE_SEMANTIC"
+    finally:
+        client.delete(f"/api/v1/workflows/{wf_id}")
+
+
+def test_invalid_typed_assertions_and_contradictions_rejected():
+    from pydantic import ValidationError
+    from app.schemas.testing import TestCaseSchema, TypedOutputAssertion
+
+    with pytest.raises(ValidationError):
+        TypedOutputAssertion(assertion_type="unknown_type")
+
+    with pytest.raises(ValidationError):
+        TypedOutputAssertion(assertion_type="numeric_range")
+
+    with pytest.raises(ValidationError):
+        TypedOutputAssertion(assertion_type="numeric_range", min_value=10.0, max_value=5.0)
+
+    with pytest.raises(ValidationError):
+        TypedOutputAssertion(assertion_type="length_range", min_value=-1.0, max_value=5.0)
+
+    with pytest.raises(ValidationError):
+        TypedOutputAssertion(assertion_type="exact_value")
+
+    with pytest.raises(ValidationError):
+        TypedOutputAssertion(assertion_type="conditional_branch", expected_branch="   ")
+
+    with pytest.raises(ValidationError):
+        TypedOutputAssertion(assertion_type="approval_state")
+
+    with pytest.raises(ValidationError):
+        TestCaseSchema(
+            test_case_id="tc-bad",
+            name="Bad",
+            description="Contradictory",
+            category="normal",
+            sample_input={"input": "x"},
+            expected_behavior="Fail",
+            expected_outcome="SUCCESS",
+            typed_assertions=[TypedOutputAssertion(assertion_type="safe_rejection", expected_value="FAILED")],
+        )

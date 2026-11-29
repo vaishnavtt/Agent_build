@@ -27,7 +27,8 @@ class ReliabilityScorer:
         "Reliability Score = max(0, min(100, Normal(40) + Robustness(30) + Edge(30) - Deductions)). "
         "Each category is scored proportionally from completed scenarios that passed. "
         "Deductions: -15 per confirmed unhandled crash, -10 per timeout violation, -20 per corrupted output. "
-        "NOT_RUN scenarios are excluded; returns None if zero scenarios have been executed."
+        "A score is published only after every generated scenario has genuine PASSED or FAILED "
+        "evidence; BLOCKED and NOT_RUN scenarios make the score incomplete and return None."
     )
 
     def score(self, results: List[ScenarioResult]) -> ReliabilityScoreBreakdown:
@@ -35,6 +36,8 @@ class ReliabilityScorer:
         completed_counts: Dict[ReliabilityCategory, int] = {"normal": 0, "robustness": 0, "edge": 0}
         passed_counts: Dict[ReliabilityCategory, int] = {"normal": 0, "robustness": 0, "edge": 0}
         failed_counts: Dict[ReliabilityCategory, int] = {"normal": 0, "robustness": 0, "edge": 0}
+        blocked_counts: Dict[ReliabilityCategory, int] = {"normal": 0, "robustness": 0, "edge": 0}
+        not_run_counts: Dict[ReliabilityCategory, int] = {"normal": 0, "robustness": 0, "edge": 0}
 
         unhandled_crashes = 0
         timeout_violations = 0
@@ -44,6 +47,10 @@ class ReliabilityScorer:
             cat = res.category
             total_counts[cat] += 1
             if res.status == "NOT_RUN":
+                not_run_counts[cat] += 1
+                continue
+            if res.status == "BLOCKED":
+                blocked_counts[cat] += 1
                 continue
 
             completed_counts[cat] += 1
@@ -68,6 +75,8 @@ class ReliabilityScorer:
             comp = completed_counts[cat]
             pas = passed_counts[cat]
             fail = failed_counts[cat]
+            blocked = blocked_counts[cat]
+            not_run = not_run_counts[cat]
             tot = total_counts[cat]
 
             if total_executed == 0 or comp == 0:
@@ -80,7 +89,10 @@ class ReliabilityScorer:
                 completed=comp,
                 passed=pas,
                 failed=fail,
+                blocked=blocked,
+                not_run=not_run,
                 total=tot,
+                execution_coverage=round(comp / tot, 4) if tot else 1.0,
                 max_points=max_pts,
                 earned_points=earned,
             )
@@ -92,7 +104,9 @@ class ReliabilityScorer:
         )
 
         final_score: Optional[float] = None
-        if total_executed > 0:
+        total_scenarios = sum(total_counts.values())
+        is_complete = total_scenarios > 0 and total_executed == total_scenarios
+        if is_complete:
             final_score = round(max(0.0, min(100.0, earned_sum - total_deductions)), 2)
 
         return ReliabilityScoreBreakdown(
@@ -104,5 +118,7 @@ class ReliabilityScorer:
             corrupted_outputs=corrupted_outputs,
             total_deductions=total_deductions,
             final_score=final_score,
+            execution_coverage=round(total_executed / total_scenarios, 4) if total_scenarios else 0.0,
+            is_complete=is_complete,
             formula_description=self.FORMULA_DESCRIPTION,
         )

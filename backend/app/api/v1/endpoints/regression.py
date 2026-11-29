@@ -1,6 +1,6 @@
 import json
-from typing import Any, Dict, List
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import Any, Dict, List, Optional
+from fastapi import APIRouter, Body, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
@@ -33,13 +33,14 @@ def _ensure_list(value: Any) -> List[Dict[str, Any]]:
     status_code=status.HTTP_200_OK,
     summary="Compare Pre-Repair and Post-Repair Results",
     description=(
-        "Compares a pre-repair BaselineSnapshot against genuine post-repair ScenarioResults "
-        "to classify FIXED, UNRESOLVED, STABLE, REGRESSION, and INCOMPLETE transitions."
+        "Reserved for server-verified immutable execution evidence. The local member-5 "
+        "branch does not contain the authoritative execution-record and revision contracts, "
+        "so caller-provided statuses are fail-closed and cannot establish a regression verdict."
     ),
 )
 def compare_regression_results(
     workflow_id: str,
-    payload: RegressionCompareRequest,
+    payload: Optional[RegressionCompareRequest] = Body(default=None),
     db: Session = Depends(get_db),
 ) -> RegressionReport:
     service = WorkflowService(db)
@@ -50,23 +51,20 @@ def compare_regression_results(
             detail=f"Workflow with ID '{workflow_id}' not found.",
         )
 
-    nodes = _ensure_list(workflow.nodes)
-    edges = _ensure_list(workflow.edges)
-
-    post_version = payload.post_repair_version or workflow.version
-    post_fingerprint = payload.post_repair_fingerprint or compute_workflow_fingerprint(nodes, edges)
-
-    reg_service = RegressionService()
-    try:
-        return reg_service.compare_and_report(
-            workflow_id=workflow_id,
-            baseline=payload.baseline,
-            post_repair_results=payload.post_repair_results,
-            post_repair_version=post_version,
-            post_repair_fingerprint=post_fingerprint,
-        )
-    except RegressionComparisonError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        )
+    # Do not treat request bodies as execution evidence.  Member 4's remote
+    # contract persists execution records, immutable workflow revisions, and
+    # owner checks; none of those models/services are present on member-5.
+    # Returning a report here would let a caller manufacture PASSED results and
+    # obtain VERIFIED_SUCCESS, which is worse than an unavailable integration.
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={
+            "code": "REGRESSION_EVIDENCE_UNAVAILABLE",
+            "message": (
+                "Regression comparison requires authoritative, server-verified baseline "
+                "and candidate execution evidence bound to immutable workflow revisions. "
+                "That persistence contract is unavailable on this branch; caller-supplied "
+                "statuses and fingerprints are intentionally not trusted."
+            ),
+        },
+    )

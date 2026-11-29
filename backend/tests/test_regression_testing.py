@@ -243,7 +243,7 @@ def test_workflow_id_mismatch_raises_error():
         svc.compare_and_report("wf-1", baseline, [_post_result("s1", "PASSED")])
 
 
-def test_regression_compare_endpoint_and_404():
+def test_regression_compare_endpoint_fails_closed_and_404():
     wf_id = _create_persisted_workflow()
     try:
         payload = {
@@ -274,13 +274,9 @@ def test_regression_compare_endpoint_and_404():
             ],
         }
         res = client.post(f"/api/v1/workflows/{wf_id}/regression/compare", json=payload)
-        assert res.status_code == 200
+        assert res.status_code == 503
         body = res.json()
-        assert body["workflow_id"] == wf_id
-        assert body["verdict"] == "VERIFIED_SUCCESS"
-        assert body["fixed_count"] == 1
-        assert body["delta_score"] == 40.0
-        assert body["post_repair_fingerprint"] is not None
+        assert body["detail"]["code"] == "REGRESSION_EVIDENCE_UNAVAILABLE"
     finally:
         client.delete(f"/api/v1/workflows/{wf_id}")
 
@@ -345,8 +341,8 @@ def test_regression_compare_endpoint_rejects_duplicate_baseline_scenario_ids():
             ],
         }
         res = client.post(f"/api/v1/workflows/{wf_id}/regression/compare", json=payload)
-        assert res.status_code == 400
-        assert "Duplicate scenario_id" in res.json()["detail"]
+        assert res.status_code == 503
+        assert res.json()["detail"]["code"] == "REGRESSION_EVIDENCE_UNAVAILABLE"
     finally:
         client.delete(f"/api/v1/workflows/{wf_id}")
 
@@ -381,10 +377,18 @@ def test_regression_compare_endpoint_mismatched_workflow_id():
             ],
         }
         res = client.post(f"/api/v1/workflows/{wf_id}/regression/compare", json=payload)
-        assert res.status_code == 400
-        detail = res.json()["detail"]
-        assert "Workflow ID mismatch" in detail
-        assert wf_id in detail
-        assert "different-workflow-id" in detail
+        assert res.status_code == 503
+        assert res.json()["detail"]["code"] == "REGRESSION_EVIDENCE_UNAVAILABLE"
+    finally:
+        client.delete(f"/api/v1/workflows/{wf_id}")
+
+
+def test_regression_compare_endpoint_without_client_evidence_is_unavailable():
+    """The frontend may probe availability without constructing untrusted evidence."""
+    wf_id = _create_persisted_workflow()
+    try:
+        response = client.post(f"/api/v1/workflows/{wf_id}/regression/compare")
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "REGRESSION_EVIDENCE_UNAVAILABLE"
     finally:
         client.delete(f"/api/v1/workflows/{wf_id}")

@@ -1,12 +1,25 @@
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from app.schemas.testing import TestCaseSchema, TestCategory
+from app.schemas.testing import (
+    ExpectedOutcome,
+    StructuredAcceptanceCriterionInput,
+    StructuredEdgeCaseInput,
+    StructuredRequirementsInput,
+    StructuredTestScenarioInput,
+    TestCaseSchema,
+    TestCategory,
+    TypedOutputAssertion,
+)
 from app.services.validation.node_catalog import get_node_definition
 from app.services.validation.workflow_validator import (
     _extract_node_config,
     _extract_node_label,
     _extract_node_type,
 )
+
+
+class StructuredRequirementError(ValueError):
+    """Raised when structured requirement input contains malformed or duplicate identifiers."""
 
 
 def _normalize_input_type(raw_input_type: Any) -> str:
@@ -33,14 +46,36 @@ class TestCaseGenerator:
         requirement: Optional[str] = None,
         workflow_name: str = "Workflow",
         categories: Optional[List[TestCategory]] = None,
+        structured_requirements: Optional[StructuredRequirementsInput] = None,
     ) -> Tuple[List[TestCaseSchema], str, str, bool]:
-        """Generate test cases from workflow requirement, Input node config, and downstream nodes.
+        """Generate test cases (4-tuple backward-compatible signature)."""
+        meta = self.generate_detailed(
+            nodes=nodes,
+            edges=edges,
+            requirement=requirement,
+            workflow_name=workflow_name,
+            categories=categories,
+            structured_requirements=structured_requirements,
+        )
+        return (
+            meta["test_cases"],
+            meta["requirement_used"],
+            meta["input_type_detected"],
+            meta["input_required"],
+        )
 
-        Returns:
-            (test_cases, requirement_used, input_type_detected, input_required)
-        """
+    def generate_detailed(
+        self,
+        nodes: List[Dict[str, Any]],
+        edges: List[Dict[str, Any]],
+        requirement: Optional[str] = None,
+        workflow_name: str = "Workflow",
+        categories: Optional[List[TestCategory]] = None,
+        structured_requirements: Optional[StructuredRequirementsInput] = None,
+    ) -> Dict[str, Any]:
+        """Generate test cases from structured requirements or heuristic fallback with full metadata."""
         selected_categories: Set[TestCategory] = (
-            set(categories) if categories else {"normal", "invalid", "edge"}
+            set(categories) if categories else {"normal", "invalid", "edge", "boundary", "conditional", "approval"}
         )
 
         input_node = self._find_input_node(nodes)
@@ -52,7 +87,58 @@ class TestCaseGenerator:
         downstream_types = self._collect_downstream_types(nodes)
         condition_nodes = [n for n in nodes if _extract_node_type(n) == "Condition"]
         doc_reader_nodes = [n for n in nodes if _extract_node_type(n) == "Document Reader"]
+        approval_nodes = [n for n in nodes if _extract_node_type(n) == "Human Approval"]
         output_nodes = [n for n in nodes if _extract_node_type(n) == "Output"]
+
+        output_format = "markdown"
+        if output_nodes:
+            out_cfg = _extract_node_config(output_nodes[0])
+            output_format = str(out_cfg.get("outputFormat") or out_cfg.get("format") or "markdown")
+
+        if structured_requirements is not None:
+            effective_req = (
+                requirement.strip()
+                if isinstance(requirement, str) and requirement.strip()
+                else (
+                    structured_requirements.project_objective.strip()
+                    if structured_requirements.project_objective
+                    else self._resolve_requirement(
+                        requirement=None,
+                        workflow_name=workflow_name,
+                        input_type=input_type,
+                        downstream_types=downstream_types,
+                    )
+                )
+            )
+            (
+                cases,
+                covered_ids,
+                partial_ids,
+                unverifiable_ids,
+                ambiguous_refs,
+                unknown_refs,
+                ref_warnings,
+            ) = self._generate_from_structured_requirements(
+                structured=structured_requirements,
+                selected_categories=selected_categories,
+                input_type=input_type,
+                input_field=input_field,
+                condition_nodes=condition_nodes,
+                approval_nodes=approval_nodes,
+            )
+            return {
+                "test_cases": cases,
+                "requirement_used": effective_req,
+                "input_type_detected": input_type,
+                "input_required": input_required,
+                "requirement_source": "caller_provided_structured",
+                "criterion_ids_covered": covered_ids,
+                "partially_verifiable_criterion_ids": partial_ids,
+                "unverifiable_criterion_ids": unverifiable_ids,
+                "ambiguous_reference_ids": ambiguous_refs,
+                "unknown_reference_ids": unknown_refs,
+                "reference_warnings": ref_warnings,
+            }
 
         requirement_used = self._resolve_requirement(
             requirement=requirement,
@@ -60,11 +146,6 @@ class TestCaseGenerator:
             input_type=input_type,
             downstream_types=downstream_types,
         )
-
-        output_format = "markdown"
-        if output_nodes:
-            out_cfg = _extract_node_config(output_nodes[0])
-            output_format = str(out_cfg.get("outputFormat") or out_cfg.get("format") or "markdown")
 
         test_cases: List[TestCaseSchema] = []
 
@@ -102,7 +183,19 @@ class TestCaseGenerator:
                 )
             )
 
-        return test_cases, requirement_used, input_type, input_required
+        return {
+            "test_cases": test_cases,
+            "requirement_used": requirement_used,
+            "input_type_detected": input_type,
+            "input_required": input_required,
+            "requirement_source": "heuristic_fallback",
+            "criterion_ids_covered": [],
+            "partially_verifiable_criterion_ids": [],
+            "unverifiable_criterion_ids": [],
+            "ambiguous_reference_ids": [],
+            "unknown_reference_ids": [],
+            "reference_warnings": [],
+        }
 
     def _find_input_node(self, nodes: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         for node in nodes:
@@ -455,3 +548,441 @@ class TestCaseGenerator:
             )
 
         return cases
+
+    def _generate_from_structured_requirements(
+        self,
+        structured: StructuredRequirementsInput,
+        selected_categories: Set[TestCategory],
+        input_type: str,
+        input_field: str,
+        condition_nodes: List[Dict[str, Any]],
+        approval_nodes: List[Dict[str, Any]],
+    ) -> Tuple[
+        List[TestCaseSchema],
+        List[str],
+        List[str],
+        List[str],
+        List[str],
+        List[str],
+        List[str],
+    ]:
+        """Ingest Member 2 structured criteria, test scenarios, and edge cases into traceable test cases."""
+        seen_criterion_ids: Set[str] = set()
+        criteria_by_id: Dict[str, StructuredAcceptanceCriterionInput] = {}
+        criteria_by_req_id: Dict[str, List[StructuredAcceptanceCriterionInput]] = {}
+
+        for ac in structured.acceptance_criteria:
+            cid = ac.id.strip() if isinstance(ac.id, str) else ""
+            if not cid:
+                raise StructuredRequirementError("AcceptanceCriterion contains an empty or malformed 'id'.")
+            if cid in seen_criterion_ids:
+                raise StructuredRequirementError(f"Duplicate AcceptanceCriterion id '{cid}' found.")
+            seen_criterion_ids.add(cid)
+            criteria_by_id[cid] = ac
+            if isinstance(ac.requirement_id, str) and ac.requirement_id.strip():
+                criteria_by_req_id.setdefault(ac.requirement_id.strip(), []).append(ac)
+
+        seen_test_ids: Set[str] = set()
+        scenarios_by_criterion_id: Dict[str, List[StructuredTestScenarioInput]] = {}
+        unlinked_scenarios: List[StructuredTestScenarioInput] = []
+        ambiguous_refs: List[str] = []
+        unknown_refs: List[str] = []
+        ref_warnings: List[str] = []
+
+        for ts in structured.test_scenarios:
+            tid = ts.test_id.strip() if isinstance(ts.test_id, str) else ""
+            if not tid:
+                raise StructuredRequirementError("TestScenario contains an empty or malformed 'test_id'.")
+            if tid in seen_test_ids:
+                raise StructuredRequirementError(f"Duplicate TestScenario test_id '{tid}' found.")
+            seen_test_ids.add(tid)
+
+            raw_ref = ts.requirement_id.strip() if isinstance(ts.requirement_id, str) and ts.requirement_id.strip() else None
+            if raw_ref is None:
+                unlinked_scenarios.append(ts)
+            elif raw_ref in criteria_by_id:
+                scenarios_by_criterion_id.setdefault(raw_ref, []).append(ts)
+            elif raw_ref in criteria_by_req_id:
+                matching_criteria = criteria_by_req_id[raw_ref]
+                if len(matching_criteria) == 1:
+                    scenarios_by_criterion_id.setdefault(matching_criteria[0].id.strip(), []).append(ts)
+                else:
+                    if tid not in ambiguous_refs:
+                        ambiguous_refs.append(tid)
+                    matched_cids = ", ".join(c.id for c in matching_criteria)
+                    ref_warnings.append(
+                        f"TestScenario '{tid}' references requirement_id '{raw_ref}', which is shared by "
+                        f"multiple criteria ({matched_cids}); cannot attribute to a single criterion."
+                    )
+                    unlinked_scenarios.append(ts)
+            else:
+                if tid not in unknown_refs:
+                    unknown_refs.append(tid)
+                ref_warnings.append(
+                    f"TestScenario '{tid}' references unknown or orphaned requirement/criterion ID '{raw_ref}'."
+                )
+                unlinked_scenarios.append(ts)
+
+        cases: List[TestCaseSchema] = []
+        covered_ids: List[str] = []
+        partial_ids: List[str] = []
+        unverifiable_ids: List[str] = []
+
+        # 1. Process AcceptanceCriteria (including multiple linked TestScenarios per criterion)
+        for cid, ac in criteria_by_id.items():
+            linked = scenarios_by_criterion_id.get(cid, [])
+            if linked:
+                det_count = 0
+                non_det_count = 0
+                for idx, ts in enumerate(linked, start=1):
+                    tc = self._build_case_from_test_scenario(
+                        ts=ts,
+                        criterion=ac,
+                        index=idx,
+                        input_type=input_type,
+                        input_field=input_field,
+                        condition_nodes=condition_nodes,
+                        approval_nodes=approval_nodes,
+                    )
+                    if tc.category in selected_categories:
+                        cases.append(tc)
+                    if tc.deterministic_verifiable:
+                        det_count += 1
+                    else:
+                        non_det_count += 1
+
+                if det_count > 0 and non_det_count == 0:
+                    covered_ids.append(cid)
+                elif det_count > 0 and non_det_count > 0:
+                    partial_ids.append(cid)
+                else:
+                    unverifiable_ids.append(cid)
+            else:
+                tc = self._build_case_from_criterion(
+                    ac=ac,
+                    input_type=input_type,
+                    input_field=input_field,
+                    condition_nodes=condition_nodes,
+                    approval_nodes=approval_nodes,
+                )
+                if tc.category in selected_categories:
+                    cases.append(tc)
+                if tc.deterministic_verifiable:
+                    covered_ids.append(cid)
+                else:
+                    unverifiable_ids.append(cid)
+
+        # 2. Process unlinked / ambiguous / orphaned TestScenarios
+        for idx, ts in enumerate(unlinked_scenarios, start=1):
+            tc = self._build_case_from_test_scenario(
+                ts=ts,
+                criterion=None,
+                index=idx,
+                input_type=input_type,
+                input_field=input_field,
+                condition_nodes=condition_nodes,
+                approval_nodes=approval_nodes,
+            )
+            if tc.category in selected_categories:
+                cases.append(tc)
+
+        # 3. Process EdgeCaseScenarios
+        seen_ec_ids: Set[str] = set()
+        for ec in structured.edge_cases:
+            ec_id = ec.scenario_id.strip() if isinstance(ec.scenario_id, str) else ""
+            if not ec_id:
+                raise StructuredRequirementError("EdgeCaseScenario contains an empty or malformed 'scenario_id'.")
+            if ec_id in seen_ec_ids:
+                raise StructuredRequirementError(f"Duplicate EdgeCaseScenario scenario_id '{ec_id}' found.")
+            seen_ec_ids.add(ec_id)
+
+            tc = self._build_case_from_edge_case(
+                ec=ec,
+                input_type=input_type,
+                input_field=input_field,
+            )
+            if tc.category in selected_categories:
+                cases.append(tc)
+
+        return cases, covered_ids, partial_ids, unverifiable_ids, ambiguous_refs, unknown_refs, ref_warnings
+
+    def _normalize_sample_input(
+        self, raw_input: Any, input_type: str, input_field: str
+    ) -> Dict[str, Any]:
+        if isinstance(raw_input, dict):
+            return raw_input
+        if raw_input is None or raw_input == "":
+            if input_type == "json":
+                return {input_field: {"sample": "structured_payload"}}
+            if input_type == "file_url":
+                return {input_field: "https://example.com/files/sample.pdf"}
+            return {input_field: "Sample requirement input"}
+        return {input_field: raw_input}
+
+    def _build_case_from_criterion(
+        self,
+        ac: StructuredAcceptanceCriterionInput,
+        input_type: str,
+        input_field: str,
+        condition_nodes: List[Dict[str, Any]],
+        approval_nodes: List[Dict[str, Any]],
+    ) -> TestCaseSchema:
+        assertions: List[TypedOutputAssertion] = []
+        category: TestCategory = "normal"
+        expected_outcome: ExpectedOutcome = "SUCCESS"
+
+        if ac.expected_type:
+            assertions.append(
+                TypedOutputAssertion(assertion_type="output_type", expected_type=ac.expected_type)
+            )
+        if ac.required_fields:
+            assertions.append(
+                TypedOutputAssertion(assertion_type="required_fields", required_fields=ac.required_fields)
+            )
+        if ac.expected_value is not None:
+            assertions.append(
+                TypedOutputAssertion(assertion_type="exact_value", expected_value=ac.expected_value)
+            )
+        if ac.min_value is not None or ac.max_value is not None:
+            category = "boundary"
+            assertions.append(
+                TypedOutputAssertion(
+                    assertion_type="numeric_range",
+                    min_value=ac.min_value,
+                    max_value=ac.max_value,
+                )
+            )
+        if ac.min_length is not None or ac.max_length is not None:
+            category = "boundary"
+            assertions.append(
+                TypedOutputAssertion(
+                    assertion_type="length_range",
+                    min_value=float(ac.min_length) if ac.min_length is not None else None,
+                    max_value=float(ac.max_length) if ac.max_length is not None else None,
+                )
+            )
+        if ac.expected_branch:
+            category = "conditional"
+            assertions.append(
+                TypedOutputAssertion(assertion_type="conditional_branch", expected_branch=ac.expected_branch)
+            )
+        if ac.expected_approval_state:
+            category = "approval"
+            if ac.expected_approval_state == "WAITING_FOR_APPROVAL":
+                expected_outcome = "WAITING_FOR_APPROVAL"
+            elif ac.expected_approval_state == "REJECTED":
+                expected_outcome = "SAFE_REJECTION"
+            assertions.append(
+                TypedOutputAssertion(
+                    assertion_type="approval_state",
+                    expected_approval_state=ac.expected_approval_state,
+                )
+            )
+
+        if assertions:
+            assertions.insert(
+                0,
+                TypedOutputAssertion(assertion_type="execution_status", expected_value=expected_outcome),
+            )
+            deterministic = True
+            limitation = None
+        else:
+            deterministic = False
+            expected_outcome = "UNVERIFIABLE_SEMANTIC"
+            limitation = (
+                f"Criterion '{ac.id}' is expressed in natural language without typed assertion metadata; "
+                "cannot be deterministically verified by execution status alone."
+            )
+
+        sample_input = self._normalize_sample_input(ac.sample_input, input_type, input_field)
+        return TestCaseSchema(
+            test_case_id=f"tc-{ac.id.lower()}",
+            name=f"[{ac.id}] {ac.criteria[:60]}",
+            description=ac.description or ac.criteria,
+            category=category,
+            sample_input=sample_input,
+            expected_behavior=ac.pass_condition or ac.criteria,
+            status="NOT_RUN",
+            criterion_id=ac.id,
+            requirement_id=ac.requirement_id,
+            generation_source="structured_requirement",
+            expected_outcome=expected_outcome,
+            typed_assertions=assertions,
+            deterministic_verifiable=deterministic,
+            verification_limitation=limitation,
+        )
+
+    def _build_case_from_test_scenario(
+        self,
+        ts: StructuredTestScenarioInput,
+        criterion: Optional[StructuredAcceptanceCriterionInput],
+        index: int,
+        input_type: str,
+        input_field: str,
+        condition_nodes: List[Dict[str, Any]],
+        approval_nodes: List[Dict[str, Any]],
+    ) -> TestCaseSchema:
+        assertions: List[TypedOutputAssertion] = []
+        status_upper = str(ts.expected_status or "SUCCESS").strip().upper()
+        category: TestCategory = "normal"
+        expected_outcome: ExpectedOutcome = "SUCCESS"
+        has_concrete_assertion = False
+
+        if ts.scenario_type == "negative" or status_upper in ("FAILED", "FAILURE", "ERROR", "REJECTED"):
+            category = "invalid"
+            expected_outcome = "SAFE_REJECTION"
+            assertions.append(
+                TypedOutputAssertion(assertion_type="safe_rejection", expected_value=status_upper)
+            )
+            has_concrete_assertion = True
+        elif status_upper == "WAITING_FOR_APPROVAL":
+            category = "approval"
+            expected_outcome = "WAITING_FOR_APPROVAL"
+            assertions.append(
+                TypedOutputAssertion(
+                    assertion_type="approval_state",
+                    expected_approval_state="WAITING_FOR_APPROVAL",
+                )
+            )
+            has_concrete_assertion = True
+        elif ts.scenario_type == "edge_case":
+            category = "edge"
+
+        if isinstance(ts.expected_output, dict) and ts.expected_output:
+            assertions.append(
+                TypedOutputAssertion(assertion_type="output_type", expected_type="dict")
+            )
+            assertions.append(
+                TypedOutputAssertion(
+                    assertion_type="required_fields",
+                    required_fields=list(ts.expected_output.keys()),
+                )
+            )
+            if ts.assert_exact_output is True:
+                for field_key, field_val in ts.expected_output.items():
+                    assertions.append(
+                        TypedOutputAssertion(
+                            assertion_type="exact_value",
+                            target_field=field_key,
+                            expected_value=field_val,
+                        )
+                    )
+            has_concrete_assertion = True
+        elif ts.assert_exact_output is True and ts.expected_output not in (None, ""):
+            assertions.append(
+                TypedOutputAssertion(assertion_type="exact_value", expected_value=ts.expected_output)
+            )
+            has_concrete_assertion = True
+
+        if criterion is not None:
+            if criterion.expected_value is not None:
+                assertions.append(
+                    TypedOutputAssertion(assertion_type="exact_value", expected_value=criterion.expected_value)
+                )
+                has_concrete_assertion = True
+            if criterion.required_fields:
+                assertions.append(
+                    TypedOutputAssertion(assertion_type="required_fields", required_fields=criterion.required_fields)
+                )
+                has_concrete_assertion = True
+            if criterion.expected_branch:
+                category = "conditional"
+                assertions.append(
+                    TypedOutputAssertion(
+                        assertion_type="conditional_branch",
+                        expected_branch=criterion.expected_branch,
+                    )
+                )
+                has_concrete_assertion = True
+            if criterion.expected_approval_state and category != "approval":
+                category = "approval"
+                assertions.append(
+                    TypedOutputAssertion(
+                        assertion_type="approval_state",
+                        expected_approval_state=criterion.expected_approval_state,
+                    )
+                )
+                has_concrete_assertion = True
+            if criterion.min_value is not None or criterion.max_value is not None:
+                category = "boundary"
+                assertions.append(
+                    TypedOutputAssertion(
+                        assertion_type="numeric_range",
+                        min_value=criterion.min_value,
+                        max_value=criterion.max_value,
+                    )
+                )
+                has_concrete_assertion = True
+
+        if has_concrete_assertion:
+            if expected_outcome == "SUCCESS":
+                assertions.insert(
+                    0,
+                    TypedOutputAssertion(assertion_type="execution_status", expected_value="SUCCESS"),
+                )
+            deterministic = True
+            limitation = None
+        else:
+            deterministic = False
+            expected_outcome = "UNVERIFIABLE_SEMANTIC"
+            limitation = (
+                f"TestScenario '{ts.test_id}' has illustrative/semantic expected_output without "
+                "deterministic machine-checkable assertions; execution success alone cannot verify it."
+            )
+
+        sample_input = self._normalize_sample_input(ts.test_input, input_type, input_field)
+        cid = criterion.id if criterion else None
+        req_id = criterion.requirement_id if criterion else ts.requirement_id
+        tc_id = f"tc-{cid.lower()}-{ts.test_id.lower()}" if cid else f"tc-{ts.test_id.lower()}"
+
+        return TestCaseSchema(
+            test_case_id=tc_id,
+            name=f"[{ts.test_id}] {ts.test_description[:60]}",
+            description=ts.test_description,
+            category=category,
+            sample_input=sample_input,
+            expected_behavior=ts.pass_fail_condition,
+            status="NOT_RUN",
+            criterion_id=cid,
+            requirement_id=req_id,
+            source_scenario_id=ts.test_id,
+            generation_source="structured_requirement",
+            expected_outcome=expected_outcome,
+            typed_assertions=assertions,
+            deterministic_verifiable=deterministic,
+            verification_limitation=limitation,
+        )
+
+    def _build_case_from_edge_case(
+        self,
+        ec: StructuredEdgeCaseInput,
+        input_type: str,
+        input_field: str,
+    ) -> TestCaseSchema:
+        outcome: ExpectedOutcome = ec.expected_outcome or "SAFE_REJECTION"
+        assertions = [
+            TypedOutputAssertion(
+                assertion_type="safe_rejection" if outcome == "SAFE_REJECTION" else "execution_status",
+                expected_value=outcome,
+            )
+        ]
+        sample_input = self._normalize_sample_input(
+            ec.sample_input if ec.sample_input is not None else ec.input_condition,
+            input_type,
+            input_field,
+        )
+        return TestCaseSchema(
+            test_case_id=f"tc-ec-{ec.scenario_id.lower()}",
+            name=f"[{ec.scenario_id}] {ec.description[:60]}",
+            description=ec.description,
+            category="edge",
+            sample_input=sample_input,
+            expected_behavior=f"Handle input condition '{ec.input_condition}' with {outcome}.",
+            status="NOT_RUN",
+            source_scenario_id=ec.scenario_id,
+            generation_source="structured_requirement",
+            expected_outcome=outcome,
+            typed_assertions=assertions,
+            deterministic_verifiable=True,
+            verification_limitation=None,
+        )
