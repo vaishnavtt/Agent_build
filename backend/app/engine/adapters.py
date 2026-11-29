@@ -110,16 +110,9 @@ class Member4RepairIntegrationAdapter:
 
         snapshot = record.workflow_snapshot or {}
         if not snapshot:
-            wf = WorkflowService(db).get_workflow(workflow_id)
-            if wf:
-                snapshot = {
-                    "id": wf.id,
-                    "name": wf.name,
-                    "version": wf.version,
-                    "nodes": wf.nodes,
-                    "edges": wf.edges,
-                    "configuration": wf.configuration,
-                }
+            # M4-04 / M4-19: No mutable fallback — fail-closed rather than return live mutable state.
+            # If the execution record has no immutable snapshot, the failure evidence is unavailable.
+            return None
 
         return {
             "workflow_id": record.workflow_id,

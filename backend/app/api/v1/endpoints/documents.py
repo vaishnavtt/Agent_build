@@ -1,10 +1,13 @@
+import json
 import os
 import re
 import uuid
 from pathlib import Path
-from typing import Dict, Any
-from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from typing import Dict, Any, Optional
+from datetime import datetime, timezone
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 
+from app.core.security import HostPrincipal, get_current_principal
 from app.engine.security import get_allowed_document_roots
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
@@ -21,13 +24,57 @@ def _get_upload_dir() -> Path:
     return upload_dir
 
 
+def _get_metadata_file() -> Path:
+    return _get_upload_dir() / ".doc_metadata.json"
+
+
+def _load_metadata() -> Dict[str, Any]:
+    meta_file = _get_metadata_file()
+    if meta_file.exists():
+        try:
+            return json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def _save_metadata(meta: Dict[str, Any]) -> None:
+    meta_file = _get_metadata_file()
+    meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+
+def resolve_document_file(document_id: str, owner_id: Optional[str] = None) -> Path:
+    """Resolves an opaque document ID to its local file path while verifying ownership (M4-02, M4-09, M4-15)."""
+    upload_dir = _get_upload_dir()
+    clean_id = re.sub(r"[^A-Za-z0-9_]", "", document_id)
+
+    meta = _load_metadata().get(clean_id)
+    if meta and owner_id and owner_id != "admin":
+        doc_owner = meta.get("owner_id")
+        if doc_owner and doc_owner != owner_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied: document '{document_id}' belongs to another owner.",
+            )
+
+    matching = list(upload_dir.glob(f"{clean_id}_*"))
+    if not matching:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document '{document_id}' not found in secure storage.",
+        )
+    return matching[0]
+
+
 @router.post("/upload", response_model=Dict[str, Any], status_code=status.HTTP_201_CREATED)
 async def upload_document(
     file: UploadFile = File(...),
+    principal: HostPrincipal = Depends(get_current_principal),
 ) -> Dict[str, Any]:
     """Securely uploads and validates a document for Document Reader workflow nodes.
 
-    Validates file extension, magic bytes, file size, and stores in an allowlisted root.
+    Validates file extension, magic bytes, file size, enforces principal ownership,
+    and stores exclusively in the allowlisted uploads root without disclosing absolute paths.
     """
     original_filename = file.filename or "uploaded_document"
     suffix = Path(original_filename).suffix.lower()
@@ -69,35 +116,77 @@ async def upload_document(
 
     destination_path.write_bytes(content)
 
+    # Persist document ownership & metadata
+    metadata = _load_metadata()
+    metadata[doc_id] = {
+        "document_id": doc_id,
+        "filename": original_filename,
+        "stored_filename": stored_name,
+        "file_size": len(content),
+        "content_type": file.content_type or "application/octet-stream",
+        "owner_id": principal.principal_id,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _save_metadata(metadata)
+
+    # Return opaque document metadata without disclosing absolute server path (M4-15)
     return {
         "document_id": doc_id,
         "filename": original_filename,
         "stored_filename": stored_name,
-        "file_path": str(destination_path.resolve()),
         "file_size": len(content),
         "content_type": file.content_type or "application/octet-stream",
+        "owner_id": principal.principal_id,
         "status": "ready",
     }
 
 
 @router.get("/{document_id}", response_model=Dict[str, Any])
-def get_document_info(document_id: str) -> Dict[str, Any]:
-    """Retrieves metadata and existence check for an uploaded document."""
+def get_document_info(
+    document_id: str,
+    principal: HostPrincipal = Depends(get_current_principal),
+) -> Dict[str, Any]:
+    """Retrieves metadata and existence check for an uploaded document, enforcing ownership (M4-02, M4-15)."""
     upload_dir = _get_upload_dir()
     clean_id = re.sub(r"[^A-Za-z0-9_]", "", document_id)
 
-    matching = list(upload_dir.glob(f"{clean_id}_*"))
-    if not matching:
+    meta = _load_metadata().get(clean_id)
+    if not meta:
+        matching = list(upload_dir.glob(f"{clean_id}_*"))
+        if not matching:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Document '{document_id}' not found.",
+            )
+        # Unowned legacy record check (M4-02)
+        if not principal.is_admin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied: document '{document_id}' has no assigned owner.",
+            )
+        file_path = matching[0]
+        return {
+            "document_id": document_id,
+            "filename": file_path.name,
+            "file_size": file_path.stat().st_size,
+            "exists": True,
+            "owner_id": None,
+        }
+
+    # Verify document ownership (M4-02)
+    doc_owner = meta.get("owner_id")
+    if doc_owner and not principal.is_admin and doc_owner != principal.principal_id:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Document '{document_id}' not found.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: you do not have permission to access this document.",
         )
 
-    file_path = matching[0]
     return {
         "document_id": document_id,
-        "filename": file_path.name,
-        "file_path": str(file_path.resolve()),
-        "file_size": file_path.stat().st_size,
+        "filename": meta.get("filename"),
+        "stored_filename": meta.get("stored_filename"),
+        "file_size": meta.get("file_size"),
+        "content_type": meta.get("content_type"),
+        "owner_id": doc_owner,
         "exists": True,
     }

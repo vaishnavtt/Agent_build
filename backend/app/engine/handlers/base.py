@@ -21,6 +21,8 @@ class BaseNodeHandler(ABC):
     def __init__(self, node_type: str):
         self.node_type = node_type
         self.api_calls_made: int = 0
+        self.successful_api_calls: int = 0
+        self.failed_api_calls: int = 0
         self.token_usage: Optional[TokenUsage] = None
 
     @abstractmethod

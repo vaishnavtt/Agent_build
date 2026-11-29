@@ -4,7 +4,7 @@ from typing import Dict, Any, List
 import pypdf
 from app.engine.handlers.base import BaseNodeHandler, get_node_meta
 from app.engine.security import validate_document_path
-from app.engine.types import ExecutionContext, NodeExecutionError
+from app.engine.types import ExecutionContext, NodeExecutionError, ExecutionErrorCode
 
 
 class DocumentReaderNodeHandler(BaseNodeHandler):
@@ -24,7 +24,13 @@ class DocumentReaderNodeHandler(BaseNodeHandler):
         chunk_size = int(config.get("chunkSize", 1000))
         chunk_overlap = int(config.get("chunkOverlap", 200))
 
-        # Look for PDF file path or byte data
+        # Look for opaque document ID or direct file path or byte data (M4-09, M4-15)
+        doc_id = (
+            incoming_data.get("document_id")
+            or incoming_data.get("documentId")
+            or config.get("document_id")
+            or config.get("documentId")
+        )
         file_source = (
             incoming_data.get("filePath")
             or incoming_data.get("file_path")
@@ -33,6 +39,19 @@ class DocumentReaderNodeHandler(BaseNodeHandler):
             or config.get("filePath")
             or config.get("file_path")
         )
+
+        if doc_id and not file_source:
+            from app.api.v1.endpoints.documents import resolve_document_file
+            exec_owner = context.variables.get("_execution_owner")
+            try:
+                resolved_file = resolve_document_file(str(doc_id).strip(), owner_id=exec_owner)
+                file_source = str(resolved_file)
+            except Exception as exc:
+                raise NodeExecutionError(
+                    f"Failed resolving document '{doc_id}' in node '{node_name}': {exc}",
+                    node_id=node_id,
+                    error_code=ExecutionErrorCode.DOCUMENT_READ_ERROR,
+                )
 
         pdf_bytes = None
         plain_text = None
@@ -95,13 +114,14 @@ class DocumentReaderNodeHandler(BaseNodeHandler):
                 node_id=node_id,
             )
 
-        # Parse with pypdf
+        # Parse with pypdf with resource bounding (M4-09)
         try:
             reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
         except Exception as e:
             raise NodeExecutionError(
                 f"Corrupted or unreadable PDF document in node '{node_name}': {str(e)}",
                 node_id=node_id,
+                error_code=ExecutionErrorCode.DOCUMENT_READ_ERROR,
             )
 
         num_pages = len(reader.pages)
@@ -109,10 +129,12 @@ class DocumentReaderNodeHandler(BaseNodeHandler):
             raise NodeExecutionError(
                 f"PDF document has 0 pages in node '{node_name}'.",
                 node_id=node_id,
+                error_code=ExecutionErrorCode.DOCUMENT_READ_ERROR,
             )
 
+        max_pages = int(config.get("maxPages", 100))
         extracted_pages = []
-        for i, page in enumerate(reader.pages):
+        for i, page in enumerate(reader.pages[:max_pages]):
             try:
                 page_text = page.extract_text() or ""
                 extracted_pages.append(page_text)

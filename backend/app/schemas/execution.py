@@ -33,6 +33,8 @@ class NodeExecutionLog(BaseModel):
     input_summary: Optional[Dict[str, Any]] = None
     output_summary: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
+    error_code: Optional[str] = None
+    edge_id: Optional[str] = None
     api_call_count: int = 0
     token_usage: Optional[TokenUsage] = None
 
@@ -43,6 +45,8 @@ class ExecutionMetrics(BaseModel):
     total_duration_ms: float = 0.0
     node_durations_ms: Dict[str, float] = Field(default_factory=dict)
     total_api_calls: int = 0
+    successful_api_calls: int = 0
+    failed_api_calls: int = 0
     total_token_usage: Optional[TokenUsage] = None
     estimated_cost_usd: Optional[float] = Field(
         default=None,
@@ -52,6 +56,7 @@ class ExecutionMetrics(BaseModel):
     nodes_skipped: int = 0
     nodes_failed: int = 0
     failed_node_id: Optional[str] = None
+    failed_edge_id: Optional[str] = None
     reexecution_overhead_ms: Optional[float] = None
 
 
@@ -69,13 +74,16 @@ class ExecutionReportResponse(BaseModel):
     execution_id: str
     workflow_id: Optional[str] = None
     workflow_version: str = "1.0.0"
+    workflow_revision_id: Optional[str] = None
     status: ExecutionStatus
     start_time: str
     end_time: Optional[str] = None
     total_duration_ms: float = 0.0
     result: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
+    error_code: Optional[str] = None
     failed_node_id: Optional[str] = None
+    failed_edge_id: Optional[str] = None
     waiting_node_id: Optional[str] = None
     node_logs: List[NodeExecutionLog] = Field(default_factory=list)
     metrics: ExecutionMetrics

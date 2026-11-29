@@ -42,7 +42,7 @@ class InputNodeHandler(BaseNodeHandler):
         elif incoming_data:
             val = incoming_data
 
-        if val is None or val == "":
+        if val is None or (isinstance(val, str) and val == ""):
             if default_val not in (None, ""):
                 val = default_val
             elif required:
@@ -53,15 +53,41 @@ class InputNodeHandler(BaseNodeHandler):
             else:
                 val = ""
 
-        # Validate inputType when configured
-        if input_type == "json" and isinstance(val, str) and val.strip():
-            try:
-                val = json.loads(val)
-            except json.JSONDecodeError as exc:
+        # Validate inputType when configured (M4-07)
+        if input_type == "json":
+            if isinstance(val, str) and val.strip():
+                try:
+                    val = json.loads(val)
+                except json.JSONDecodeError as exc:
+                    raise WorkflowValidationError(
+                        f"Invalid JSON input for node '{node_name or node_id}': {exc}",
+                        node_id=node_id,
+                    )
+            elif not isinstance(val, (dict, list)):
                 raise WorkflowValidationError(
-                    f"Invalid JSON input for node '{node_name or node_id}': {exc}",
+                    f"Expected JSON input object/list for node '{node_name or node_id}', got {type(val).__name__}.",
                     node_id=node_id,
                 )
+        elif input_type in ("number", "numeric", "float", "int"):
+            if not isinstance(val, (int, float)):
+                try:
+                    val = int(val) if str(val).isdigit() else float(val)
+                except (ValueError, TypeError):
+                    raise WorkflowValidationError(
+                        f"Invalid numeric input for node '{node_name or node_id}': '{val}'.",
+                        node_id=node_id,
+                    )
+        elif input_type in ("boolean", "bool"):
+            if not isinstance(val, bool):
+                if str(val).strip().lower() in ("true", "1", "yes"):
+                    val = True
+                elif str(val).strip().lower() in ("false", "0", "no"):
+                    val = False
+                else:
+                    raise WorkflowValidationError(
+                        f"Invalid boolean input for node '{node_name or node_id}': '{val}'.",
+                        node_id=node_id,
+                    )
 
         # Update context variables
         context.variables[node_id] = val
@@ -74,6 +100,12 @@ class InputNodeHandler(BaseNodeHandler):
             "text": str(val) if not isinstance(val, (dict, list)) else val,
             "node_id": node_id,
         }
+        # Named output handle mapping (M4-07)
+        output_handles = node.get("outputHandles") or node.get("data", {}).get("outputHandles") or []
+        for handle in output_handles:
+            if isinstance(handle, str) and handle not in result:
+                result[handle] = val
+
         if isinstance(val, dict):
             result.update(val)
         return result

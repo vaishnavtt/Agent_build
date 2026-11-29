@@ -27,6 +27,8 @@ class ExecutionPerformanceMonitor:
         self._node_start_times: Dict[str, float] = {}
         self.node_durations_ms: Dict[str, float] = dict(prior_node_durations or {})
         self.total_api_calls: int = prior_api_calls
+        self.successful_api_calls: int = 0
+        self.failed_api_calls: int = 0
         self.prompt_tokens: int = prior_token_usage.prompt_tokens if prior_token_usage else 0
         self.completion_tokens: int = prior_token_usage.completion_tokens if prior_token_usage else 0
         self.total_tokens: int = prior_token_usage.total_tokens if prior_token_usage else 0
@@ -46,6 +48,8 @@ class ExecutionPerformanceMonitor:
         node_id: str,
         status: ExecutionStatus,
         api_calls: int = 0,
+        successful_api_calls: int = 0,
+        failed_api_calls: int = 0,
         token_usage: Optional[TokenUsage] = None,
         model_name: Optional[str] = None,
     ) -> float:
@@ -62,6 +66,8 @@ class ExecutionPerformanceMonitor:
             self.nodes_skipped += 1
 
         self.total_api_calls += api_calls
+        self.successful_api_calls += successful_api_calls
+        self.failed_api_calls += failed_api_calls
         if model_name:
             self.model_used = model_name
         if token_usage:
@@ -98,6 +104,8 @@ class ExecutionPerformanceMonitor:
             total_duration_ms=total_duration,
             node_durations_ms=self.node_durations_ms,
             total_api_calls=self.total_api_calls,
+            successful_api_calls=self.successful_api_calls,
+            failed_api_calls=self.failed_api_calls,
             total_token_usage=total_tokens_obj,
             estimated_cost_usd=estimated_cost,
             nodes_executed=self.nodes_executed,

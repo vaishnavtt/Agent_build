@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Dict, Any, List, Optional, Set
 from app.schemas.execution import ExecutionStatus, TokenUsage, NodeExecutionLog
 
@@ -8,19 +9,48 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class ExecutionErrorCode(str, Enum):
+    """Machine-readable stable failure codes conforming to requirement M4-18."""
+    CONFIG_ERROR = "CONFIG_ERROR"
+    INPUT_VALIDATION_ERROR = "INPUT_VALIDATION_ERROR"
+    CREDENTIAL_ERROR = "CREDENTIAL_ERROR"
+    MAPPING_ERROR = "MAPPING_ERROR"
+    UNSUPPORTED_TOOL = "UNSUPPORTED_TOOL"
+    PROVIDER_FAILURE = "PROVIDER_FAILURE"
+    DOCUMENT_READ_ERROR = "DOCUMENT_READ_ERROR"
+    OUTPUT_FORMAT_ERROR = "OUTPUT_FORMAT_ERROR"
+    EXECUTION_TIMEOUT = "EXECUTION_TIMEOUT"
+    UNKNOWN_ERROR = "UNKNOWN_ERROR"
+
+
 class ExecutionEngineError(Exception):
     """Base exception for workflow execution engine."""
-    def __init__(self, message: str, node_id: Optional[str] = None, stage: Optional[str] = None):
+    def __init__(
+        self,
+        message: str,
+        node_id: Optional[str] = None,
+        stage: Optional[str] = None,
+        error_code: ExecutionErrorCode = ExecutionErrorCode.UNKNOWN_ERROR,
+        edge_id: Optional[str] = None,
+    ):
         super().__init__(message)
         self.message = message
         self.node_id = node_id
         self.stage = stage or "execution"
+        self.error_code = error_code
+        self.edge_id = edge_id
 
 
 class WorkflowValidationError(ExecutionEngineError):
     """Raised when workflow structure or parameters fail validation."""
-    def __init__(self, message: str, node_id: Optional[str] = None):
-        super().__init__(message, node_id=node_id, stage="validation")
+    def __init__(self, message: str, node_id: Optional[str] = None, edge_id: Optional[str] = None):
+        super().__init__(
+            message,
+            node_id=node_id,
+            stage="validation",
+            error_code=ExecutionErrorCode.CONFIG_ERROR,
+            edge_id=edge_id,
+        )
 
 
 class CycleDetectedError(WorkflowValidationError):
@@ -30,27 +60,54 @@ class CycleDetectedError(WorkflowValidationError):
 
 class NodeExecutionError(ExecutionEngineError):
     """Raised when an individual node execution fails."""
-    pass
+    def __init__(
+        self,
+        message: str,
+        node_id: Optional[str] = None,
+        error_code: ExecutionErrorCode = ExecutionErrorCode.UNKNOWN_ERROR,
+        edge_id: Optional[str] = None,
+    ):
+        super().__init__(
+            message,
+            node_id=node_id,
+            stage="execution",
+            error_code=error_code,
+            edge_id=edge_id,
+        )
 
 
 class MissingInputError(WorkflowValidationError):
     """Raised when required input for a workflow or node is missing."""
-    pass
+    def __init__(self, message: str, node_id: Optional[str] = None):
+        super().__init__(message, node_id=node_id)
+        self.error_code = ExecutionErrorCode.INPUT_VALIDATION_ERROR
 
 
 class UnsupportedNodeTypeError(WorkflowValidationError):
     """Raised when encountering an unhandled or unsupported node type."""
-    pass
+    def __init__(self, message: str, node_id: Optional[str] = None):
+        super().__init__(message, node_id=node_id)
+        self.error_code = ExecutionErrorCode.CONFIG_ERROR
 
 
 class ToolExecutionError(NodeExecutionError):
     """Raised when a predefined tool fails or is unauthorized."""
-    pass
+    def __init__(self, message: str, node_id: Optional[str] = None):
+        super().__init__(
+            message,
+            node_id=node_id,
+            error_code=ExecutionErrorCode.UNSUPPORTED_TOOL,
+        )
 
 
 class GeminiConfigError(NodeExecutionError):
     """Raised when Gemini API key or model configuration is missing."""
-    pass
+    def __init__(self, message: str, node_id: Optional[str] = None):
+        super().__init__(
+            message,
+            node_id=node_id,
+            error_code=ExecutionErrorCode.CREDENTIAL_ERROR,
+        )
 
 
 class HumanApprovalRequired(Exception):

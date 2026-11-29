@@ -4,6 +4,7 @@ from typing import Dict, Any, Optional, Set, Tuple
 from app.engine.types import (
     ExecutionContext,
     ExecutionEngineError,
+    ExecutionErrorCode,
     WorkflowValidationError,
     HumanApprovalRequired,
     utc_now_iso,
@@ -161,6 +162,8 @@ class WorkflowExecutionEngine:
                             node_id,
                             ExecutionStatus.SUCCESS,
                             api_calls=handler.api_calls_made,
+                            successful_api_calls=getattr(handler, "successful_api_calls", 0),
+                            failed_api_calls=getattr(handler, "failed_api_calls", 0),
                             token_usage=handler.token_usage,
                             model_name=model_name,
                         )
@@ -245,6 +248,8 @@ class WorkflowExecutionEngine:
                     except Exception as ne:
                         duration_ms = perf_monitor.end_node(node_id, ExecutionStatus.FAILED)
                         err_msg = redact_text(str(ne))
+                        err_code = getattr(ne, "error_code", ExecutionErrorCode.UNKNOWN_ERROR)
+                        err_edge_id = getattr(ne, "edge_id", None)
                         context.status = ExecutionStatus.FAILED
                         context.failed_node_id = node_id
                         context.errors[node_id] = err_msg
@@ -261,6 +266,8 @@ class WorkflowExecutionEngine:
                             duration_ms=duration_ms,
                             input_summary=self._safe_summary(incoming_data),
                             error_message=err_msg,
+                            error_code=err_code.value if hasattr(err_code, "value") else str(err_code),
+                            edge_id=err_edge_id,
                         )
                         context.record_node_log(failed_log)
 
@@ -291,7 +298,9 @@ class WorkflowExecutionEngine:
                             end_time=utc_now_iso(),
                             total_duration_ms=metrics.total_duration_ms,
                             error_message=err_msg,
+                            error_code=err_code.value if hasattr(err_code, "value") else str(err_code),
                             failed_node_id=node_id,
+                            failed_edge_id=err_edge_id,
                             node_logs=context.logs,
                             metrics=metrics,
                         )

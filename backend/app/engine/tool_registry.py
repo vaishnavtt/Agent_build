@@ -201,6 +201,13 @@ async def tool_http_request(params: Dict[str, Any], context: Any) -> Dict[str, A
             else:
                 raise ToolExecutionError(f"Unsupported HTTP method '{method}'.")
 
+            # Check and validate redirects against SSRF policy (M4-16)
+            if resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308):
+                redirect_target = resp.headers.get("location")
+                if redirect_target:
+                    # Validate redirected URL against private/loopback/metadata IP restrictions
+                    validate_outbound_url(redirect_target)
+
             return {
                 "status_code": resp.status_code,
                 "url": url,
