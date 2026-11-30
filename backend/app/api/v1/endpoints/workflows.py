@@ -186,9 +186,12 @@ def generate_from_prompt(req: GenerateFromPromptRequest):
         plan = agent_architect.analyze_requirement(req.prompt)
         workflow = workflow_generator.generate(plan)
         validation = workflow_validator.validate(workflow)
+        plan_dict = plan.model_dump() if hasattr(plan, "model_dump") else (plan if isinstance(plan, dict) else dict(plan))
+        if "plan_id" not in plan_dict and isinstance(plan_dict.get("execution_plan"), dict):
+            plan_dict["plan_id"] = plan_dict["execution_plan"].get("plan_id")
         return GenerateFromPromptResponse(
             workflow=workflow,
-            execution_plan=plan.model_dump(),
+            execution_plan=plan_dict,
             validation=validation,
         )
     except Exception as e:

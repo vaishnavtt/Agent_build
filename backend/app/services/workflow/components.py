@@ -120,6 +120,23 @@ SUPPORTED_CONDITION_OPERATORS = [
     "is", "is_not", "in", "not_in", "true", "false",
 ]
 
+CONDITION_OPERATOR_ALIASES = {
+    "greaterthan": "greater_than",
+    "lessthan": "less_than",
+    "greaterthanorequal": "greater_than_or_equal",
+    "lessthanorequal": "less_than_or_equal",
+    "notequals": "not_equals",
+    "notequal": "not_equals",
+    "not_equal": "not_equals",
+    "startswith": "starts_with",
+    "endswith": "ends_with",
+    "isempty": "is_empty",
+    "isnotempty": "is_not_empty",
+    "istrue": "is_true",
+    "isfalse": "is_false",
+    "regexmatch": "regex_match",
+}
+
 
 class ConditionNodeConfig(BaseModel):
     """Configuration for Condition Node (Member 4 Execution Engine compatible)."""
@@ -147,10 +164,11 @@ class ConditionNodeConfig(BaseModel):
     @classmethod
     def validate_operator(cls, v: str) -> str:
         v_clean = v.strip().lower()
+        v_normalized = CONDITION_OPERATOR_ALIASES.get(v_clean, v_clean)
         allowed = {op.lower() for op in SUPPORTED_CONDITION_OPERATORS}
-        if v_clean not in allowed:
+        if v_normalized not in allowed:
             raise ValueError(f"Unsupported condition operator '{v}'. Supported: {SUPPORTED_CONDITION_OPERATORS}")
-        return v.strip()
+        return v_normalized
 
     @field_validator("leftOperand")
     @classmethod

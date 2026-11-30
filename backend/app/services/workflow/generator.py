@@ -22,15 +22,20 @@ from app.services.workflow.components import component_library
 
 
 class ExecutionPlanStep(BaseModel):
-    """A step within Member 2's structured AI execution plan."""
+    """A step or task within Member 2's structured AI execution plan."""
     id: Optional[str] = None
     step_id: Optional[str] = None
+    task_id: Optional[str] = None
     title: str = Field(..., min_length=1)
     description: Optional[str] = ""
     component_type: str = Field(..., description="One of the 7 supported NodeType strings")
     inputs: List[str] = Field(default_factory=list)
     outputs: List[str] = Field(default_factory=list)
     config: Dict[str, Any] = Field(default_factory=dict)
+    dependencies: List[Union[str, Dict[str, Any]]] = Field(
+        default_factory=list,
+        description="IDs or dependency specs of upstream steps/tasks this step depends on"
+    )
     next_steps: List[str] = Field(
         default_factory=list,
         description="IDs or titles of subsequent steps to connect to"
@@ -41,7 +46,7 @@ class ExecutionPlanStep(BaseModel):
     )
 
     def get_identifier(self) -> str:
-        return self.id or self.step_id or self.title
+        return self.task_id or self.step_id or self.id or self.title
 
 
 class ExecutionPlan(BaseModel):
@@ -52,8 +57,17 @@ class ExecutionPlan(BaseModel):
     goal: Optional[str] = None
     version: str = "1.0.0"
     steps: List[ExecutionPlanStep] = Field(default_factory=list)
+    tasks: List[ExecutionPlanStep] = Field(default_factory=list)
     tags: List[str] = Field(default_factory=list)
-    configuration: Optional[Dict[str, Any]] = None
+    configuration: Optional[Union[Dict[str, Any], Any]] = None
+    execution_plan: Optional[Any] = None
+
+    def __init__(self, **data):
+        super().__init__(**data)
+        if not self.steps and self.tasks:
+            self.steps = list(self.tasks)
+        elif not self.tasks and self.steps:
+            self.tasks = list(self.steps)
 
 
 class WorkflowGenerator:
@@ -65,14 +79,15 @@ class WorkflowGenerator:
     def generate(self, plan: Union[ExecutionPlan, Any, Dict[str, Any]]) -> WorkflowCreate:
         """
         Convert a Member 2 ExecutionPlan or ArchitectExecutionPlan into an executable WorkflowCreate object.
-        Validates against duplicate step identifiers, unresolved references, and validates the output workflow.
+        Supports both Member 2's published response format (tasks, execution_plan) and direct execution plans (steps).
+        Validates against duplicate step identifiers, unresolved references, unsupported task types, and validates the output workflow.
         """
         parsed_plan = self._adapt_execution_plan(plan)
 
-        # 0. Reject duplicate step identifiers
+        # 0. Reject duplicate step/task identifiers
         seen_step_ids = set()
         for idx, step in enumerate(parsed_plan.steps):
-            sid = step.id or step.step_id
+            sid = step.task_id or step.step_id or step.id
             if sid:
                 if sid in seen_step_ids:
                     raise ValueError(f"Duplicate step identifier '{sid}' found in execution plan.")
@@ -90,25 +105,34 @@ class WorkflowGenerator:
             # Normalize casing if needed
             matched_type = self._normalize_component_type(raw_type)
 
+            # Validate component type is one of the 7 canonical types
+            if not self.library.is_supported(matched_type):
+                supported_list = ", ".join(c.type for c in self.library.list_components())
+                raise ValueError(
+                    f"Unsupported task/component type '{raw_type}' in task '{step.title}'. Supported types are: {supported_list}."
+                )
+
             node_type_counts[matched_type] = node_type_counts.get(matched_type, 0) + 1
             node_slug = matched_type.lower().replace(" ", "_")
 
-            # Preserve stable node identifier if step ID provided
-            if step.id and step.id.strip():
-                clean_id = step.id.strip()
-                node_id = clean_id if clean_id.startswith("node_") else f"node_{clean_id}"
-            elif step.step_id and step.step_id.strip():
-                clean_id = step.step_id.strip()
+            # Preserve stable node identifier if task_id / step_id / id provided
+            raw_id = step.task_id or step.step_id or step.id
+            if raw_id and str(raw_id).strip():
+                clean_id = str(raw_id).strip()
                 node_id = clean_id if clean_id.startswith("node_") else f"node_{clean_id}"
             else:
                 node_id = f"node_{node_slug}_{node_type_counts[matched_type]}"
 
-            # Map all possible step references to this unique node ID
+            # Map all possible step/task references to this unique node ID
             step_to_node_id[node_id] = node_id
             if step.id:
-                step_to_node_id[step.id] = node_id
+                step_to_node_id[str(step.id)] = node_id
             if step.step_id:
-                step_to_node_id[step.step_id] = node_id
+                step_to_node_id[str(step.step_id)] = node_id
+            if step.task_id:
+                step_to_node_id[str(step.task_id)] = node_id
+            if raw_id:
+                step_to_node_id[str(raw_id)] = node_id
             step_to_node_id[step.title] = node_id
             step_to_node_id[str(idx)] = node_id
 
@@ -153,8 +177,32 @@ class WorkflowGenerator:
             )
             nodes.append(node)
 
-        # 2. Second pass: Validate step references and generate edges/connections
+        # 2. Second pass: Validate step references and generate directed edges/connections
         edge_counter = 1
+        seen_edges = set()
+
+        def add_edge(src_id: str, tgt_id: str, cond: Optional[str] = None, src_h: Optional[str] = None, tgt_h: Optional[str] = None):
+            nonlocal edge_counter
+            edge_key = (src_id, tgt_id, cond, src_h, tgt_h)
+            if edge_key in seen_edges:
+                return
+            seen_edges.add(edge_key)
+            edge_id = f"edge_{edge_counter}_{src_id}_{tgt_id}"
+            edge_counter += 1
+            edges.append(
+                WorkflowEdgeSchema(
+                    id=edge_id,
+                    source=src_id,
+                    target=tgt_id,
+                    sourceHandle=src_h,
+                    targetHandle=tgt_h,
+                    condition=cond,
+                )
+            )
+
+        # Check if the plan contains task dependencies
+        has_plan_dependencies = any(s.dependencies for s in parsed_plan.steps)
+
         for idx, step in enumerate(parsed_plan.steps):
             src_node_id = step_to_node_id.get(step.get_identifier()) or step_to_node_id.get(str(idx))
             if not src_node_id:
@@ -163,23 +211,21 @@ class WorkflowGenerator:
             src_node = next((n for n in nodes if n.id == src_node_id), None)
             src_outputs = src_node.outputHandles if src_node else []
 
-            # Handle conditional branching
+            # 2a. Conditional branching from branches / branch_conditions
             if step.branch_conditions:
                 for cond_key, target_ref in step.branch_conditions.items():
-                    if target_ref not in step_to_node_id:
+                    target_ref_str = str(target_ref)
+                    if target_ref_str not in step_to_node_id:
                         raise ValueError(
                             f"Unresolved step reference in branch '{cond_key}' of step '{step.title}': target '{target_ref}' does not exist in plan."
                         )
-                    target_node_id = step_to_node_id[target_ref]
+                    target_node_id = step_to_node_id[target_ref_str]
                     if target_node_id == src_node_id:
                         raise ValueError(f"Malformed connection: Step '{step.title}' cannot conditionally branch to itself.")
 
                     target_node = next((n for n in nodes if n.id == target_node_id), None)
                     tgt_inputs = target_node.inputHandles if target_node else []
                     tgt_handle = tgt_inputs[0] if tgt_inputs else None
-
-                    edge_id = f"edge_{edge_counter}_{src_node_id}_{target_node_id}"
-                    edge_counter += 1
 
                     # Match handle to condition key if available
                     cond_clean = str(cond_key).lower().strip()
@@ -190,25 +236,17 @@ class WorkflowGenerator:
                     else:
                         src_handle = "true" if "true" in src_outputs else (src_outputs[0] if src_outputs else None)
 
-                    edges.append(
-                        WorkflowEdgeSchema(
-                            id=edge_id,
-                            source=src_node_id,
-                            target=target_node_id,
-                            sourceHandle=src_handle,
-                            targetHandle=tgt_handle,
-                            condition=str(cond_key),
-                        )
-                    )
+                    add_edge(src_node_id, target_node_id, cond=str(cond_key), src_h=src_handle, tgt_h=tgt_handle)
 
-            # Handle explicit next_steps
-            elif step.next_steps:
+            # 2b. Explicit next_steps / targets
+            if step.next_steps:
                 for target_ref in step.next_steps:
-                    if target_ref not in step_to_node_id:
+                    target_ref_str = str(target_ref)
+                    if target_ref_str not in step_to_node_id:
                         raise ValueError(
                             f"Unresolved step reference in next_steps of step '{step.title}': target '{target_ref}' does not exist in plan."
                         )
-                    target_node_id = step_to_node_id[target_ref]
+                    target_node_id = step_to_node_id[target_ref_str]
                     if target_node_id == src_node_id:
                         raise ValueError(f"Malformed connection: Step '{step.title}' cannot connect to itself.")
 
@@ -216,53 +254,107 @@ class WorkflowGenerator:
                     tgt_inputs = target_node.inputHandles if target_node else []
                     tgt_handle = tgt_inputs[0] if tgt_inputs else None
 
-                    edge_id = f"edge_{edge_counter}_{src_node_id}_{target_node_id}"
-                    edge_counter += 1
-
                     # For Human Approval branching or standard outputs
                     if src_node and src_node.type == "Human Approval":
                         src_handle = "approved" if "approved" in src_outputs else (src_outputs[0] if src_outputs else None)
+                    elif src_node and src_node.type == "Condition":
+                        src_handle = "true" if "true" in src_outputs else (src_outputs[0] if src_outputs else None)
                     else:
                         src_handle = src_outputs[0] if src_outputs else None
 
-                    edges.append(
-                        WorkflowEdgeSchema(
-                            id=edge_id,
-                            source=src_node_id,
-                            target=target_node_id,
-                            sourceHandle=src_handle,
-                            targetHandle=tgt_handle,
-                        )
-                    )
+                    add_edge(src_node_id, target_node_id, cond=None, src_h=src_handle, tgt_h=tgt_handle)
 
-            # If no explicit links, connect sequentially to the next node by default
-            elif idx + 1 < len(nodes):
+            # 2c. Dependencies (upstream tasks/steps that current step depends on)
+            if step.dependencies:
+                for dep in step.dependencies:
+                    if isinstance(dep, dict):
+                        dep_ref = dep.get("task_id") or dep.get("id") or dep.get("step_id")
+                        dep_cond = dep.get("condition")
+                    else:
+                        dep_ref = str(dep)
+                        dep_cond = None
+
+                    dep_ref_str = str(dep_ref) if dep_ref is not None else ""
+                    if not dep_ref_str or dep_ref_str not in step_to_node_id:
+                        raise ValueError(
+                            f"Unresolved step reference in dependencies of task/step '{step.title}': dependency '{dep_ref}' does not exist in plan."
+                        )
+                    upstream_node_id = step_to_node_id[dep_ref_str]
+                    if upstream_node_id == src_node_id:
+                        raise ValueError(f"Malformed connection: Task/step '{step.title}' cannot depend on itself.")
+
+                    upstream_node = next((n for n in nodes if n.id == upstream_node_id), None)
+                    current_node = next((n for n in nodes if n.id == src_node_id), None)
+                    u_outputs = upstream_node.outputHandles if upstream_node else []
+                    c_inputs = current_node.inputHandles if current_node else []
+                    tgt_handle = c_inputs[0] if c_inputs else None
+
+                    if dep_cond is not None:
+                        cond_clean = str(dep_cond).lower().strip()
+                        if cond_clean in ("true", "false"):
+                            src_handle = cond_clean
+                        elif str(dep_cond) in u_outputs:
+                            src_handle = str(dep_cond)
+                        else:
+                            src_handle = u_outputs[0] if u_outputs else None
+                    elif upstream_node and upstream_node.type == "Condition":
+                        src_handle = "true" if "true" in u_outputs else (u_outputs[0] if u_outputs else None)
+                    elif upstream_node and upstream_node.type == "Human Approval":
+                        src_handle = "approved" if "approved" in u_outputs else (u_outputs[0] if u_outputs else None)
+                    else:
+                        src_handle = u_outputs[0] if u_outputs else None
+
+                    add_edge(upstream_node_id, src_node_id, cond=str(dep_cond) if dep_cond is not None else None, src_h=src_handle, tgt_h=tgt_handle)
+
+            # 2d. Fallback sequential connections when no dependencies exist and this step has no explicit outgoing links
+            if not has_plan_dependencies and not step.branch_conditions and not step.next_steps and (idx + 1 < len(nodes)):
                 target_node_id = nodes[idx + 1].id
                 target_node = nodes[idx + 1]
                 tgt_inputs = target_node.inputHandles if target_node else []
                 tgt_handle = tgt_inputs[0] if tgt_inputs else None
-
-                edge_id = f"edge_{edge_counter}_{src_node_id}_{target_node_id}"
-                edge_counter += 1
                 src_handle = src_outputs[0] if src_outputs else None
-                edges.append(
-                    WorkflowEdgeSchema(
-                        id=edge_id,
-                        source=src_node_id,
-                        target=target_node_id,
-                        sourceHandle=src_handle,
-                        targetHandle=tgt_handle,
-                    )
-                )
+                add_edge(src_node_id, target_node_id, cond=None, src_h=src_handle, tgt_h=tgt_handle)
 
         # 3. Build workflow-level configuration
-        config_dict = parsed_plan.configuration or {}
+        config_dict: Dict[str, Any] = {}
+        if isinstance(parsed_plan.configuration, BaseModel):
+            config_dict.update(parsed_plan.configuration.model_dump())
+        elif isinstance(parsed_plan.configuration, dict):
+            config_dict.update(parsed_plan.configuration)
+
+        if isinstance(parsed_plan.execution_plan, BaseModel):
+            config_dict.update(parsed_plan.execution_plan.model_dump())
+        elif isinstance(parsed_plan.execution_plan, dict):
+            config_dict.update(parsed_plan.execution_plan)
+
+        # Parse collectMetrics safely: preserve explicit False vs default True
+        raw_metrics = config_dict.get("collectMetrics", None)
+        if raw_metrics is None:
+            collect_metrics = True
+        elif isinstance(raw_metrics, bool):
+            collect_metrics = raw_metrics
+        elif isinstance(raw_metrics, str):
+            collect_metrics = raw_metrics.strip().lower() not in ("false", "0", "no", "off")
+        else:
+            collect_metrics = bool(raw_metrics)
+
+        # Parse autoRepairEnabled safely: preserve explicit False vs default True
+        raw_repair = config_dict.get("autoRepairEnabled", None)
+        if raw_repair is None:
+            auto_repair = True
+        elif isinstance(raw_repair, bool):
+            auto_repair = raw_repair
+        elif isinstance(raw_repair, str):
+            auto_repair = raw_repair.strip().lower() not in ("false", "0", "no", "off")
+        else:
+            auto_repair = bool(raw_repair)
+
         workflow_config = WorkflowConfigurationSchema(
-            timeoutSeconds=config_dict.get("timeoutSeconds", 300),
-            maxRetries=config_dict.get("maxRetries", 2),
-            autoRepairEnabled=config_dict.get("autoRepairEnabled", True),
+            timeoutSeconds=int(config_dict.get("timeoutSeconds", 300)),
+            maxRetries=int(config_dict.get("maxRetries", 2)),
+            autoRepairEnabled=auto_repair,
             executionMode=config_dict.get("executionMode", "langgraph"),
-            collectMetrics=config_dict.get("collectMetrics", True),
+            collectMetrics=collect_metrics,
         )
 
         # 4. Construct complete WorkflowCreate
@@ -450,8 +542,14 @@ class WorkflowGenerator:
         """
         Coordinates the data contract between Member 2 (AI Architect) and Member 3 (Generator).
         Converts ArchitectExecutionPlan, ExecutionPlan, or raw dictionaries into canonical ExecutionPlan.
+        Seamlessly adapts Member 2's published response containing `tasks` and `execution_plan`,
+        while maintaining full backward compatibility with direct execution plans containing `steps`.
         """
         if isinstance(plan, ExecutionPlan):
+            if not plan.steps and plan.tasks:
+                plan.steps = list(plan.tasks)
+            elif not plan.tasks and plan.steps:
+                plan.tasks = list(plan.steps)
             return plan
 
         if hasattr(plan, "model_dump"):
@@ -461,83 +559,204 @@ class WorkflowGenerator:
         else:
             raise TypeError(f"Unsupported execution plan type: {type(plan)}")
 
-        # Map top-level attributes
-        name = data.get("name") or data.get("agent_name") or data.get("title") or "Synthesized Agent Workflow"
-        description = data.get("description") or data.get("goal") or "Workflow generated from AI execution plan."
-        goal = data.get("goal")
-        version = data.get("version", "1.0.0")
-        tags = data.get("tags", [])
-        config = data.get("configuration")
+        # Extract execution_plan object if present
+        ep_obj = data.get("execution_plan")
+        ep_dict = ep_obj if isinstance(ep_obj, dict) else {}
 
-        # Map steps
-        raw_steps = data.get("steps", [])
+        # 1. Determine raw tasks / steps list
+        raw_items: List[Any] = []
+        if data.get("tasks"):
+            raw_items = data["tasks"]
+        elif data.get("steps"):
+            raw_items = data["steps"]
+        elif ep_dict.get("tasks"):
+            raw_items = ep_dict["tasks"]
+        elif ep_dict.get("steps"):
+            raw_items = ep_dict["steps"]
+        elif isinstance(ep_obj, list):
+            raw_items = ep_obj
+        elif data.get("plan") and isinstance(data["plan"], dict):
+            raw_items = data["plan"].get("tasks") or data["plan"].get("steps") or []
+
+        if not raw_items:
+            raise ValueError("Execution plan contains no steps or tasks to generate a workflow.")
+
+        # 2. Extract top-level attributes
+        name = (
+            data.get("agent_name")
+            or data.get("name")
+            or ep_dict.get("agent_name")
+            or ep_dict.get("name")
+            or data.get("title")
+            or "Synthesized Agent Workflow"
+        )
+        goal = data.get("goal") or ep_dict.get("goal")
+        description = (
+            data.get("description")
+            or ep_dict.get("description")
+            or (f"Goal: {goal}" if goal else "Workflow generated from AI execution plan.")
+        )
+        version = data.get("version") or ep_dict.get("version") or "1.0.0"
+        tags = data.get("tags") or ep_dict.get("tags") or []
+        plan_id = data.get("plan_id") or ep_dict.get("plan_id")
+
+        # Configuration merging
+        merged_config: Dict[str, Any] = {}
+        if isinstance(data.get("configuration"), BaseModel):
+            merged_config.update(data["configuration"].model_dump())
+        elif isinstance(data.get("configuration"), dict):
+            merged_config.update(data["configuration"])
+
+        if isinstance(ep_dict.get("configuration"), BaseModel):
+            merged_config.update(ep_dict["configuration"].model_dump())
+        elif isinstance(ep_dict.get("configuration"), dict):
+            merged_config.update(ep_dict["configuration"])
+
+        for k in ("timeoutSeconds", "maxRetries", "autoRepairEnabled", "executionMode", "collectMetrics"):
+            if k in ep_dict:
+                merged_config[k] = ep_dict[k]
+            elif k in data:
+                merged_config[k] = data[k]
+
+        # 3. Adapt each step / task
         adapted_steps: List[ExecutionPlanStep] = []
-
-        for step in raw_steps:
-            if hasattr(step, "model_dump"):
-                s_data = step.model_dump()
-            elif isinstance(step, dict):
-                s_data = dict(step)
+        for item in raw_items:
+            if hasattr(item, "model_dump"):
+                s_data = item.model_dump()
+            elif isinstance(item, dict):
+                s_data = dict(item)
             else:
                 continue
 
-            s_id = s_data.get("id") or s_data.get("step_id")
-            s_title = s_data.get("title") or s_data.get("name") or s_data.get("step_name") or "Workflow Step"
-            s_type = s_data.get("component_type") or s_data.get("node_type") or s_data.get("type") or "LLM"
-            s_config = s_data.get("config") or s_data.get("parameters") or s_data.get("settings") or {}
-            s_next = s_data.get("next_steps") or s_data.get("targets") or []
-            s_branches = s_data.get("branch_conditions") or s_data.get("branches")
+            s_id = s_data.get("task_id") or s_data.get("step_id") or s_data.get("id")
+            s_title = (
+                s_data.get("name")
+                or s_data.get("title")
+                or s_data.get("task_name")
+                or s_data.get("step_name")
+                or f"Task {s_id or ''}".strip()
+            )
+            s_raw_type = (
+                s_data.get("task_type")
+                or s_data.get("node_type")
+                or s_data.get("component_type")
+                or s_data.get("type")
+                or s_data.get("component")
+            )
+            if not s_raw_type or not str(s_raw_type).strip():
+                raise ValueError(f"Task or step '{s_title}' is missing a component/task type.")
+
+            s_config = (
+                s_data.get("config")
+                or s_data.get("parameters")
+                or s_data.get("params")
+                or s_data.get("settings")
+                or {}
+            )
+            s_deps = (
+                s_data.get("dependencies")
+                or s_data.get("depends_on")
+                or []
+            )
+            s_next = (
+                s_data.get("next_steps")
+                or s_data.get("targets")
+                or s_data.get("next")
+                or []
+            )
+            s_branches = (
+                s_data.get("branch_conditions")
+                or s_data.get("branches")
+                or s_data.get("conditional_routing")
+            )
 
             adapted_steps.append(
                 ExecutionPlanStep(
                     id=s_id,
                     step_id=s_id,
+                    task_id=s_id,
                     title=s_title,
                     description=s_data.get("description", ""),
-                    component_type=s_type,
-                    inputs=s_data.get("inputs", []),
-                    outputs=s_data.get("outputs", []),
-                    config=s_config,
-                    next_steps=s_next,
-                    branch_conditions=s_branches,
+                    component_type=str(s_raw_type).strip(),
+                    inputs=s_data.get("inputs", []) or [],
+                    outputs=s_data.get("outputs", []) or [],
+                    config=s_config if isinstance(s_config, dict) else {},
+                    dependencies=s_deps if isinstance(s_deps, list) else [s_deps],
+                    next_steps=s_next if isinstance(s_next, list) else [s_next],
+                    branch_conditions=s_branches if isinstance(s_branches, dict) else None,
                 )
             )
 
         return ExecutionPlan(
-            plan_id=data.get("plan_id"),
+            plan_id=plan_id,
             name=name,
             description=description,
             goal=goal,
             version=version,
             steps=adapted_steps,
+            tasks=adapted_steps,
             tags=tags,
-            configuration=config,
+            configuration=merged_config if merged_config else None,
+            execution_plan=ep_obj,
         )
 
     def _normalize_component_type(self, raw_type: str) -> str:
         """Resolve case-insensitive or partial type strings to canonical 7 node types."""
         type_mapping = {
             "input": "Input",
+            "user_input": "Input",
+            "user input": "Input",
+            "ingestion": "Input",
+            "prompt": "Input",
+            "trigger": "Input",
             "llm": "LLM",
             "gemini": "LLM",
             "ai": "LLM",
+            "model": "LLM",
+            "assistant": "LLM",
+            "summarizer": "LLM",
+            "evaluator": "LLM",
+            "generator": "LLM",
+            "openai": "LLM",
             "document reader": "Document Reader",
             "document_reader": "Document Reader",
+            "documentreader": "Document Reader",
             "docreader": "Document Reader",
             "doc_reader": "Document Reader",
             "reader": "Document Reader",
+            "pdf_reader": "Document Reader",
+            "pdf reader": "Document Reader",
+            "file_reader": "Document Reader",
             "tool": "Tool",
             "api": "Tool",
+            "web_search": "Tool",
+            "web search": "Tool",
+            "search": "Tool",
+            "function": "Tool",
+            "action": "Tool",
             "condition": "Condition",
             "branch": "Condition",
             "decision": "Condition",
+            "router": "Condition",
+            "check": "Condition",
+            "conditional": "Condition",
+            "gateway": "Condition",
             "human approval": "Human Approval",
             "human_approval": "Human Approval",
+            "humanapproval": "Human Approval",
             "approval": "Human Approval",
             "human": "Human Approval",
+            "review": "Human Approval",
+            "human_review": "Human Approval",
+            "signoff": "Human Approval",
             "output": "Output",
+            "result": "Output",
+            "delivery": "Output",
+            "response": "Output",
+            "end": "Output",
+            "final_output": "Output",
         }
-        normalized = type_mapping.get(raw_type.lower())
+        normalized = type_mapping.get(raw_type.lower().strip())
         if normalized and self.library.is_supported(normalized):
             return normalized
 

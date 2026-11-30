@@ -20,7 +20,7 @@ class NodePosition(BaseModel):
 
 class WorkflowNodeSchema(BaseModel):
     id: str
-    type: NodeType
+    type: str = Field(..., description="Component type, validated against supported NodeType")
     name: str
     position: NodePosition
     config: Dict[str, Any] = Field(default_factory=dict)
@@ -42,6 +42,10 @@ class WorkflowConfigurationSchema(BaseModel):
     maxRetries: int = Field(default=2, ge=0, le=5)
     autoRepairEnabled: bool = True
     executionMode: Literal["sequential", "dag", "langgraph"] = "langgraph"
+    collectMetrics: bool = Field(
+        default=True,
+        description="Enables runtime performance tracking (execution duration, node status, timestamps, latency)"
+    )
 
 
 class WorkflowBase(BaseModel):

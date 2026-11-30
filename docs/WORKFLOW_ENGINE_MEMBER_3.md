@@ -62,6 +62,75 @@ The component library maintains structured Pydantic configuration schemas and va
 
 ### 3.1 Input Contract: Member 2 Execution Plan (`ExecutionPlan`)
 
+Member 3's Workflow Generation Engine supports both:
+1. **Direct Execution Plans** containing `steps` (sequential or next_steps).
+2. **Member 2 Published AI Architect Responses** containing `tasks` and `execution_plan` with directed upstream `dependencies`.
+
+#### 3.1.1 Member 2 Published Response Contract (`tasks` and `execution_plan`)
+
+```json
+{
+  "agent_name": "Autonomous Market Intelligence Agent",
+  "goal": "Collect financial market data, analyze trends via Gemini, and generate a markdown briefing.",
+  "tasks": [
+    {
+      "task_id": "task_ingest_ticker",
+      "name": "Ticker Ingestion",
+      "task_type": "Input",
+      "description": "Receives stock ticker symbol and target date range",
+      "inputs": [],
+      "outputs": ["output"],
+      "parameters": { "inputType": "text", "required": true },
+      "dependencies": []
+    },
+    {
+      "task_id": "task_fetch_financials",
+      "name": "Market Data Fetcher",
+      "task_type": "Tool",
+      "description": "Calls external market data API",
+      "inputs": ["params"],
+      "outputs": ["result", "error"],
+      "parameters": { "toolName": "market_api", "timeoutSeconds": 45 },
+      "dependencies": ["task_ingest_ticker"]
+    },
+    {
+      "task_id": "task_ai_trend_analysis",
+      "name": "Gemini Financial Analyst",
+      "task_type": "LLM",
+      "description": "Performs fundamental analysis and momentum detection",
+      "inputs": ["prompt", "context"],
+      "outputs": ["response", "tokens"],
+      "parameters": {
+        "model": "gemini-1.5-pro",
+        "systemPrompt": "You are a quantitative hedge fund analyst.",
+        "temperature": 0.2
+      },
+      "dependencies": ["task_fetch_financials"]
+    },
+    {
+      "task_id": "task_deliver_briefing",
+      "name": "Executive Briefing Delivery",
+      "task_type": "Output",
+      "description": "Delivers executive briefing to portfolio managers",
+      "inputs": ["input"],
+      "outputs": [],
+      "parameters": { "outputFormat": "markdown" },
+      "dependencies": ["task_ai_trend_analysis"]
+    }
+  ],
+  "execution_plan": {
+    "plan_id": "plan_mkt_intel_009",
+    "timeoutSeconds": 450,
+    "maxRetries": 3,
+    "autoRepairEnabled": true,
+    "executionMode": "langgraph",
+    "collectMetrics": true
+  }
+}
+```
+
+#### 3.1.2 Direct Step Pipeline Contract (`steps`)
+
 ```json
 {
   "name": "Financial Analysis Pipeline",
