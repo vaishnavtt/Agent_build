@@ -1,164 +1,133 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "ExecutionPlanResponse",
-  "description": "AgentForge AI Member 2 Contract: Structured Execution Plan for Member 3 (Workflow Generation)",
+  "description": "AgentForge AI Member 2 Contract: Structured Execution Plan for Member 3 (Workflow Generation), Member 5 (Testing), and Member 6 (Self-Repair)",
   "type": "object",
   "required": [
+    "schema_version",
+    "contract_version",
+    "plan_id",
+    "baseline_id",
+    "baseline_digest",
     "project_objective",
     "status",
+    "plan_state",
+    "is_valid",
     "requirements",
     "tasks",
+    "steps",
+    "connections",
     "required_components",
     "clarification_questions",
     "confidence_score",
-    "contract_version"
+    "source_mode"
   ],
   "properties": {
-    "project_objective": {
-      "type": "string",
-      "description": "High-level goal and purpose of the synthesized agent workflow"
-    },
+    "schema_version": { "type": "string" },
+    "contract_version": { "type": "string" },
+    "plan_id": { "type": ["string", "null"] },
+    "baseline_id": { "type": ["string", "null"] },
+    "baseline_digest": { "type": ["string", "null"] },
+    "name": { "type": ["string", "null"] },
+    "description": { "type": ["string", "null"] },
+    "goal": { "type": ["string", "null"] },
+    "version": { "type": "string" },
+    "project_objective": { "type": "string" },
+    "original_text": { "type": ["string", "null"] },
+    "source_text_digest": { "type": ["string", "null"] },
+    "clarification_fingerprint": { "type": ["string", "null"] },
+    "clarification_answers": { "type": "object" },
     "status": {
       "type": "string",
-      "enum": ["ready", "needs_clarification"],
-      "description": "Status of the execution plan: ready for visual graph generation or needs user clarification"
+      "enum": ["ready", "needs_clarification", "invalid", "error"]
+    },
+    "plan_state": {
+      "type": "string",
+      "enum": ["ready", "needs_clarification", "invalid", "error"]
+    },
+    "is_valid": { "type": "boolean" },
+    "validation_errors": { "type": "array", "items": { "type": "string" } },
+    "corrective_actions": { "type": "array", "items": { "type": "string" } },
+    "contradictions": { "type": "array", "items": { "type": "string" } },
+    "unsupported_capabilities": { "type": "array", "items": { "type": "string" } },
+    "required_approvals": { "type": "array", "items": { "type": "string" } },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code", "severity", "message", "corrective_action"],
+        "properties": {
+          "code": { "type": "string" },
+          "severity": { "type": "string", "enum": ["error", "warning"] },
+          "task_id": { "type": ["string", "null"] },
+          "message": { "type": "string" },
+          "corrective_action": { "type": "string" }
+        }
+      }
     },
     "requirements": {
       "type": "object",
       "required": ["inputs", "processing", "outputs", "tools", "constraints"],
       "properties": {
-        "functional": {
-          "type": "array",
-          "items": { "type": "string" },
-          "description": "Functional capabilities and business logic requirements"
-        },
-        "non_functional": {
-          "type": "array",
-          "items": { "type": "string" },
-          "description": "Non-functional requirements like latency, safety, and scalability"
-        },
-        "inputs": {
-          "type": "array",
-          "items": { "type": "string" },
-          "description": "Extracted trigger and input sources required (e.g. PDF resumes, user prompts)"
-        },
-        "processing": {
-          "type": "array",
-          "items": { "type": "string" },
-          "description": "Deconstructed logical processing steps"
-        },
-        "outputs": {
-          "type": "array",
-          "items": { "type": "string" },
-          "description": "Expected deliverables, reports, or formatted outputs"
-        },
-        "expected_outputs": {
-          "type": "array",
-          "items": { "type": "string" },
-          "description": "Alias for outputs"
-        },
-        "tools": {
-          "type": "array",
-          "items": { "type": "string" },
-          "description": "External tools, services, or APIs"
-        },
-        "constraints": {
-          "type": "array",
-          "items": { "type": "string" },
-          "description": "Operational constraints, human approval gates, or thresholds"
-        }
+        "functional": { "type": "array", "items": { "type": "string" } },
+        "non_functional": { "type": "array", "items": { "type": "string" } },
+        "inputs": { "type": "array", "items": { "type": "string" } },
+        "processing": { "type": "array", "items": { "type": "string" } },
+        "outputs": { "type": "array", "items": { "type": "string" } },
+        "expected_outputs": { "type": "array", "items": { "type": "string" } },
+        "tools": { "type": "array", "items": { "type": "string" } },
+        "constraints": { "type": "array", "items": { "type": "string" } },
+        "requirement_records": { "type": "array" },
+        "typed_constraints": { "type": "array" }
       }
     },
     "tasks": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": [
-          "task_id",
-          "task_name",
-          "description",
-          "component",
-          "input",
-          "expected_output",
-          "dependencies",
-          "execution_order"
-        ],
+        "required": ["task_id", "task_name", "description", "component", "component_type", "input", "expected_output", "dependencies", "execution_order"],
         "properties": {
-          "task_id": {
-            "type": "string",
-            "description": "Unique identifier for the task, e.g. T1, T2"
-          },
-          "task_name": {
-            "type": "string",
-            "description": "Concise human-readable name of the task"
-          },
-          "description": {
-            "type": "string",
-            "description": "Detailed explanation of what the task performs"
-          },
-          "task_description": {
-            "type": "string",
-            "description": "Alias for description"
-          },
+          "task_id": { "type": "string" },
+          "id": { "type": ["string", "null"] },
+          "step_id": { "type": ["string", "null"] },
+          "task_name": { "type": ["string", "null"] },
+          "title": { "type": ["string", "null"] },
+          "description": { "type": "string" },
+          "task_description": { "type": "string" },
           "component": {
             "type": "string",
-            "enum": [
-              "Input",
-              "LLM",
-              "Document Reader",
-              "Tool",
-              "Condition",
-              "Human Approval",
-              "Output"
-            ],
-            "description": "Canonical workflow component type strictly adhering to the 7 supported primitives"
+            "enum": ["Input", "LLM", "Document Reader", "Tool", "Condition", "Human Approval", "Output"]
           },
-          "component_type": {
-            "type": "string",
-            "enum": [
-              "Input",
-              "LLM",
-              "Document Reader",
-              "Tool",
-              "Condition",
-              "Human Approval",
-              "Output"
-            ]
-          },
-          "required_component": {
-            "type": "string",
-            "enum": [
-              "Input",
-              "LLM",
-              "Document Reader",
-              "Tool",
-              "Condition",
-              "Human Approval",
-              "Output"
-            ]
-          },
-          "input": {
-            "type": "string",
-            "description": "Description of data or source ingested by this task"
-          },
-          "expected_output": {
-            "type": "string",
-            "description": "Expected artifact or state produced by this task"
-          },
-          "dependencies": {
-            "type": "array",
-            "items": { "type": "string" },
-            "description": "List of prerequisite task_ids that must complete prior to this task"
-          },
-          "execution_order": {
-            "type": "integer",
-            "minimum": 1,
-            "description": "1-based topological sequence order"
-          },
-          "component_config_hints": {
-            "type": "object",
-            "description": "Configuration parameter recommendations for Member 3 node configuration"
-          }
+          "component_type": { "type": "string" },
+          "required_component": { "type": "string" },
+          "input": { "type": "string" },
+          "expected_output": { "type": "string" },
+          "inputs": { "type": "array", "items": { "type": "string" } },
+          "outputs": { "type": "array", "items": { "type": "string" } },
+          "dependencies": { "type": "array", "items": { "type": "string" } },
+          "next_steps": { "type": "array", "items": { "type": "string" } },
+          "branch_conditions": { "type": ["object", "null"] },
+          "execution_order": { "type": "integer", "minimum": 1 },
+          "component_config_hints": { "type": "object" },
+          "config": { "type": ["object", "null"] },
+          "requirement_ids": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "steps": { "type": "array" },
+    "execution_plan": { "type": "array" },
+    "connections": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "source", "target"],
+        "properties": {
+          "id": { "type": "string" },
+          "source": { "type": "string" },
+          "target": { "type": "string" },
+          "source_handle": { "type": ["string", "null"] },
+          "target_handle": { "type": ["string", "null"] },
+          "condition": { "type": ["string", "null"] }
         }
       }
     },
@@ -166,34 +135,10 @@
       "type": "array",
       "items": {
         "type": "string",
-        "enum": [
-          "Input",
-          "LLM",
-          "Document Reader",
-          "Tool",
-          "Condition",
-          "Human Approval",
-          "Output"
-        ]
-      },
-      "description": "Deduplicated list of canonical components required for this workflow"
+        "enum": ["Input", "LLM", "Document Reader", "Tool", "Condition", "Human Approval", "Output"]
+      }
     },
-    "components": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "enum": [
-          "Input",
-          "LLM",
-          "Document Reader",
-          "Tool",
-          "Condition",
-          "Human Approval",
-          "Output"
-        ]
-      },
-      "description": "Alias for required_components"
-    },
+    "components": { "type": "array" },
     "acceptance_criteria": {
       "type": "array",
       "items": {
@@ -201,105 +146,40 @@
         "required": ["id", "criteria"],
         "properties": {
           "id": { "type": "string" },
+          "criterion_id": { "type": ["string", "null"] },
           "requirement_id": { "type": ["string", "null"] },
           "criteria": { "type": "string" },
+          "assertion": { "type": ["string", "null"] },
           "description": { "type": "string" },
-          "pass_condition": { "type": ["string", "null"] }
-        }
-      },
-      "description": "Measurable, testable acceptance criteria for Member 5 automated testing module"
-    },
-    "edge_cases": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["scenario_id", "description", "input_condition", "expected_behavior"],
-        "properties": {
-          "scenario_id": { "type": "string" },
-          "description": { "type": "string" },
-          "input_condition": { "type": "string" },
-          "expected_behavior": { "type": "string" },
-          "expected_result": { "type": "string" },
-          "severity": {
-            "type": "string",
-            "enum": ["Low", "Medium", "High", "Critical"]
-          }
-        }
-      },
-      "description": "Identified edge cases and invalid-input failure scenarios"
-    },
-    "test_scenarios": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["test_id", "test_description", "expected_status", "pass_fail_condition"],
-        "properties": {
-          "test_id": { "type": "string" },
-          "requirement_id": { "type": ["string", "null"] },
-          "test_description": { "type": "string" },
-          "test_input": {},
-          "expected_output": {},
-          "expected_status": { "type": "string" },
-          "pass_fail_condition": { "type": "string" },
-          "scenario_type": {
-            "type": "string",
-            "enum": ["positive", "negative", "edge_case"]
-          }
-        }
-      },
-      "description": "Generated positive, negative, and edge-case test scenarios for Member 5 testing module"
-    },
-    "assumptions": {
-      "type": "array",
-      "items": { "type": "string" },
-      "description": "Assumptions made during requirement analysis and architecture synthesis"
-    },
-    "clarification_questions": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["id", "question", "reason"],
-        "properties": {
-          "id": {
-            "type": "string",
-            "description": "Question ID, e.g. Q1, Q2"
-          },
-          "question": {
-            "type": "string",
-            "description": "The clarification question text"
-          },
-          "reason": {
-            "type": "string",
-            "description": "Explicit reason why clarification is needed to construct a reliable plan"
-          },
-          "category": {
-            "type": "string"
-          }
+          "pass_condition": { "type": ["string", "null"] },
+          "expected": { "type": ["object", "null"] },
+          "expected_type": { "type": ["string", "null"] },
+          "required_fields": { "type": ["array", "null"] },
+          "min_value": { "type": ["number", "null"] },
+          "max_value": { "type": ["number", "null"] },
+          "expected_branch": { "type": ["string", "null"] },
+          "expected_approval_state": { "type": ["string", "null"] }
         }
       }
     },
-    "confidence_score": {
-      "type": "number",
-      "minimum": 0.0,
-      "maximum": 1.0,
-      "description": "Confidence score of requirement analysis completeness"
-    },
-    "architecture_summary": {
-      "type": "string",
-      "description": "Technical architecture summary of the designed agent"
-    },
+    "edge_cases": { "type": "array" },
+    "test_scenarios": { "type": "array" },
+    "assumptions": { "type": "array", "items": { "type": "string" } },
+    "clarification_questions": { "type": "array" },
+    "confidence_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+    "architecture_summary": { "type": ["string", "null"] },
     "ai_provider": {
       "type": "string",
-      "enum": ["google-gemini", "deterministic_engine", "mock"],
-      "description": "Engine that performed the requirement extraction"
+      "enum": ["google-gemini", "deterministic_engine", "mock"]
     },
-    "model_used": {
-      "type": ["string", "null"],
-      "description": "Specific Gemini model used (e.g. gemini-1.5-pro) or null if fallback"
-    },
-    "contract_version": {
+    "provider": { "type": ["string", "null"] },
+    "model_used": { "type": ["string", "null"] },
+    "model": { "type": ["string", "null"] },
+    "source_mode": {
       "type": "string",
-      "description": "Contract schema version"
-    }
+      "enum": ["live_gemini", "mocked_provider", "deterministic_fallback"]
+    },
+    "provider_outcome": { "type": ["string", "null"] },
+    "transport_timeout": { "type": ["integer", "null"] }
   }
 }

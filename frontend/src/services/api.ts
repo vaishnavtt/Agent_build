@@ -200,6 +200,30 @@ export const workflowApi = {
   },
 
   /**
+   * Member 2: Analyze Natural Language Requirements -> ExecutionPlanResponse
+   */
+  async analyzeRequirements(payload: {
+    description: string;
+    clarification_answers?: Record<string, string>;
+    context?: Record<string, any>;
+  }): Promise<any> {
+    return request('/api/v1/agents/analyze', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /**
+   * Member 2 -> Member 3 Handoff: Generate Visual Workflow from validated ExecutionPlanResponse
+   */
+  async generateWorkflowFromPlan(plan: any): Promise<any> {
+    return request('/api/v1/workflows/generate', {
+      method: 'POST',
+      body: JSON.stringify(plan),
+    });
+  },
+
+  /**
    * Retrieve specific execution record details
    */
   async getExecutionDetails(executionId: string): Promise<any> {

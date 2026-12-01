@@ -1,44 +1,42 @@
 """Gemini AI Client - Modernized Google Gemini API integration for Member 2.
 
-Supports:
-- Modern google-genai SDK (v3+) with bounded HTTPS/REST fallback.
-- Centralized configuration via app.core.config.settings.
-- Bounded retries for transient errors (HTTP 429, 503, connection timeouts).
-- Immediate failure for non-retryable errors (HTTP 401, 403, 400, 404).
-- Automatic redaction of sensitive credentials, API keys, and authorization headers.
-- Structured response validation against application schemas.
-- Provider provenance tracking ("google-gemini", "mock", "deterministic_engine").
-- Safe deterministic fallback behavior without spoofing Gemini provenance.
-- Server-side only key management (never sent to client/frontend).
+Implements BRIEF-2-02:
+- Single bounded provider transport path using the supported `google-genai` SDK (`google.genai.Client`).
+- Centralized model configuration and approved model validation via `app.core.config.settings`.
+- Explicit request timeout (`HttpOptions(timeout=...)`) and bounded retries strictly for retryable errors
+  (HTTP 429 rate limit, HTTP 500/502/503/504 service errors, network/request timeouts).
+- Immediate non-retryable failure for invalid credentials (401/403), invalid requests (400), or model not found (404).
+- Clear handling for missing credentials, SDK absence (`ImportError`), malformed JSON, and schema validation failure.
+- Automatic sensitive redaction for API keys (`AIza...`, `key=...`), bearer tokens, and auth headers.
+- Explicit provider provenance (`provider`, `model`, `transport_timeout`, `provider_outcome`, `source_mode`).
+- Safe deterministic fallback signaling without ever spoofing Gemini provenance.
 """
 
-from typing import Optional, Dict, Any, Tuple, List, Type
+from typing import Optional, Dict, Any, Type
 import logging
 import json
 import re
 import time
-import urllib.request
-import urllib.error
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pydantic import BaseModel, ValidationError
 
 logger = logging.getLogger(__name__)
 
-# Patterns for sensitive data redaction
+# Patterns for sensitive credential and authorization redaction
 REDACTION_PATTERNS = [
-    (re.compile(r"(key=)([A-Za-z0-9_-]{10,})", re.IGNORECASE), r"\1[REDACTED]"),
-    (re.compile(r"(api[_-]?key[\"']?\s*[:=]\s*[\"']?)([A-Za-z0-9_-]{10,})", re.IGNORECASE), r"\1[REDACTED]"),
-    (re.compile(r"(AIza[0-9A-Za-z-_]{35})"), "[REDACTED_API_KEY]"),
-    (re.compile(r"(Bearer\s+)([A-Za-z0-9._-]{10,})", re.IGNORECASE), r"\1[REDACTED]"),
-    (re.compile(r"(x-goog-api-key:\s*)([A-Za-z0-9_-]+)", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(key=)([A-Za-z0-9_-]{8,})", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(api[_-]?key[\"']?\s*[:=]\s*[\"']?)([A-Za-z0-9_-]{8,})", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(AIza[0-9A-Za-z-_]{20,})"), "[REDACTED_API_KEY]"),
+    (re.compile(r"(Bearer\s+)([A-Za-z0-9._-]{8,})", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(x-goog-api-key:\s*)([A-Za-z0-9._-]+)", re.IGNORECASE), r"\1[REDACTED]"),
 ]
 
 
 def redact_sensitive(text: str) -> str:
-    """Sanitizes text by masking API keys and authorization tokens."""
+    """Sanitizes text by masking API keys, query secrets, and authorization headers."""
     if not text:
         return text
-    sanitized = text
+    sanitized = str(text)
     for pattern, replacement in REDACTION_PATTERNS:
         sanitized = pattern.sub(replacement, sanitized)
     return sanitized
@@ -51,40 +49,106 @@ class GeminiProviderResult:
     success: bool
     text: Optional[str] = None
     data: Optional[Dict[str, Any]] = None
+    # Legacy + proposed provenance fields
     ai_provider: str = "google-gemini"  # "google-gemini" | "mock" | "deterministic_engine"
+    provider: str = "google-gemini"
     model_used: Optional[str] = None
+    model: Optional[str] = None
+    transport_timeout: Optional[int] = None
+    provider_outcome: str = "success"  # success | missing_credentials | auth_error | rate_limited | timeout | service_error | malformed_json | schema_error | sdk_not_installed | unsupported_model | network_error | deterministic_fallback | mocked
+    source_mode: str = "live_gemini"  # live_gemini | mocked_provider | deterministic_fallback
     error: Optional[str] = None
     status_code: Optional[int] = None
     is_fallback: bool = False
     attempts: int = 1
 
+    def __post_init__(self):
+        if not self.provider:
+            self.provider = self.ai_provider
+        if self.model is None and self.model_used is not None:
+            self.model = self.model_used
+        elif self.model_used is None and self.model is not None:
+            self.model_used = self.model
+
 
 class GeminiClient:
-    """Bounded, resilient client interface for Google Gemini API."""
-
-    def __init__(self):
-        pass
+    """Single bounded transport client for Google Gemini API via google.genai."""
 
     def _get_api_key(self) -> Optional[str]:
         from app.core.config import settings
         key = getattr(settings, "GEMINI_API_KEY", "").strip()
-        if not key or key == "your_gemini_api_key_here":
+        if not key or key in ("your_gemini_api_key_here", "PLACEHOLDER", "CHANGEME"):
             return None
         return key
 
     def _get_default_model(self) -> str:
         from app.core.config import settings
-        return getattr(settings, "GEMINI_DEFAULT_MODEL", "gemini-1.5-pro")
+        return getattr(settings, "GEMINI_DEFAULT_MODEL", "gemini-2.5-flash")
+
+    def _is_supported_model(self, model: str) -> bool:
+        from app.core.config import settings
+        supported = getattr(
+            settings,
+            "SUPPORTED_GEMINI_MODELS",
+            ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash"],
+        )
+        return model in supported
 
     def _get_timeout(self, override_timeout: Optional[int] = None) -> int:
-        if override_timeout is not None:
-            return override_timeout
+        if override_timeout is not None and override_timeout > 0:
+            return int(override_timeout)
         from app.core.config import settings
-        return getattr(settings, "GEMINI_REQUEST_TIMEOUT_SECONDS", 30)
+        return max(1, int(getattr(settings, "GEMINI_REQUEST_TIMEOUT_SECONDS", 30)))
 
     def _get_max_retries(self) -> int:
         from app.core.config import settings
-        return getattr(settings, "GEMINI_MAX_RETRIES", 2)
+        return max(0, int(getattr(settings, "GEMINI_MAX_RETRIES", 2)))
+
+    def _classify_sdk_error(self, exc: Exception, model: str, req_timeout: int) -> tuple[int, str, str, bool]:
+        """Classify exception into (status_code, provider_outcome, safe_error_msg, retryable)."""
+        err_raw = str(exc)
+        err_clean = redact_sensitive(err_raw)
+        err_lower = err_raw.lower()
+
+        status_attr = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+
+        if (
+            status_attr in (401, 403)
+            or "401" in err_lower
+            or "403" in err_lower
+            or "api_key_invalid" in err_lower
+            or "api key not valid" in err_lower
+            or "unauthenticated" in err_lower
+            or "permission_denied" in err_lower
+            or "unauthorized" in err_lower
+        ):
+            return 401, "auth_error", f"Authentication failure: {err_clean}", False
+
+        if status_attr == 400 or "400" in err_lower or "invalid_argument" in err_lower:
+            return 400, "invalid_request", f"Invalid Gemini request: {err_clean}", False
+
+        if status_attr == 404 or "404" in err_lower or "not_found" in err_lower:
+            return 404, "model_not_found", f"Model '{model}' not found: {err_clean}", False
+
+        if status_attr == 429 or "429" in err_lower or "quota" in err_lower or "resource_exhausted" in err_lower or "rate limit" in err_lower:
+            return 429, "rate_limited", f"Rate limit / quota exceeded: {err_clean}", True
+
+        if (
+            isinstance(exc, TimeoutError)
+            or status_attr in (408, 504)
+            or "timeout" in err_lower
+            or "timed out" in err_lower
+            or "deadline_exceeded" in err_lower
+        ):
+            return 408, "timeout", f"Request timed out after {req_timeout}s: {err_clean}", True
+
+        if status_attr in (500, 502, 503) or "500" in err_lower or "502" in err_lower or "503" in err_lower or "unavailable" in err_lower:
+            return 503, "service_error", f"Provider service error: {err_clean}", True
+
+        if "connection" in err_lower or "network" in err_lower or "dns" in err_lower or "reset" in err_lower:
+            return 503, "network_error", f"Network transport error: {err_clean}", True
+
+        return 500, "service_error", f"Gemini transport error: {err_clean}", True
 
     def generate(
         self,
@@ -97,287 +161,150 @@ class GeminiClient:
         response_schema: Optional[Type[BaseModel]] = None,
     ) -> GeminiProviderResult:
         """
-        Executes generation against Gemini with timeout, retries, and error isolation.
-        Returns a GeminiProviderResult.
+        Single bounded transport path using the supported `google-genai` SDK.
+        Never spoofs Gemini provenance when credentials are missing or transport fails.
         """
-        api_key = self._get_api_key()
-        if not api_key:
-            logger.debug("GEMINI_API_KEY missing or placeholder. Skipping provider call.")
+        req_timeout = self._get_timeout(timeout)
+        target_model = (model or self._get_default_model()).strip()
+
+        if not self._is_supported_model(target_model):
             return GeminiProviderResult(
                 success=False,
-                error="GEMINI_API_KEY is not configured or uses placeholder value",
                 ai_provider="deterministic_engine",
+                provider="deterministic_engine",
+                model_used=None,
+                model=None,
+                transport_timeout=req_timeout,
+                provider_outcome="unsupported_model",
+                source_mode="deterministic_fallback",
+                error=f"Unsupported Gemini model '{target_model}'.",
+                status_code=400,
                 is_fallback=True,
+                attempts=0,
             )
 
-        target_model = model or self._get_default_model()
-        req_timeout = self._get_timeout(timeout)
-        max_retries = self._get_max_retries()
+        api_key = self._get_api_key()
+        if not api_key:
+            logger.debug("GEMINI_API_KEY missing or placeholder; returning deterministic fallback indicator.")
+            return GeminiProviderResult(
+                success=False,
+                ai_provider="deterministic_engine",
+                provider="deterministic_engine",
+                model_used=None,
+                model=None,
+                transport_timeout=req_timeout,
+                provider_outcome="missing_credentials",
+                source_mode="deterministic_fallback",
+                error="GEMINI_API_KEY is not configured or uses placeholder value",
+                status_code=401,
+                is_fallback=True,
+                attempts=0,
+            )
 
-        # Try google.genai modern SDK first
-        result = self._call_with_genai_sdk(
-            api_key=api_key,
-            model=target_model,
-            prompt=prompt,
-            system_instruction=system_instruction,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=req_timeout,
-            max_retries=max_retries,
-        )
-
-        if result.success:
-            return result
-
-        # If SDK call failed for a retryable/transport reason, or SDK was missing, try bounded REST fallback
-        if result.status_code in (401, 403, 400, 404):
-            # Non-retryable credentials or model errors should not be retried via REST
-            return result
-
-        logger.debug(f"SDK attempt returned error ({result.error}). Attempting REST transport fallback.")
-        rest_result = self._call_with_rest(
-            api_key=api_key,
-            model=target_model,
-            prompt=prompt,
-            system_instruction=system_instruction,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=req_timeout,
-            max_retries=max_retries,
-        )
-
-        if rest_result.success:
-            return rest_result
-
-        return rest_result
-
-    def _call_with_genai_sdk(
-        self,
-        api_key: str,
-        model: str,
-        prompt: str,
-        system_instruction: str,
-        temperature: float,
-        max_tokens: int,
-        timeout: int,
-        max_retries: int,
-    ) -> GeminiProviderResult:
-        """Calls Google Gemini using the official modern google.genai SDK."""
         try:
             from google import genai
             from google.genai import types
         except ImportError:
-            logger.debug("google.genai SDK not installed. Falling back to REST transport.")
+            logger.warning("google-genai SDK is not installed; returning deterministic fallback outcome.")
             return GeminiProviderResult(
                 success=False,
-                error="google.genai SDK not installed",
+                ai_provider="deterministic_engine",
+                provider="deterministic_engine",
+                model_used=None,
+                model=None,
+                transport_timeout=req_timeout,
+                provider_outcome="sdk_not_installed",
+                source_mode="deterministic_fallback",
+                error="google-genai SDK not installed",
                 status_code=501,
+                is_fallback=True,
+                attempts=0,
             )
 
+        max_retries = self._get_max_retries()
         attempt = 0
         last_error = ""
         last_status = None
+        last_outcome = "service_error"
 
         while attempt <= max_retries:
             attempt += 1
             try:
-                client = genai.Client(api_key=api_key)
-                config = types.GenerateContentConfig(
-                    temperature=temperature,
-                    max_output_tokens=max_tokens,
-                    system_instruction=system_instruction or None,
-                )
+                http_opts = types.HttpOptions(timeout=req_timeout * 1000)
+                client = genai.Client(api_key=api_key, http_options=http_opts)
+                config_kwargs: Dict[str, Any] = {
+                    "temperature": temperature,
+                    "max_output_tokens": max_tokens,
+                }
+                if system_instruction:
+                    config_kwargs["system_instruction"] = system_instruction
+                if response_schema is not None:
+                    config_kwargs["response_mime_type"] = "application/json"
+
+                config = types.GenerateContentConfig(**config_kwargs)
                 response = client.models.generate_content(
-                    model=model,
+                    model=target_model,
                     contents=prompt,
                     config=config,
                 )
-                if response and hasattr(response, "text") and response.text:
+
+                raw_text = getattr(response, "text", None)
+                if raw_text and str(raw_text).strip():
                     return GeminiProviderResult(
                         success=True,
-                        text=response.text.strip(),
+                        text=str(raw_text).strip(),
                         ai_provider="google-gemini",
-                        model_used=model,
-                        attempts=attempt,
+                        provider="google-gemini",
+                        model_used=target_model,
+                        model=target_model,
+                        transport_timeout=req_timeout,
+                        provider_outcome="success",
+                        source_mode="live_gemini",
+                        status_code=200,
                         is_fallback=False,
+                        attempts=attempt,
                     )
+
                 return GeminiProviderResult(
                     success=False,
+                    ai_provider="deterministic_engine",
+                    provider="deterministic_engine",
+                    model_used=None,
+                    model=None,
+                    transport_timeout=req_timeout,
+                    provider_outcome="service_error",
+                    source_mode="deterministic_fallback",
                     error="Gemini returned empty response text",
                     status_code=204,
+                    is_fallback=True,
                     attempts=attempt,
                 )
 
             except Exception as exc:
-                err_raw = str(exc)
-                err_clean = redact_sensitive(err_raw)
-                err_lower = err_raw.lower()
-
-                # Determine HTTP / error status
-                if "401" in err_lower or "403" in err_lower or "api_key" in err_lower or "unauthenticated" in err_lower:
-                    last_status = 401
-                    last_error = f"Authentication failure: {err_clean}"
-                    logger.warning(f"Gemini API authentication failed: {err_clean}")
-                    # Non-retryable
-                    return GeminiProviderResult(
-                        success=False,
-                        error=last_error,
-                        status_code=last_status,
-                        attempts=attempt,
-                    )
-                elif "404" in err_lower or "not_found" in err_lower:
-                    last_status = 404
-                    last_error = f"Model '{model}' not found: {err_clean}"
-                    logger.warning(last_error)
-                    # Non-retryable
-                    return GeminiProviderResult(
-                        success=False,
-                        error=last_error,
-                        status_code=last_status,
-                        attempts=attempt,
-                    )
-                elif "429" in err_lower or "quota" in err_lower or "resource_exhausted" in err_lower:
-                    last_status = 429
-                    last_error = f"Rate limit / quota exceeded: {err_clean}"
-                    logger.warning(f"Gemini API rate limit on attempt {attempt}: {err_clean}")
-                elif "timeout" in err_lower or "timed out" in err_lower:
-                    last_status = 408
-                    last_error = f"Request timed out: {err_clean}"
-                    logger.warning(f"Gemini request timeout on attempt {attempt}: {err_clean}")
-                elif "500" in err_lower or "502" in err_lower or "503" in err_lower or "service unavailable" in err_lower:
-                    last_status = 503
-                    last_error = f"Provider service error: {err_clean}"
-                    logger.warning(f"Gemini service error on attempt {attempt}: {err_clean}")
-                else:
-                    last_status = 500
-                    last_error = f"Gemini error: {err_clean}"
-                    logger.warning(f"Gemini SDK exception on attempt {attempt}: {err_clean}")
-
-                if attempt <= max_retries:
-                    time.sleep(0.5 * attempt)
-
-        return GeminiProviderResult(
-            success=False,
-            error=last_error,
-            status_code=last_status,
-            attempts=attempt,
-        )
-
-    def _call_with_rest(
-        self,
-        api_key: str,
-        model: str,
-        prompt: str,
-        system_instruction: str,
-        temperature: float,
-        max_tokens: int,
-        timeout: int,
-        max_retries: int,
-    ) -> GeminiProviderResult:
-        """Calls Google Gemini REST API directly using bounded urllib."""
-        attempt = 0
-        last_error = ""
-        last_status = None
-
-        full_prompt = f"System Instructions: {system_instruction}\n\nTask: {prompt}" if system_instruction else prompt
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}"
-            f":generateContent?key={api_key}"
-        )
-        payload = {
-            "contents": [{"parts": [{"text": full_prompt}]}],
-            "generationConfig": {
-                "temperature": temperature,
-                "maxOutputTokens": max_tokens,
-            },
-        }
-        encoded_data = json.dumps(payload).encode("utf-8")
-
-        while attempt <= max_retries:
-            attempt += 1
-            try:
-                req = urllib.request.Request(
-                    url,
-                    data=encoded_data,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
+                last_status, last_outcome, last_error, retryable = self._classify_sdk_error(
+                    exc, target_model, req_timeout
                 )
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    resp_data = json.loads(resp.read().decode("utf-8"))
-                    candidates = resp_data.get("candidates", [])
-                    if candidates:
-                        parts = candidates[0].get("content", {}).get("parts", [])
-                        if parts and "text" in parts[0]:
-                            return GeminiProviderResult(
-                                success=True,
-                                text=parts[0]["text"].strip(),
-                                ai_provider="google-gemini",
-                                model_used=model,
-                                attempts=attempt,
-                                is_fallback=False,
-                            )
-                    return GeminiProviderResult(
-                        success=False,
-                        error="REST response contained no candidate parts",
-                        status_code=204,
-                        attempts=attempt,
-                    )
-
-            except urllib.error.HTTPError as http_err:
-                last_status = http_err.code
-                safe_reason = redact_sensitive(str(http_err.reason))
-                if http_err.code in (401, 403):
-                    last_error = f"Authentication failure (HTTP {http_err.code}): {safe_reason}"
-                    logger.warning(redact_sensitive(f"Gemini REST API authentication error: {last_error}"))
-                    return GeminiProviderResult(
-                        success=False,
-                        error=last_error,
-                        status_code=last_status,
-                        attempts=attempt,
-                    )
-                elif http_err.code == 404:
-                    last_error = f"Model '{model}' not found (HTTP 404)"
-                    logger.warning(last_error)
-                    return GeminiProviderResult(
-                        success=False,
-                        error=last_error,
-                        status_code=last_status,
-                        attempts=attempt,
-                    )
-                elif http_err.code == 429:
-                    last_error = f"Rate limit reached (HTTP 429): {safe_reason}"
-                    logger.warning(last_error)
-                elif http_err.code in (500, 502, 503, 504):
-                    last_error = f"Provider service error (HTTP {http_err.code}): {safe_reason}"
-                    logger.warning(last_error)
-                else:
-                    last_error = f"HTTP error {http_err.code}: {safe_reason}"
-                    logger.warning(last_error)
-
-            except urllib.error.URLError as url_err:
-                safe_reason = redact_sensitive(str(url_err.reason))
-                last_status = 408 if "timeout" in safe_reason.lower() else 503
-                last_error = f"Connection error: {safe_reason}"
-                logger.warning(f"Gemini REST connection error on attempt {attempt}: {last_error}")
-
-            except TimeoutError as to_err:
-                last_status = 408
-                last_error = f"Request timed out after {timeout}s"
-                logger.warning(last_error)
-
-            except Exception as e:
-                safe_e = redact_sensitive(str(e))
-                last_status = 500
-                last_error = f"REST transport error: {safe_e}"
-                logger.warning(last_error)
-
-            if attempt <= max_retries and last_status not in (401, 403, 404):
-                time.sleep(0.5 * attempt)
+                logger.warning(
+                    f"Gemini transport failure on attempt {attempt}/{max_retries + 1} "
+                    f"[{last_outcome}/{last_status}]: {last_error}"
+                )
+                if not retryable or attempt > max_retries:
+                    break
+                # Bounded backoff capped cleanly
+                time.sleep(min(0.25 * attempt, 1.0))
 
         return GeminiProviderResult(
             success=False,
-            error=last_error,
+            ai_provider="deterministic_engine",
+            provider="deterministic_engine",
+            model_used=None,
+            model=None,
+            transport_timeout=req_timeout,
+            provider_outcome=last_outcome,
+            source_mode="deterministic_fallback",
+            error=redact_sensitive(last_error),
             status_code=last_status,
+            is_fallback=True,
             attempts=attempt,
         )
 
@@ -394,10 +321,7 @@ def call_gemini(
     max_tokens: int = 2048,
     timeout: Optional[int] = None,
 ) -> Optional[str]:
-    """
-    Backward-compatible convenience wrapper for text generation.
-    Returns generated text or None if call fails.
-    """
+    """Convenience wrapper returning generated text or None on failure/fallback."""
     result = gemini_client.generate(
         prompt=prompt,
         system_instruction=system_instruction,
@@ -437,8 +361,7 @@ def call_gemini_json(
     expected_schema: Optional[Type[BaseModel]] = None,
 ) -> Optional[dict]:
     """
-    Calls Gemini expecting structured JSON. Safely cleans Markdown blocks.
-    Validates against schema if provided.
+    Calls Gemini expecting structured JSON. Safely cleans Markdown fences and validates schema.
     Returns parsed dictionary or None on failure.
     """
     result = call_gemini_json_with_provenance(
@@ -461,8 +384,7 @@ def call_gemini_json_with_provenance(
     expected_schema: Optional[Type[BaseModel]] = None,
 ) -> GeminiProviderResult:
     """
-    Calls Gemini expecting structured JSON with full provenance metadata.
-    Handles JSON parsing, schema validation, and error reporting.
+    Calls Gemini expecting structured JSON with full provenance metadata and strict schema validation.
     """
     json_system = (
         (system_instruction + "\n\n" if system_instruction else "")
@@ -477,6 +399,7 @@ def call_gemini_json_with_provenance(
         temperature=temperature,
         max_tokens=4096,
         timeout=timeout,
+        response_schema=expected_schema,
     )
 
     if not result.success or not result.text:
@@ -491,41 +414,53 @@ def call_gemini_json_with_provenance(
     try:
         parsed_dict = json.loads(cleaned)
     except json.JSONDecodeError as jde:
-        # Attempt fallback regex extraction
-        match = re.search(r"(\{.*\})", cleaned, re.DOTALL)
-        if match:
-            try:
-                parsed_dict = json.loads(match.group(1))
-            except Exception:
-                return GeminiProviderResult(
-                    success=False,
-                    error=f"Malformed JSON response: {jde}",
-                    status_code=422,
-                    ai_provider=result.ai_provider,
-                    model_used=result.model_used,
-                    attempts=result.attempts,
-                )
-        else:
-            return GeminiProviderResult(
-                success=False,
-                error=f"Malformed JSON response: {jde}",
-                status_code=422,
-                ai_provider=result.ai_provider,
-                model_used=result.model_used,
-                attempts=result.attempts,
-            )
+        return GeminiProviderResult(
+            success=False,
+            ai_provider="deterministic_engine",
+            provider="deterministic_engine",
+            model_used=None,
+            model=None,
+            transport_timeout=result.transport_timeout,
+            provider_outcome="malformed_json",
+            source_mode="deterministic_fallback",
+            error=redact_sensitive(f"Malformed JSON response from provider: {jde}"),
+            status_code=422,
+            is_fallback=True,
+            attempts=result.attempts,
+        )
 
-    # Optional schema validation
-    if expected_schema and isinstance(parsed_dict, dict):
+    if not isinstance(parsed_dict, dict):
+        return GeminiProviderResult(
+            success=False,
+            ai_provider="deterministic_engine",
+            provider="deterministic_engine",
+            model_used=None,
+            model=None,
+            transport_timeout=result.transport_timeout,
+            provider_outcome="malformed_json",
+            source_mode="deterministic_fallback",
+            error="Provider JSON root must be a JSON object",
+            status_code=422,
+            is_fallback=True,
+            attempts=result.attempts,
+        )
+
+    if expected_schema is not None:
         try:
             expected_schema.model_validate(parsed_dict)
         except ValidationError as ve:
             return GeminiProviderResult(
                 success=False,
-                error=f"Structured response failed schema validation: {ve}",
+                ai_provider="deterministic_engine",
+                provider="deterministic_engine",
+                model_used=None,
+                model=None,
+                transport_timeout=result.transport_timeout,
+                provider_outcome="schema_error",
+                source_mode="deterministic_fallback",
+                error=redact_sensitive(f"Structured response failed schema validation: {ve}"),
                 status_code=422,
-                ai_provider=result.ai_provider,
-                model_used=result.model_used,
+                is_fallback=True,
                 attempts=result.attempts,
             )
 

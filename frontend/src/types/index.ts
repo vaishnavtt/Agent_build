@@ -173,7 +173,10 @@ export interface AgentSummary {
 // ---------------------------------------------------------------------------
 export interface TaskDecompositionItem {
   task_id: string;
+  id?: string;
+  step_id?: string;
   task_name: string;
+  title?: string;
   description: string;
   task_description?: string;
   component: ComponentType;
@@ -181,9 +184,32 @@ export interface TaskDecompositionItem {
   required_component?: ComponentType;
   input: string;
   expected_output: string;
+  inputs?: string[];
+  outputs?: string[];
   dependencies: string[];
+  next_steps?: string[];
+  branch_conditions?: Record<string, string> | null;
   execution_order: number;
   component_config_hints?: Record<string, any>;
+  config?: Record<string, any>;
+  requirement_ids?: string[];
+}
+
+export interface WorkflowConnectionSpec {
+  id: string;
+  source: string;
+  target: string;
+  source_handle?: string | null;
+  target_handle?: string | null;
+  condition?: string | null;
+}
+
+export interface ValidationIssueSpec {
+  code: string;
+  severity: 'error' | 'warning';
+  task_id?: string | null;
+  message: string;
+  corrective_action: string;
 }
 
 export interface RequirementsBreakdown {
@@ -195,14 +221,23 @@ export interface RequirementsBreakdown {
   constraints: string[];
   functional?: string[];
   non_functional?: string[];
+  requirement_records?: Array<Record<string, any>>;
+  typed_constraints?: Array<Record<string, any>>;
 }
 
 export interface AcceptanceCriterion {
   id: string;
+  criterion_id?: string;
   requirement_id?: string;
   criteria: string;
+  assertion?: string;
   description?: string;
   pass_condition?: string;
+  expected?: Record<string, any>;
+  expected_type?: string;
+  required_fields?: string[];
+  expected_branch?: string;
+  expected_approval_state?: 'APPROVED' | 'REJECTED' | 'WAITING_FOR_APPROVAL';
 }
 
 export interface EdgeCaseScenario {
@@ -233,11 +268,34 @@ export interface ClarificationQuestion {
 }
 
 export interface ExecutionPlanResponse {
+  schema_version?: string;
+  contract_version: string;
+  plan_id?: string;
+  baseline_id?: string;
+  baseline_digest?: string;
+  name?: string;
+  description?: string;
+  goal?: string;
+  version?: string;
   project_objective: string;
-  status: 'ready' | 'needs_clarification';
+  original_text?: string;
+  source_text_digest?: string;
+  clarification_fingerprint?: string;
+  clarification_answers?: Record<string, string>;
+  status: 'ready' | 'needs_clarification' | 'invalid' | 'error';
+  plan_state?: 'ready' | 'needs_clarification' | 'invalid' | 'error';
+  is_valid: boolean;
+  validation_errors?: string[];
+  corrective_actions?: string[];
+  issues?: ValidationIssueSpec[];
+  contradictions?: string[];
+  unsupported_capabilities?: string[];
+  required_approvals?: string[];
   requirements: RequirementsBreakdown;
   tasks: TaskDecompositionItem[];
+  steps?: TaskDecompositionItem[];
   execution_plan?: TaskDecompositionItem[];
+  connections?: WorkflowConnectionSpec[];
   required_components: ComponentType[];
   components?: ComponentType[];
   clarification_questions: ClarificationQuestion[];
@@ -248,8 +306,12 @@ export interface ExecutionPlanResponse {
   confidence_score: number;
   architecture_summary?: string;
   ai_provider: 'google-gemini' | 'deterministic_engine' | 'mock';
-  model_used?: string;
-  contract_version: string;
+  provider?: string;
+  model_used?: string | null;
+  model?: string | null;
+  source_mode?: 'live_gemini' | 'mocked_provider' | 'deterministic_fallback';
+  provider_outcome?: string;
+  transport_timeout?: number;
 }
 
 export interface AnalysisRequest {

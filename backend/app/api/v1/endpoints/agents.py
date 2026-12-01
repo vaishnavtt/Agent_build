@@ -8,8 +8,10 @@
 """
 
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Depends, status, Query
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+from app.database.session import get_db
 from app.agents.planner_agent import PlannerAgent
 from app.agents.research_agent import ResearchAgent
 from app.agents.execution_agent import ExecutionAgent
@@ -17,7 +19,18 @@ from app.agents.validation_agent import ValidationAgent
 from app.agents.error_detection_agent import ErrorDetectionAgent
 from app.agents.self_repair_agent import SelfRepairAgent
 from app.agents.requirement_analysis_agent import RequirementAnalysisAgent
-from app.schemas.requirement_analysis import AnalysisRequest, ExecutionPlanResponse
+from app.schemas.requirement_analysis import (
+    AnalysisRequest,
+    ExecutionPlanResponse,
+    BaselineBindRequest,
+    BaselineLookupResponse,
+)
+from app.services.baseline_service import (
+    RequirementBaselineService,
+    BaselineMutationError,
+    BaselineNotFoundError,
+)
+from app.services.tool_catalog import get_capability_catalog
 
 router = APIRouter()
 
@@ -146,13 +159,25 @@ def repair_workflow(payload: RepairRequest) -> Dict[str, Any]:
     return agent.repair_workflow(payload.workflow, payload.diagnosis, payload.attempt)
 
 
+@router.get(
+    "/catalog",
+    summary="Get Shared Capability & Registered M4 Tool Catalog",
+    description="Returns versioned 7 canonical workflow components, handle ports, and Member 4 registered tools.",
+)
+def get_capabilities_catalog() -> Dict[str, Any]:
+    return get_capability_catalog()
+
+
 @router.post(
     "/analyze",
     response_model=ExecutionPlanResponse,
     summary="Analyze Requirements & Architect Agent Plan",
-    description="Analyzes natural language instructions using LangGraph AI planning, extracts requirements, decomposes tasks, identifies components, and produces a structured execution plan for Member 3.",
+    description="Analyzes natural language instructions using LangGraph AI planning, extracts requirements, decomposes tasks, identifies components, validates strict contracts, persists immutable baseline when ready, and produces a structured execution plan for Member 3.",
 )
-def analyze_requirements(payload: AnalysisRequest) -> ExecutionPlanResponse:
+def analyze_requirements(
+    payload: AnalysisRequest,
+    db: Session = Depends(get_db),
+) -> ExecutionPlanResponse:
     if not payload.description or len(payload.description.strip()) < 3:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -160,13 +185,113 @@ def analyze_requirements(payload: AnalysisRequest) -> ExecutionPlanResponse:
         )
     try:
         agent = RequirementAnalysisAgent()
-        return agent.analyze(
+        plan = agent.analyze(
             description=payload.description,
             clarification_answers=payload.clarification_answers,
             context=payload.context,
         )
+
+        # Persist immutable original baseline in SQLite whenever a plan is ready & valid (BRIEF-2-05)
+        if plan.status == "ready" and plan.is_valid:
+            try:
+                baseline_svc = RequirementBaselineService(db)
+                parent_id = (payload.context or {}).get("parent_baseline_id")
+                baseline_svc.save_immutable_baseline(
+                    original_text=plan.original_text or payload.description,
+                    project_objective=plan.project_objective,
+                    clarification_answers=plan.clarification_answers or {},
+                    requirements=plan.requirements.model_dump(),
+                    acceptance_criteria=[ac.model_dump() for ac in plan.acceptance_criteria],
+                    edge_cases=[ec.model_dump() for ec in plan.edge_cases],
+                    test_scenarios=[ts.model_dump() for ts in plan.test_scenarios],
+                    plan_snapshot=plan.model_dump(),
+                    parent_baseline_id=parent_id,
+                )
+            except BaselineMutationError as bme:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(bme))
+
+        return plan
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Requirement analysis failed: {str(e)}",
         )
+
+
+@router.post(
+    "/baselines/bind",
+    status_code=status.HTTP_201_CREATED,
+    summary="Bind Immutable Requirement Baseline to Workflow Revision (M1/M3)",
+)
+def bind_baseline_to_workflow_revision(
+    payload: BaselineBindRequest,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    svc = RequirementBaselineService(db)
+    try:
+        binding = svc.bind_workflow_revision(
+            baseline_id=payload.baseline_id,
+            workflow_id=payload.workflow_id,
+            revision_id=payload.revision_id,
+            expected_digest=payload.baseline_digest,
+        )
+        return {
+            "status": "bound",
+            "workflow_id": binding.workflow_id,
+            "revision_id": binding.revision_id,
+            "baseline_id": binding.baseline_id,
+            "baseline_digest": binding.baseline_digest,
+        }
+    except BaselineNotFoundError as bnf:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(bnf))
+    except BaselineMutationError as bme:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(bme))
+
+
+@router.get(
+    "/baselines/{workflow_id}/{revision_id}",
+    response_model=BaselineLookupResponse,
+    summary="Read Original Immutable Requirements & Criteria (M5/M6)",
+)
+def read_bound_baseline(
+    workflow_id: str,
+    revision_id: str,
+    expected_digest: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+) -> BaselineLookupResponse:
+    svc = RequirementBaselineService(db)
+    try:
+        return svc.lookup_bound_baseline(
+            workflow_id=workflow_id,
+            revision_id=revision_id,
+            expected_digest=expected_digest,
+        )
+    except BaselineNotFoundError as bnf:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(bnf))
+    except BaselineMutationError as bme:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(bme))
+
+
+@router.get(
+    "/baselines/{workflow_id}/{revision_id}/testing",
+    summary="Export StructuredRequirementsInput for Member 5 Testing Engine",
+)
+def read_baseline_for_testing(
+    workflow_id: str,
+    revision_id: str,
+    expected_digest: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    svc = RequirementBaselineService(db)
+    try:
+        return svc.get_structured_requirements_for_testing(
+            workflow_id=workflow_id,
+            revision_id=revision_id,
+            expected_digest=expected_digest,
+        )
+    except BaselineNotFoundError as bnf:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(bnf))
+    except BaselineMutationError as bme:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(bme))

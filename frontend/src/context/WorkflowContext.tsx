@@ -27,6 +27,11 @@ import {
   ExecutionPlanResponse,
 } from '../types';
 import {
+  computeAnalysisFingerprint,
+  isPlanReadyForGeneration,
+  submitPlanToMember3Generator,
+} from '../services/handoff';
+import {
   COMPONENT_DEFINITIONS,
   INITIAL_NODES,
   INITIAL_EDGES,
@@ -93,11 +98,15 @@ interface WorkflowContextType {
   fetchSavedWorkflows: () => Promise<void>;
   loadTemplate: (template: AgentTemplate) => void;
   loadAgent: (agent: AgentSummary) => void;
-  generateAgentFromPrompt: (prompt: string) => Promise<void>;
+  generateAgentFromPrompt: (prompt: string, clarificationAnswers?: Record<string, string>) => Promise<void>;
+  generateWorkflowFromPlan: (plan?: ExecutionPlanResponse) => Promise<boolean>;
   isGenerating: boolean;
   generationStep: number;
+  generationError: string | null;
   analysisResult: ExecutionPlanResponse | null;
   setAnalysisResult: (result: ExecutionPlanResponse | null) => void;
+  analysisFingerprint: string | null;
+  invalidateAnalysisDraft: (description: string, clarificationAnswers?: Record<string, string>) => void;
   isAnalyzing: boolean;
   analyzeRequirements: (description: string, clarificationAnswers?: Record<string, string>) => Promise<ExecutionPlanResponse | null>;
   testCases: TestCase[];
@@ -191,10 +200,26 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // AI Prompt Generation State
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [generationStep, setGenerationStep] = useState<number>(0);
+  const [generationError, setGenerationError] = useState<string | null>(null);
 
-  // Member 2: AI Requirement Analysis & Execution Plan State
+  // Member 2: AI Requirement Analysis & Execution Plan State + Exact Cache
   const [analysisResult, setAnalysisResult] = useState<ExecutionPlanResponse | null>(null);
+  const [analysisFingerprint, setAnalysisFingerprint] = useState<string | null>(null);
+  const analysisCacheRef = useRef<Map<string, ExecutionPlanResponse>>(new Map());
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
+
+  const invalidateAnalysisDraft = useCallback(
+    (description: string, clarificationAnswers: Record<string, string> = {}) => {
+      const nextFp = computeAnalysisFingerprint(description, clarificationAnswers);
+      if (analysisFingerprint && analysisFingerprint !== nextFp) {
+        setAnalysisResult(null);
+        setAnalysisFingerprint(null);
+        setGenerationError(null);
+        setGenerationStep(0);
+      }
+    },
+    [analysisFingerprint]
+  );
 
   // Validation, Requirement Coverage & Testing
   const [validationIssues, setValidationIssues] = useState<ValidationIssue[]>([]);
@@ -531,99 +556,28 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     showToast('Agent Loaded', `Opened "${agent.name}" in Studio`, 'success');
   }, [setNodes, setEdges, pushHistory, showToast]);
 
-  // AI Prompt Workflow Generation (Strictly implements the 4 required steps)
-  const generateAgentFromPrompt = useCallback(async (prompt: string) => {
-    setActivePrompt(prompt);
-    setIsGenerating(true);
-    setCurrentPage('create-agent');
-    setGenerationStep(1); // 1. Understanding requirements
-
-    let plannedData: any = null;
-    if (backendStatus === 'connected') {
-      try {
-        let res: Response;
-        try {
-          res = await fetch('/api/v1/workflows/plan', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ prompt }),
-          });
-        } catch {
-          res = await fetch('http://localhost:8000/api/v1/workflows/plan', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ prompt }),
-          });
-        }
-        if (res.ok) {
-          plannedData = await res.json();
-        }
-      } catch {
-        // fallback to client-side heuristics
-      }
-    }
-
-    await new Promise((r) => setTimeout(r, 600));
-    setGenerationStep(2); // 2. Planning tasks
-
-    await new Promise((r) => setTimeout(r, 650));
-    setGenerationStep(3); // 3. Selecting components
-
-    await new Promise((r) => setTimeout(r, 700));
-    setGenerationStep(4); // 4. Generating workflow
-
-    await new Promise((r) => setTimeout(r, 600));
-
-    // Tailor workflow based on planned data or prompt intent
-    let selectedNodes = INITIAL_NODES;
-    let selectedEdges = INITIAL_EDGES;
-    let name = 'Resume Evaluation Agent';
-
-    if (plannedData && Array.isArray(plannedData.nodes) && plannedData.nodes.length > 0) {
-      selectedNodes = plannedData.nodes;
-      selectedEdges = plannedData.edges || [];
-      name = plannedData.name || 'AI Multi-Agent Workflow';
-    } else {
-      const p = prompt.toLowerCase();
-      if (p.includes('invoice') || p.includes('bill') || p.includes('tax')) {
-        selectedNodes = SAMPLE_TEMPLATES[1].nodes;
-        selectedEdges = SAMPLE_TEMPLATES[1].edges;
-        name = 'Invoice Processing Agent';
-      } else if (p.includes('qa') || p.includes('question') || p.includes('manual')) {
-        selectedNodes = SAMPLE_TEMPLATES[2].nodes;
-        selectedEdges = SAMPLE_TEMPLATES[2].edges;
-        name = 'PDF Question Answering Agent';
-      } else if (p.includes('summar') || p.includes('bullet') || p.includes('digest')) {
-        selectedNodes = SAMPLE_TEMPLATES[3].nodes;
-        selectedEdges = SAMPLE_TEMPLATES[3].edges;
-        name = 'Document Summarization Agent';
-      } else {
-        selectedNodes = INITIAL_NODES;
-        selectedEdges = INITIAL_EDGES;
-        name = 'Resume Evaluation Agent';
-      }
-    }
-
-    setActiveAgentName(name);
-    setNodes(selectedNodes);
-    setEdges(selectedEdges);
-    setSelectedNodeId(selectedNodes[1]?.id || null);
-    pushHistory(selectedNodes, selectedEdges);
-
-    setIsGenerating(false);
-    showToast('Agent Generated', `Built visual workflow with ${selectedNodes.length} connected components.`, 'success');
-  }, [backendStatus, setNodes, setEdges, pushHistory, showToast]);
-
-  // Member 2: Analyze requirements using LangGraph and Gemini backend
+  // Member 2: Analyze requirements using LangGraph and Gemini backend with exact-input caching
   const analyzeRequirements = useCallback(async (
     description: string,
     clarificationAnswers?: Record<string, string>
   ): Promise<ExecutionPlanResponse | null> => {
+    const cleanAnswers = clarificationAnswers || {};
+    const fp = computeAnalysisFingerprint(description, cleanAnswers);
+    setGenerationError(null);
+
+    const cached = analysisCacheRef.current.get(fp);
+    if (cached && isPlanReadyForGeneration(cached)) {
+      setAnalysisResult(cached);
+      setAnalysisFingerprint(fp);
+      showToast('Analysis Loaded', `Cached ready plan with ${cached.tasks.length} ordered steps.`, 'info');
+      return cached;
+    }
+
     setIsAnalyzing(true);
     try {
       const payload = {
         description,
-        clarification_answers: clarificationAnswers || {},
+        clarification_answers: cleanAnswers,
       };
       let res: Response;
       try {
@@ -643,24 +597,114 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (res.ok) {
         const data: ExecutionPlanResponse = await res.json();
         setAnalysisResult(data);
-        if (data.status === 'ready') {
-          showToast('Requirement Analysis Complete', `Plan ready with ${data.tasks.length} ordered tasks.`, 'success');
+        setAnalysisFingerprint(fp);
+        if (isPlanReadyForGeneration(data)) {
+          analysisCacheRef.current.set(fp, data);
+          showToast('Requirement Analysis Complete', `Plan ready with ${data.tasks.length} ordered steps.`, 'success');
+        } else if (data.status === 'invalid') {
+          showToast('Plan Validation Rejected', data.validation_errors?.[0] || 'Critical plan validation error.', 'error');
         } else {
           showToast('Clarification Needed', `Please clarify ${data.clarification_questions.length} items to proceed.`, 'warning');
         }
         return data;
       } else {
         const err = await res.json().catch(() => ({}));
-        showToast('Analysis Error', err.detail || 'Failed to analyze requirements.', 'error');
+        const msg = err.detail || 'Failed to analyze requirements.';
+        setGenerationError(msg);
+        showToast('Analysis Error', msg, 'error');
         return null;
       }
     } catch {
-      showToast('Network Notice', 'Backend unavailable, using simulated analysis.', 'info');
+      const msg = 'Analyzer service is unavailable. Cannot generate a reliable workflow.';
+      setGenerationError(msg);
+      showToast('Analyzer Unavailable', msg, 'error');
       return null;
     } finally {
       setIsAnalyzing(false);
     }
   }, [showToast]);
+
+  // BRIEF-2-04: Direct DTO handoff from Member 2 ready plan to Member 3 `/api/v1/workflows/generate`
+  // Never calls legacy `/api/v1/workflows/plan` and never falls back to templates on failure.
+  const generateWorkflowFromPlan = useCallback(async (planOverride?: ExecutionPlanResponse): Promise<boolean> => {
+    const plan = planOverride || analysisResult;
+    if (!isPlanReadyForGeneration(plan)) {
+      const errMsg =
+        plan?.validation_errors?.[0] ||
+        'Plan must be in ready and valid state before generating a visual workflow.';
+      setGenerationError(errMsg);
+      showToast('Generation Blocked', errMsg, 'error');
+      return false;
+    }
+
+    setGenerationError(null);
+    setIsGenerating(true);
+    setCurrentPage('create-agent');
+    setGenerationStep(1);
+
+    try {
+      const fetchWithFallback = async (endpoint: string, init?: RequestInit): Promise<Response> => {
+        try {
+          const r = await fetch(endpoint, init);
+          if (r.status === 404 || r.status === 502) {
+            return await fetch(`http://localhost:8000${endpoint}`, init);
+          }
+          return r;
+        } catch {
+          return await fetch(`http://localhost:8000${endpoint}`, init);
+        }
+      };
+
+      setGenerationStep(2);
+      const canvasGraph = await submitPlanToMember3Generator(plan!, fetchWithFallback);
+      setGenerationStep(3);
+
+      setActiveAgentName(canvasGraph.name || plan!.name || plan!.project_objective || 'Generated Agent Workflow');
+      setNodes(canvasGraph.nodes as unknown as Node[]);
+      setEdges(canvasGraph.edges as unknown as Edge[]);
+      setSelectedNodeId(canvasGraph.nodes[0]?.id || null);
+      pushHistory(canvasGraph.nodes as unknown as Node[], canvasGraph.edges as unknown as Edge[]);
+
+      setGenerationStep(4);
+      setIsGenerating(false);
+      showToast(
+        'Workflow Generated',
+        `Member 3 generated ${canvasGraph.nodes.length} nodes and ${canvasGraph.edges.length} connections.`,
+        'success'
+      );
+      return true;
+    } catch (err: any) {
+      const msg = err?.message || 'Workflow generation failed.';
+      setGenerationError(msg);
+      setGenerationStep(0);
+      setIsGenerating(false);
+      showToast('Workflow Generation Failed', msg, 'error');
+      return false;
+    }
+  }, [analysisResult, setNodes, setEdges, pushHistory, showToast]);
+
+  // Orchestrates Analyze -> Ready Gate -> Member 3 Generation (no legacy planner or template fallback)
+  const generateAgentFromPrompt = useCallback(async (
+    prompt: string,
+    clarificationAnswers?: Record<string, string>
+  ) => {
+    setActivePrompt(prompt);
+    setGenerationError(null);
+    setCurrentPage('create-agent');
+
+    const fp = computeAnalysisFingerprint(prompt, clarificationAnswers || {});
+    let readyPlan = analysisResult;
+    if (!isPlanReadyForGeneration(readyPlan, fp, analysisFingerprint)) {
+      readyPlan = await analyzeRequirements(prompt, clarificationAnswers);
+    }
+
+    if (!isPlanReadyForGeneration(readyPlan)) {
+      // Stop at CreateAgentPage for clarification or validation error display — never substitute a template!
+      return;
+    }
+
+    await generateWorkflowFromPlan(readyPlan!);
+  }, [analysisResult, analysisFingerprint, analyzeRequirements, generateWorkflowFromPlan]);
 
   // Calculate Real Dynamic Validation Metrics
   const calculateValidation = useCallback(() => {
@@ -1266,10 +1310,14 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         loadTemplate,
         loadAgent,
         generateAgentFromPrompt,
+        generateWorkflowFromPlan,
         isGenerating,
         generationStep,
+        generationError,
         analysisResult,
         setAnalysisResult,
+        analysisFingerprint,
+        invalidateAnalysisDraft,
         isAnalyzing,
         analyzeRequirements,
         testCases,

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { useWorkflow } from '../../context/WorkflowContext';
 import { ElevatedButton } from '../common/ElevatedButton';
+import { computeAnalysisFingerprint, isPlanReadyForGeneration } from '../../services/handoff';
 
 export const CreateAgentPage: React.FC = () => {
   const {
@@ -30,11 +31,15 @@ export const CreateAgentPage: React.FC = () => {
     nodes,
     edges,
     generateAgentFromPrompt,
+    generateWorkflowFromPlan,
     isGenerating,
     generationStep,
+    generationError,
     setCurrentPage,
     analyzeRequirements,
     analysisResult,
+    analysisFingerprint,
+    invalidateAnalysisDraft,
     isAnalyzing,
     setAnalysisResult,
   } = useWorkflow();
@@ -79,9 +84,25 @@ export const CreateAgentPage: React.FC = () => {
     }
   }, [activePrompt]);
 
-  const handleGenerate = () => {
+  const currentFingerprint = computeAnalysisFingerprint(prompt, clarificationAnswers);
+  const canGenerateVisualWorkflow = isPlanReadyForGeneration(
+    analysisResult,
+    currentFingerprint,
+    analysisFingerprint
+  );
+
+  const handlePromptChange = (nextVal: string) => {
+    setPrompt(nextVal);
+    invalidateAnalysisDraft(nextVal, clarificationAnswers);
+  };
+
+  const handleGenerate = async () => {
     const textToUse = prompt.trim() || examplePrompts[0].text;
-    generateAgentFromPrompt(textToUse);
+    if (canGenerateVisualWorkflow && analysisResult) {
+      await generateWorkflowFromPlan(analysisResult);
+    } else {
+      await generateAgentFromPrompt(textToUse, clarificationAnswers);
+    }
   };
 
   const handleAnalyze = async () => {
@@ -90,10 +111,12 @@ export const CreateAgentPage: React.FC = () => {
   };
 
   const handleClarificationAnswerChange = (questionId: string, answerText: string) => {
-    setClarificationAnswers((prev) => ({
-      ...prev,
+    const updated = {
+      ...clarificationAnswers,
       [questionId]: answerText,
-    }));
+    };
+    setClarificationAnswers(updated);
+    invalidateAnalysisDraft(prompt, updated);
   };
 
   const handleClear = () => {
@@ -183,7 +206,7 @@ export const CreateAgentPage: React.FC = () => {
               rows={3}
               disabled={isGenerating}
               value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
+              onChange={(e) => handlePromptChange(e.target.value)}
               placeholder="e.g. Read resumes and evaluate candidate skills against job requirements."
               className="w-full text-base sm:text-lg text-[#111111] placeholder:text-[#777777]/60 bg-white border border-[#EAE8E5] rounded-2xl p-4 sm:p-5 focus:outline-none focus:border-[#B15F2C] focus:bg-white shadow-subtle transition-all resize-none disabled:opacity-50 leading-relaxed"
             />
@@ -272,6 +295,16 @@ export const CreateAgentPage: React.FC = () => {
           </button>
         </div>
 
+        {generationError && !analysisResult && (
+          <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-600 flex-shrink-0 mt-0.5" />
+            <div>
+              <strong>Error:</strong>
+              <p className="mt-0.5">{generationError}</p>
+            </div>
+          </div>
+        )}
+
         {/* Member 2: AI Requirement Analysis & Architecture Plan Panel */}
         {analysisResult && (
           <div className="mt-6 p-6 rounded-3xl bg-white border-2 border-[#CF8047]/30 shadow-card space-y-6 animate-in fade-in duration-300">
@@ -284,8 +317,17 @@ export const CreateAgentPage: React.FC = () => {
                     Member 2 AI Architect
                   </span>
                   <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
-                    {analysisResult.ai_provider === 'google-gemini' ? 'Google Gemini AI' : 'Deterministic Engine'}
+                    {analysisResult.source_mode === 'live_gemini'
+                      ? 'Google Gemini (Live)'
+                      : analysisResult.source_mode === 'mocked_provider'
+                      ? 'Mocked Provider'
+                      : 'Deterministic Fallback'}
                   </span>
+                  {analysisResult.baseline_id && (
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                      {analysisResult.baseline_id}
+                    </span>
+                  )}
                 </div>
                 <h3 className="text-base sm:text-lg font-extrabold text-[#111111]">
                   {analysisResult.project_objective}
@@ -295,12 +337,18 @@ export const CreateAgentPage: React.FC = () => {
               <div className="flex items-center gap-2">
                 <span
                   className={`px-3 py-1 rounded-full text-xs font-bold border ${
-                    analysisResult.status === 'ready'
+                    analysisResult.status === 'ready' && analysisResult.is_valid
                       ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                      : analysisResult.status === 'invalid' || !analysisResult.is_valid
+                      ? 'bg-rose-50 text-rose-700 border-rose-300'
                       : 'bg-amber-50 text-amber-700 border-amber-300'
                   }`}
                 >
-                  {analysisResult.status === 'ready' ? '✓ Plan Ready' : '⚠ Clarification Needed'}
+                  {analysisResult.status === 'ready' && analysisResult.is_valid
+                    ? '✓ Plan Ready'
+                    : analysisResult.status === 'invalid'
+                    ? '✕ Validation Rejected'
+                    : '⚠ Clarification Needed'}
                 </span>
                 <button
                   onClick={() => setShowJsonPlan((prev) => !prev)}
@@ -311,6 +359,26 @@ export const CreateAgentPage: React.FC = () => {
                 </button>
               </div>
             </div>
+
+            {/* Validation Rejection & Contradictions Alert */}
+            {(analysisResult.status === 'invalid' || (analysisResult.validation_errors && analysisResult.validation_errors.length > 0)) && (
+              <div className="p-4 rounded-2xl bg-rose-50/80 border border-rose-200 space-y-2">
+                <div className="flex items-center gap-2 text-rose-800 text-xs font-bold">
+                  <AlertCircle className="w-4 h-4 text-rose-600 flex-shrink-0" />
+                  <span>Plan Rejected — Critical Validation or Policy Errors</span>
+                </div>
+                <ul className="list-disc list-inside text-xs text-rose-900 space-y-1">
+                  {analysisResult.validation_errors?.map((err, i) => (
+                    <li key={i}>{err}</li>
+                  ))}
+                </ul>
+                {analysisResult.corrective_actions && analysisResult.corrective_actions.length > 0 && (
+                  <div className="pt-1 text-[11px] text-rose-800 bg-white/80 p-2 rounded-xl border border-rose-200">
+                    <strong>Corrective Action:</strong> {analysisResult.corrective_actions.join(' | ')}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Clarification Questions (if needed) */}
             {analysisResult.status === 'needs_clarification' && analysisResult.clarification_questions.length > 0 && (
@@ -608,25 +676,39 @@ export const CreateAgentPage: React.FC = () => {
               </div>
             )}
 
-            {/* Hand-off Action to Member 3 */}
+            {/* Hand-off Action to Member 3 (Strictly Ready-Gated) */}
             {analysisResult.status === 'ready' && (
               <div className="p-4 rounded-2xl bg-[#FAF5F1] border border-[#CF8047]/40 flex flex-col sm:flex-row items-center justify-between gap-3">
                 <div className="text-xs">
-                  <strong className="text-[#B15F2C]">Ready for Workflow Generation:</strong>
+                  <strong className="text-[#B15F2C]">Ready for Member 3 Workflow Generation:</strong>
                   <p className="text-[#777777] text-[11px] mt-0.5">
-                    Plan is validated. Member 3 can transform this structured execution plan into visual canvas nodes.
+                    Plan is validated ({analysisResult.plan_id}). Exact approved DTO will be sent to Member 3 generator.
                   </p>
                 </div>
                 <ElevatedButton
                   variant="primary"
                   size="md"
-                  onClick={handleGenerate}
+                  disabled={!canGenerateVisualWorkflow || isGenerating}
+                  loading={isGenerating}
+                  loadingText="Generating Workflow..."
+                  onClick={() => generateWorkflowFromPlan(analysisResult)}
                   icon={<ArrowRight className="w-4 h-4" />}
                   iconPosition="right"
                   glow
                 >
                   Generate Visual Workflow
                 </ElevatedButton>
+              </div>
+            )}
+
+            {/* Generation Error Banner (Zero silent template fallback) */}
+            {generationError && (
+              <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-rose-900 text-xs flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-600 flex-shrink-0 mt-0.5" />
+                <div>
+                  <strong>Workflow Generation Error:</strong>
+                  <p className="mt-0.5">{generationError}</p>
+                </div>
               </div>
             )}
           </div>

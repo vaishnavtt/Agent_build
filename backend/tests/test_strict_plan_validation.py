@@ -348,3 +348,38 @@ def test_validation_passes_valid_workflow(service):
     assert plan.is_valid
     assert len(plan.validation_errors) == 0
     assert plan.confidence_score > 0.9
+
+
+def test_validation_rejects_invalid_component_config_values(service):
+    """Verify invalid typed component configs (e.g. markdown_report, bad temperature) are rejected."""
+    tasks = [
+        {"task_id": "T1", "component": "Input", "dependencies": [], "task_name": "In"},
+        {
+            "task_id": "T2",
+            "component": "LLM",
+            "dependencies": ["T1"],
+            "task_name": "Bad LLM",
+            "config": {"temperature": 2.5},
+        },
+        {
+            "task_id": "T3",
+            "component": "Output",
+            "dependencies": ["T2"],
+            "task_name": "Bad Out",
+            "config": {"outputFormat": "markdown_report"},
+        },
+    ]
+    is_valid, errors, actions = validate_workflow_plan(tasks, {})
+    assert not is_valid
+    assert any("temperature" in e.lower() for e in errors)
+    assert any("markdown_report" in e.lower() for e in errors)
+    assert len(actions) >= 2
+
+    plan = service.analyze_requirements(
+        description="Analyze input text and produce report",
+        context={"tasks": tasks},
+    )
+    assert plan.status == "invalid"
+    assert plan.plan_state == "invalid"
+    assert not plan.is_valid
+
