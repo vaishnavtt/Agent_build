@@ -1,0 +1,688 @@
+{
+  "schema_version": "1.1.0",
+  "contract_version": "1.1.0",
+  "plan_id": "plan-7250e3dee4f2",
+  "baseline_id": "bl-0e5ac8be107c6a62",
+  "baseline_digest": "0e5ac8be107c6a629f97c65f54177f1eae80bcc2f87cf2a2aa80dac089682884",
+  "name": "Summarize pasted text as JSON with title, summary and action_items.",
+  "description": "Execution plan for 'Summarize pasted text as JSON with title, summary and action_items.' with 3 ordered steps utilizing canonical components: Input, LLM, Output.",
+  "goal": "Summarize pasted text as JSON with title, summary and action_items.",
+  "version": "1.0.0",
+  "project_objective": "Summarize pasted text as JSON with title, summary and action_items.",
+  "original_text": "Summarize pasted text as JSON with title, summary and action_items.",
+  "source_text_digest": "41230728bd877b123aae3d2ed8d9cb686d2c02036220686cb510accf909fba7d",
+  "clarification_fingerprint": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+  "clarification_answers": {},
+  "status": "ready",
+  "plan_state": "ready",
+  "is_valid": true,
+  "validation_errors": [],
+  "corrective_actions": [],
+  "issues": [],
+  "contradictions": [],
+  "unsupported_capabilities": [],
+  "required_approvals": [],
+  "requirements": {
+    "functional": [
+      "Ingest and validate source input: Pasted plain text payload",
+      "Execute core processing pipeline for: Ingest Pasted plain text payload, Summarize content while preserving key facts and ordered structure",
+      "Produce json payload containing exact fields: title, summary, action_items"
+    ],
+    "non_functional": [
+      "Execution respects exact topological dependencies and DAG order",
+      "Strict adherence to M3 canonical components and M4 registered tools",
+      "Immutable original requirement baseline preserved across clarification turns"
+    ],
+    "inputs": [
+      "Pasted plain text payload"
+    ],
+    "processing": [
+      "Ingest Pasted plain text payload",
+      "Summarize content while preserving key facts and ordered structure",
+      "Emit output in 'json' format"
+    ],
+    "outputs": [
+      "Structured JSON object with exact fields: title, summary, action_items"
+    ],
+    "expected_outputs": [
+      "Structured JSON object with exact fields: title, summary, action_items"
+    ],
+    "tools": [],
+    "constraints": [
+      "Output format MUST be 'json'",
+      "Preserve exact ordered output fields: title, summary, action_items"
+    ],
+    "requirement_records": [
+      {
+        "requirement_id": "REQ-01",
+        "category": "input",
+        "description": "Ingest and validate source input: Pasted plain text payload",
+        "fields": [],
+        "target_field": null,
+        "operator": null,
+        "threshold_value": null,
+        "required": true
+      },
+      {
+        "requirement_id": "REQ-02",
+        "category": "processing",
+        "description": "Execute core processing pipeline for: Ingest Pasted plain text payload, Summarize content while preserving key facts and ordered structure",
+        "fields": [],
+        "target_field": null,
+        "operator": null,
+        "threshold_value": null,
+        "required": true
+      },
+      {
+        "requirement_id": "REQ-03",
+        "category": "output",
+        "description": "Produce json payload containing exact fields: title, summary, action_items",
+        "fields": [
+          "title",
+          "summary",
+          "action_items"
+        ],
+        "target_field": "outputFormat",
+        "operator": "equals",
+        "threshold_value": "json",
+        "required": true
+      }
+    ],
+    "typed_constraints": [
+      {
+        "constraint_id": "CON-01",
+        "constraint_type": "output_format",
+        "description": "Output format MUST strictly equal 'json'",
+        "target_field": "outputFormat",
+        "operator": "equals",
+        "value": "json",
+        "values": [],
+        "required": true
+      },
+      {
+        "constraint_id": "CON-02",
+        "constraint_type": "output_fields",
+        "description": "Output must contain exact ordered fields: title, summary, action_items",
+        "target_field": "required_fields",
+        "operator": "contains_all_ordered",
+        "value": [
+          "title",
+          "summary",
+          "action_items"
+        ],
+        "values": [
+          "title",
+          "summary",
+          "action_items"
+        ],
+        "required": true
+      }
+    ]
+  },
+  "tasks": [
+    {
+      "task_id": "T1",
+      "id": "T1",
+      "step_id": "T1",
+      "task_name": "Ingest Pasted Text",
+      "title": "Ingest Pasted Text",
+      "description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "task_description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "component": "Input",
+      "component_type": "Input",
+      "required_component": "Input",
+      "input": "Pasted plain text payload",
+      "expected_output": "Validated raw input reference or text payload",
+      "inputs": [],
+      "outputs": [
+        "output"
+      ],
+      "dependencies": [],
+      "next_steps": [
+        "T2"
+      ],
+      "branch_conditions": null,
+      "execution_order": 1,
+      "component_config_hints": {
+        "inputType": "text",
+        "required": true
+      },
+      "config": {
+        "inputType": "text",
+        "required": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T2",
+      "id": "T2",
+      "step_id": "T2",
+      "task_name": "Summarize & Structure JSON",
+      "title": "Summarize & Structure JSON",
+      "description": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+      "task_description": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+      "component": "LLM",
+      "component_type": "LLM",
+      "required_component": "LLM",
+      "input": "Data from T1",
+      "expected_output": "Structured title, summary, action_items payload",
+      "inputs": [
+        "prompt",
+        "context"
+      ],
+      "outputs": [
+        "response",
+        "tokens"
+      ],
+      "dependencies": [
+        "T1"
+      ],
+      "next_steps": [
+        "T3"
+      ],
+      "branch_conditions": null,
+      "execution_order": 2,
+      "component_config_hints": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.2,
+        "maxOutputTokens": 2048,
+        "responseFormat": "json_object",
+        "systemPrompt": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+        "instructions": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+        "requiredFields": [
+          "title",
+          "summary",
+          "action_items"
+        ]
+      },
+      "config": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.2,
+        "maxOutputTokens": 2048,
+        "responseFormat": "json_object",
+        "systemPrompt": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+        "instructions": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+        "requiredFields": [
+          "title",
+          "summary",
+          "action_items"
+        ]
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T3",
+      "id": "T3",
+      "step_id": "T3",
+      "task_name": "Deliver JSON Output",
+      "title": "Deliver JSON Output",
+      "description": "Format and emit final deliverable strictly in 'json' format.",
+      "task_description": "Format and emit final deliverable strictly in 'json' format.",
+      "component": "Output",
+      "component_type": "Output",
+      "required_component": "Output",
+      "input": "Validated results from T2",
+      "expected_output": "Final json deliverable with fields ['title', 'summary', 'action_items']",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [],
+      "dependencies": [
+        "T2"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 3,
+      "component_config_hints": {
+        "outputFormat": "json",
+        "includeExecutionMetrics": true,
+        "requiredFields": [
+          "title",
+          "summary",
+          "action_items"
+        ]
+      },
+      "config": {
+        "outputFormat": "json",
+        "includeExecutionMetrics": true,
+        "requiredFields": [
+          "title",
+          "summary",
+          "action_items"
+        ]
+      },
+      "requirement_ids": []
+    }
+  ],
+  "steps": [
+    {
+      "task_id": "T1",
+      "id": "T1",
+      "step_id": "T1",
+      "task_name": "Ingest Pasted Text",
+      "title": "Ingest Pasted Text",
+      "description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "task_description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "component": "Input",
+      "component_type": "Input",
+      "required_component": "Input",
+      "input": "Pasted plain text payload",
+      "expected_output": "Validated raw input reference or text payload",
+      "inputs": [],
+      "outputs": [
+        "output"
+      ],
+      "dependencies": [],
+      "next_steps": [
+        "T2"
+      ],
+      "branch_conditions": null,
+      "execution_order": 1,
+      "component_config_hints": {
+        "inputType": "text",
+        "required": true
+      },
+      "config": {
+        "inputType": "text",
+        "required": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T2",
+      "id": "T2",
+      "step_id": "T2",
+      "task_name": "Summarize & Structure JSON",
+      "title": "Summarize & Structure JSON",
+      "description": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+      "task_description": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+      "component": "LLM",
+      "component_type": "LLM",
+      "required_component": "LLM",
+      "input": "Data from T1",
+      "expected_output": "Structured title, summary, action_items payload",
+      "inputs": [
+        "prompt",
+        "context"
+      ],
+      "outputs": [
+        "response",
+        "tokens"
+      ],
+      "dependencies": [
+        "T1"
+      ],
+      "next_steps": [
+        "T3"
+      ],
+      "branch_conditions": null,
+      "execution_order": 2,
+      "component_config_hints": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.2,
+        "maxOutputTokens": 2048,
+        "responseFormat": "json_object",
+        "systemPrompt": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+        "instructions": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+        "requiredFields": [
+          "title",
+          "summary",
+          "action_items"
+        ]
+      },
+      "config": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.2,
+        "maxOutputTokens": 2048,
+        "responseFormat": "json_object",
+        "systemPrompt": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+        "instructions": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+        "requiredFields": [
+          "title",
+          "summary",
+          "action_items"
+        ]
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T3",
+      "id": "T3",
+      "step_id": "T3",
+      "task_name": "Deliver JSON Output",
+      "title": "Deliver JSON Output",
+      "description": "Format and emit final deliverable strictly in 'json' format.",
+      "task_description": "Format and emit final deliverable strictly in 'json' format.",
+      "component": "Output",
+      "component_type": "Output",
+      "required_component": "Output",
+      "input": "Validated results from T2",
+      "expected_output": "Final json deliverable with fields ['title', 'summary', 'action_items']",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [],
+      "dependencies": [
+        "T2"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 3,
+      "component_config_hints": {
+        "outputFormat": "json",
+        "includeExecutionMetrics": true,
+        "requiredFields": [
+          "title",
+          "summary",
+          "action_items"
+        ]
+      },
+      "config": {
+        "outputFormat": "json",
+        "includeExecutionMetrics": true,
+        "requiredFields": [
+          "title",
+          "summary",
+          "action_items"
+        ]
+      },
+      "requirement_ids": []
+    }
+  ],
+  "execution_plan": [
+    {
+      "task_id": "T1",
+      "id": "T1",
+      "step_id": "T1",
+      "task_name": "Ingest Pasted Text",
+      "title": "Ingest Pasted Text",
+      "description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "task_description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "component": "Input",
+      "component_type": "Input",
+      "required_component": "Input",
+      "input": "Pasted plain text payload",
+      "expected_output": "Validated raw input reference or text payload",
+      "inputs": [],
+      "outputs": [
+        "output"
+      ],
+      "dependencies": [],
+      "next_steps": [
+        "T2"
+      ],
+      "branch_conditions": null,
+      "execution_order": 1,
+      "component_config_hints": {
+        "inputType": "text",
+        "required": true
+      },
+      "config": {
+        "inputType": "text",
+        "required": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T2",
+      "id": "T2",
+      "step_id": "T2",
+      "task_name": "Summarize & Structure JSON",
+      "title": "Summarize & Structure JSON",
+      "description": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+      "task_description": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+      "component": "LLM",
+      "component_type": "LLM",
+      "required_component": "LLM",
+      "input": "Data from T1",
+      "expected_output": "Structured title, summary, action_items payload",
+      "inputs": [
+        "prompt",
+        "context"
+      ],
+      "outputs": [
+        "response",
+        "tokens"
+      ],
+      "dependencies": [
+        "T1"
+      ],
+      "next_steps": [
+        "T3"
+      ],
+      "branch_conditions": null,
+      "execution_order": 2,
+      "component_config_hints": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.2,
+        "maxOutputTokens": 2048,
+        "responseFormat": "json_object",
+        "systemPrompt": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+        "instructions": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+        "requiredFields": [
+          "title",
+          "summary",
+          "action_items"
+        ]
+      },
+      "config": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.2,
+        "maxOutputTokens": 2048,
+        "responseFormat": "json_object",
+        "systemPrompt": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+        "instructions": "Process input for objective: Summarize pasted text as JSON with title, summary and action_items.. Return exact ordered fields: title, summary, action_items.",
+        "requiredFields": [
+          "title",
+          "summary",
+          "action_items"
+        ]
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T3",
+      "id": "T3",
+      "step_id": "T3",
+      "task_name": "Deliver JSON Output",
+      "title": "Deliver JSON Output",
+      "description": "Format and emit final deliverable strictly in 'json' format.",
+      "task_description": "Format and emit final deliverable strictly in 'json' format.",
+      "component": "Output",
+      "component_type": "Output",
+      "required_component": "Output",
+      "input": "Validated results from T2",
+      "expected_output": "Final json deliverable with fields ['title', 'summary', 'action_items']",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [],
+      "dependencies": [
+        "T2"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 3,
+      "component_config_hints": {
+        "outputFormat": "json",
+        "includeExecutionMetrics": true,
+        "requiredFields": [
+          "title",
+          "summary",
+          "action_items"
+        ]
+      },
+      "config": {
+        "outputFormat": "json",
+        "includeExecutionMetrics": true,
+        "requiredFields": [
+          "title",
+          "summary",
+          "action_items"
+        ]
+      },
+      "requirement_ids": []
+    }
+  ],
+  "connections": [
+    {
+      "id": "conn_T1_T2",
+      "source": "T1",
+      "target": "T2",
+      "source_handle": "output",
+      "target_handle": "prompt",
+      "condition": null
+    },
+    {
+      "id": "conn_T2_T3",
+      "source": "T2",
+      "target": "T3",
+      "source_handle": "response",
+      "target_handle": "input",
+      "condition": null
+    }
+  ],
+  "required_components": [
+    "Input",
+    "LLM",
+    "Output"
+  ],
+  "components": [
+    "Input",
+    "LLM",
+    "Output"
+  ],
+  "clarification_questions": [],
+  "acceptance_criteria": [
+    {
+      "id": "AC1",
+      "criterion_id": "AC1",
+      "requirement_id": "REQ-01",
+      "criteria": "System must accept valid input payload for 'Summarize pasted text as JSON with title, summary and action'.",
+      "assertion": "System must accept valid input payload for 'Summarize pasted text as JSON with title, summary and action'.",
+      "description": "Input node validates non-empty required input.",
+      "pass_condition": "Valid input payload accepted without validation errors.",
+      "expected": {
+        "type": "object"
+      },
+      "sample_input": {
+        "text": "Sample input content requiring processing and summary."
+      },
+      "expected_type": "object",
+      "required_fields": null,
+      "expected_value": null,
+      "operator": null,
+      "min_value": null,
+      "max_value": null,
+      "min_length": 1,
+      "max_length": null,
+      "expected_branch": null,
+      "expected_approval_state": null,
+      "example_type": "positive"
+    },
+    {
+      "id": "AC2",
+      "criterion_id": "AC2",
+      "requirement_id": "REQ-03",
+      "criteria": "Output must be valid JSON containing exact ordered keys: title, summary, action_items.",
+      "assertion": "Output must be valid JSON object containing required fields: title, summary, action_items.",
+      "description": "Verifies strict JSON schema compliance with ordered fields ['title', 'summary', 'action_items'].",
+      "pass_condition": "Parsed JSON object contains all required keys ['title', 'summary', 'action_items'].",
+      "expected": {
+        "type": "object",
+        "required_fields": [
+          "title",
+          "summary",
+          "action_items"
+        ]
+      },
+      "sample_input": {
+        "text": "Input text to extract title, summary, action_items"
+      },
+      "expected_type": "object",
+      "required_fields": [
+        "title",
+        "summary",
+        "action_items"
+      ],
+      "expected_value": null,
+      "operator": null,
+      "min_value": null,
+      "max_value": null,
+      "min_length": null,
+      "max_length": null,
+      "expected_branch": null,
+      "expected_approval_state": null,
+      "example_type": "positive"
+    }
+  ],
+  "edge_cases": [
+    {
+      "scenario_id": "EC1",
+      "description": "Missing or empty input payload",
+      "input_condition": "Empty object {} or blank input text submitted",
+      "expected_behavior": "Input component raises safe validation rejection error",
+      "expected_result": "SAFE_REJECTION with clear missing-input explanation",
+      "sample_input": {},
+      "expected_outcome": "SAFE_REJECTION",
+      "severity": "High"
+    },
+    {
+      "scenario_id": "EC2",
+      "description": "Upstream LLM provider timeout or rate limit",
+      "input_condition": "Gemini returns HTTP 429 rate limit or request exceeds timeout budget",
+      "expected_behavior": "Bounded retry within limit; deterministic fallback without spoofing Gemini",
+      "expected_result": "Degraded or deterministic fallback status recorded cleanly",
+      "sample_input": null,
+      "expected_outcome": null,
+      "severity": "Medium"
+    }
+  ],
+  "test_scenarios": [
+    {
+      "test_id": "TS1",
+      "requirement_id": "AC1",
+      "test_description": "Verify safe rejection of empty or missing required input",
+      "test_input": {},
+      "expected_output": "Validation error indicating missing required input",
+      "expected_status": "FAILURE",
+      "expected_outcome": "SAFE_REJECTION",
+      "pass_fail_condition": "Execution safely rejects empty input without crashing",
+      "scenario_type": "negative",
+      "assert_exact_output": null
+    },
+    {
+      "test_id": "TS2",
+      "requirement_id": "AC2",
+      "test_description": "Verify JSON output preserves exact fields ['title', 'summary', 'action_items']",
+      "test_input": {
+        "text": "First quarterly meeting reviewed launch tasks and next action items."
+      },
+      "expected_output": {
+        "title": "sample_title",
+        "summary": "sample_summary",
+        "action_items": "sample_action_items"
+      },
+      "expected_status": "SUCCESS",
+      "expected_outcome": "SUCCESS",
+      "pass_fail_condition": "Output is JSON object with exact keys ['title', 'summary', 'action_items']",
+      "scenario_type": "positive",
+      "assert_exact_output": null
+    }
+  ],
+  "assumptions": [
+    "Original natural-language request remains immutable across clarification turns.",
+    "All workflow components adhere strictly to the 7 canonical M3 definitions.",
+    "All external Tool components use capabilities registered in Member 4's tool registry.",
+    "Automated verification is driven by Member 5 using typed criteria and scenarios."
+  ],
+  "confidence_score": 0.95,
+  "architecture_summary": "Execution plan for 'Summarize pasted text as JSON with title, summary and action_items.' with 3 ordered steps utilizing canonical components: Input, LLM, Output.",
+  "ai_provider": "deterministic_engine",
+  "provider": "deterministic_engine",
+  "model_used": null,
+  "model": null,
+  "source_mode": "deterministic_fallback",
+  "provider_outcome": "missing_credentials",
+  "transport_timeout": 30
+}

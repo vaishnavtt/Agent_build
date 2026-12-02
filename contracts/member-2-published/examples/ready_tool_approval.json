@@ -1,0 +1,919 @@
+{
+  "schema_version": "1.1.0",
+  "contract_version": "1.1.0",
+  "plan_id": "plan-d5921163e99c",
+  "baseline_id": "bl-d1475dc011758763",
+  "baseline_digest": "d1475dc011758763ff41b47ea29df91e63d2c9437b2b08d6eb973b859cef89a2",
+  "name": "Fetch external API webhook data, require human approval before sending report.",
+  "description": "Execution plan for 'Fetch external API webhook data, require human approval before sending report.' with 5 ordered steps utilizing canonical components: Input, LLM, Tool, Human Approval, Output.",
+  "goal": "Fetch external API webhook data, require human approval before sending report.",
+  "version": "1.0.0",
+  "project_objective": "Fetch external API webhook data, require human approval before sending report.",
+  "original_text": "Fetch external API webhook data, require human approval before sending report.",
+  "source_text_digest": "3ae03f1ae2173d3b04a5a78e4f2eab0481f5540501dbf8cff44093dc517ee47f",
+  "clarification_fingerprint": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+  "clarification_answers": {},
+  "status": "ready",
+  "plan_state": "ready",
+  "is_valid": true,
+  "validation_errors": [],
+  "corrective_actions": [],
+  "issues": [],
+  "contradictions": [],
+  "unsupported_capabilities": [],
+  "required_approvals": [
+    "T3"
+  ],
+  "requirements": {
+    "functional": [
+      "Ingest and validate source input: User input data",
+      "Execute core processing pipeline for: Ingest User input data, Process content with AI reasoning adhering to user constraints",
+      "Generate deliverable in 'markdown' format: Formatted markdown output",
+      "Enforce mandatory Human Approval checkpoint prior to protected actions and terminal output"
+    ],
+    "non_functional": [
+      "Execution respects exact topological dependencies and DAG order",
+      "Strict adherence to M3 canonical components and M4 registered tools",
+      "Immutable original requirement baseline preserved across clarification turns"
+    ],
+    "inputs": [
+      "User input data"
+    ],
+    "processing": [
+      "Ingest User input data",
+      "Process content with AI reasoning adhering to user constraints",
+      "Execute registered M4 tool 'http_request'",
+      "Pause at Human Approval gate before executing protected actions or delivery",
+      "Emit output in 'markdown' format"
+    ],
+    "outputs": [
+      "Formatted markdown output"
+    ],
+    "expected_outputs": [
+      "Formatted markdown output"
+    ],
+    "tools": [
+      "http_request"
+    ],
+    "constraints": [
+      "Output format MUST be 'markdown'",
+      "Mandatory human approval gate required before protected operations and final output"
+    ],
+    "requirement_records": [
+      {
+        "requirement_id": "REQ-01",
+        "category": "input",
+        "description": "Ingest and validate source input: User input data",
+        "fields": [],
+        "target_field": null,
+        "operator": null,
+        "threshold_value": null,
+        "required": true
+      },
+      {
+        "requirement_id": "REQ-02",
+        "category": "processing",
+        "description": "Execute core processing pipeline for: Ingest User input data, Process content with AI reasoning adhering to user constraints",
+        "fields": [],
+        "target_field": null,
+        "operator": null,
+        "threshold_value": null,
+        "required": true
+      },
+      {
+        "requirement_id": "REQ-03",
+        "category": "output",
+        "description": "Generate deliverable in 'markdown' format: Formatted markdown output",
+        "fields": [],
+        "target_field": "outputFormat",
+        "operator": "equals",
+        "threshold_value": "markdown",
+        "required": true
+      },
+      {
+        "requirement_id": "REQ-04",
+        "category": "approval",
+        "description": "Enforce mandatory Human Approval checkpoint prior to protected actions and terminal output",
+        "fields": [],
+        "target_field": "approval_state",
+        "operator": "equals",
+        "threshold_value": "APPROVED",
+        "required": true
+      }
+    ],
+    "typed_constraints": [
+      {
+        "constraint_id": "CON-01",
+        "constraint_type": "output_format",
+        "description": "Output format MUST strictly equal 'markdown'",
+        "target_field": "outputFormat",
+        "operator": "equals",
+        "value": "markdown",
+        "values": [],
+        "required": true
+      },
+      {
+        "constraint_id": "CON-02",
+        "constraint_type": "approval",
+        "description": "Human Approval component must dominate execution before protected actions/output",
+        "target_field": "approval_state",
+        "operator": "equals",
+        "value": "APPROVED",
+        "values": [],
+        "required": true
+      }
+    ]
+  },
+  "tasks": [
+    {
+      "task_id": "T1",
+      "id": "T1",
+      "step_id": "T1",
+      "task_name": "Upload Input Data",
+      "title": "Upload Input Data",
+      "description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "task_description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "component": "Input",
+      "component_type": "Input",
+      "required_component": "Input",
+      "input": "User input data",
+      "expected_output": "Validated raw input reference or text payload",
+      "inputs": [],
+      "outputs": [
+        "output"
+      ],
+      "dependencies": [],
+      "next_steps": [
+        "T2"
+      ],
+      "branch_conditions": null,
+      "execution_order": 1,
+      "component_config_hints": {
+        "inputType": "text",
+        "required": true
+      },
+      "config": {
+        "inputType": "text",
+        "required": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T2",
+      "id": "T2",
+      "step_id": "T2",
+      "task_name": "Analyze and Structure Data",
+      "title": "Analyze and Structure Data",
+      "description": "Process input for objective: Fetch external API webhook data, require human approval before sending report..",
+      "task_description": "Process input for objective: Fetch external API webhook data, require human approval before sending report..",
+      "component": "LLM",
+      "component_type": "LLM",
+      "required_component": "LLM",
+      "input": "Data from T1",
+      "expected_output": "Structured analysis payload",
+      "inputs": [
+        "prompt",
+        "context"
+      ],
+      "outputs": [
+        "response",
+        "tokens"
+      ],
+      "dependencies": [
+        "T1"
+      ],
+      "next_steps": [
+        "T3"
+      ],
+      "branch_conditions": null,
+      "execution_order": 2,
+      "component_config_hints": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Fetch external API webhook data, require human approval before sending report..",
+        "instructions": "Process input for objective: Fetch external API webhook data, require human approval before sending report.."
+      },
+      "config": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Fetch external API webhook data, require human approval before sending report..",
+        "instructions": "Process input for objective: Fetch external API webhook data, require human approval before sending report.."
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T3",
+      "id": "T3",
+      "step_id": "T3",
+      "task_name": "Human Approval Checkpoint",
+      "title": "Human Approval Checkpoint",
+      "description": "Mandatory human-in-the-loop gate before protected actions and terminal output.",
+      "task_description": "Mandatory human-in-the-loop gate before protected actions and terminal output.",
+      "component": "Human Approval",
+      "component_type": "Human Approval",
+      "required_component": "Human Approval",
+      "input": "Payload from T2",
+      "expected_output": "Explicit human approval or rejection decision",
+      "inputs": [
+        "payload"
+      ],
+      "outputs": [
+        "approved",
+        "rejected"
+      ],
+      "dependencies": [
+        "T2"
+      ],
+      "next_steps": [
+        "T4"
+      ],
+      "branch_conditions": null,
+      "execution_order": 3,
+      "component_config_hints": {
+        "promptMessage": "Approve workflow step for 'Fetch external API webhook data, require human approval befo' before continuing.",
+        "timeoutMinutes": 1440,
+        "defaultAction": "reject"
+      },
+      "config": {
+        "promptMessage": "Approve workflow step for 'Fetch external API webhook data, require human approval befo' before continuing.",
+        "timeoutMinutes": 1440,
+        "defaultAction": "reject"
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T4",
+      "id": "T4",
+      "step_id": "T4",
+      "task_name": "Execute External Tool (http_request)",
+      "title": "Execute External Tool (http_request)",
+      "description": "Invoke registered M4 external tool 'http_request'.",
+      "task_description": "Invoke registered M4 external tool 'http_request'.",
+      "component": "Tool",
+      "component_type": "Tool",
+      "required_component": "Tool",
+      "input": "Approved payload from T3",
+      "expected_output": "Execution response from 'http_request'",
+      "inputs": [
+        "params"
+      ],
+      "outputs": [
+        "result",
+        "error"
+      ],
+      "dependencies": [
+        "T3"
+      ],
+      "next_steps": [
+        "T5"
+      ],
+      "branch_conditions": null,
+      "execution_order": 4,
+      "component_config_hints": {
+        "toolName": "http_request",
+        "method": "POST",
+        "timeoutSeconds": 30
+      },
+      "config": {
+        "toolName": "http_request",
+        "method": "POST",
+        "timeoutSeconds": 30
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T5",
+      "id": "T5",
+      "step_id": "T5",
+      "task_name": "Generate Final Output",
+      "title": "Generate Final Output",
+      "description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "task_description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "component": "Output",
+      "component_type": "Output",
+      "required_component": "Output",
+      "input": "Validated results from T4",
+      "expected_output": "Final markdown deliverable",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [],
+      "dependencies": [
+        "T4"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 5,
+      "component_config_hints": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "config": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "requirement_ids": []
+    }
+  ],
+  "steps": [
+    {
+      "task_id": "T1",
+      "id": "T1",
+      "step_id": "T1",
+      "task_name": "Upload Input Data",
+      "title": "Upload Input Data",
+      "description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "task_description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "component": "Input",
+      "component_type": "Input",
+      "required_component": "Input",
+      "input": "User input data",
+      "expected_output": "Validated raw input reference or text payload",
+      "inputs": [],
+      "outputs": [
+        "output"
+      ],
+      "dependencies": [],
+      "next_steps": [
+        "T2"
+      ],
+      "branch_conditions": null,
+      "execution_order": 1,
+      "component_config_hints": {
+        "inputType": "text",
+        "required": true
+      },
+      "config": {
+        "inputType": "text",
+        "required": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T2",
+      "id": "T2",
+      "step_id": "T2",
+      "task_name": "Analyze and Structure Data",
+      "title": "Analyze and Structure Data",
+      "description": "Process input for objective: Fetch external API webhook data, require human approval before sending report..",
+      "task_description": "Process input for objective: Fetch external API webhook data, require human approval before sending report..",
+      "component": "LLM",
+      "component_type": "LLM",
+      "required_component": "LLM",
+      "input": "Data from T1",
+      "expected_output": "Structured analysis payload",
+      "inputs": [
+        "prompt",
+        "context"
+      ],
+      "outputs": [
+        "response",
+        "tokens"
+      ],
+      "dependencies": [
+        "T1"
+      ],
+      "next_steps": [
+        "T3"
+      ],
+      "branch_conditions": null,
+      "execution_order": 2,
+      "component_config_hints": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Fetch external API webhook data, require human approval before sending report..",
+        "instructions": "Process input for objective: Fetch external API webhook data, require human approval before sending report.."
+      },
+      "config": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Fetch external API webhook data, require human approval before sending report..",
+        "instructions": "Process input for objective: Fetch external API webhook data, require human approval before sending report.."
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T3",
+      "id": "T3",
+      "step_id": "T3",
+      "task_name": "Human Approval Checkpoint",
+      "title": "Human Approval Checkpoint",
+      "description": "Mandatory human-in-the-loop gate before protected actions and terminal output.",
+      "task_description": "Mandatory human-in-the-loop gate before protected actions and terminal output.",
+      "component": "Human Approval",
+      "component_type": "Human Approval",
+      "required_component": "Human Approval",
+      "input": "Payload from T2",
+      "expected_output": "Explicit human approval or rejection decision",
+      "inputs": [
+        "payload"
+      ],
+      "outputs": [
+        "approved",
+        "rejected"
+      ],
+      "dependencies": [
+        "T2"
+      ],
+      "next_steps": [
+        "T4"
+      ],
+      "branch_conditions": null,
+      "execution_order": 3,
+      "component_config_hints": {
+        "promptMessage": "Approve workflow step for 'Fetch external API webhook data, require human approval befo' before continuing.",
+        "timeoutMinutes": 1440,
+        "defaultAction": "reject"
+      },
+      "config": {
+        "promptMessage": "Approve workflow step for 'Fetch external API webhook data, require human approval befo' before continuing.",
+        "timeoutMinutes": 1440,
+        "defaultAction": "reject"
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T4",
+      "id": "T4",
+      "step_id": "T4",
+      "task_name": "Execute External Tool (http_request)",
+      "title": "Execute External Tool (http_request)",
+      "description": "Invoke registered M4 external tool 'http_request'.",
+      "task_description": "Invoke registered M4 external tool 'http_request'.",
+      "component": "Tool",
+      "component_type": "Tool",
+      "required_component": "Tool",
+      "input": "Approved payload from T3",
+      "expected_output": "Execution response from 'http_request'",
+      "inputs": [
+        "params"
+      ],
+      "outputs": [
+        "result",
+        "error"
+      ],
+      "dependencies": [
+        "T3"
+      ],
+      "next_steps": [
+        "T5"
+      ],
+      "branch_conditions": null,
+      "execution_order": 4,
+      "component_config_hints": {
+        "toolName": "http_request",
+        "method": "POST",
+        "timeoutSeconds": 30
+      },
+      "config": {
+        "toolName": "http_request",
+        "method": "POST",
+        "timeoutSeconds": 30
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T5",
+      "id": "T5",
+      "step_id": "T5",
+      "task_name": "Generate Final Output",
+      "title": "Generate Final Output",
+      "description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "task_description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "component": "Output",
+      "component_type": "Output",
+      "required_component": "Output",
+      "input": "Validated results from T4",
+      "expected_output": "Final markdown deliverable",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [],
+      "dependencies": [
+        "T4"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 5,
+      "component_config_hints": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "config": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "requirement_ids": []
+    }
+  ],
+  "execution_plan": [
+    {
+      "task_id": "T1",
+      "id": "T1",
+      "step_id": "T1",
+      "task_name": "Upload Input Data",
+      "title": "Upload Input Data",
+      "description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "task_description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "component": "Input",
+      "component_type": "Input",
+      "required_component": "Input",
+      "input": "User input data",
+      "expected_output": "Validated raw input reference or text payload",
+      "inputs": [],
+      "outputs": [
+        "output"
+      ],
+      "dependencies": [],
+      "next_steps": [
+        "T2"
+      ],
+      "branch_conditions": null,
+      "execution_order": 1,
+      "component_config_hints": {
+        "inputType": "text",
+        "required": true
+      },
+      "config": {
+        "inputType": "text",
+        "required": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T2",
+      "id": "T2",
+      "step_id": "T2",
+      "task_name": "Analyze and Structure Data",
+      "title": "Analyze and Structure Data",
+      "description": "Process input for objective: Fetch external API webhook data, require human approval before sending report..",
+      "task_description": "Process input for objective: Fetch external API webhook data, require human approval before sending report..",
+      "component": "LLM",
+      "component_type": "LLM",
+      "required_component": "LLM",
+      "input": "Data from T1",
+      "expected_output": "Structured analysis payload",
+      "inputs": [
+        "prompt",
+        "context"
+      ],
+      "outputs": [
+        "response",
+        "tokens"
+      ],
+      "dependencies": [
+        "T1"
+      ],
+      "next_steps": [
+        "T3"
+      ],
+      "branch_conditions": null,
+      "execution_order": 2,
+      "component_config_hints": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Fetch external API webhook data, require human approval before sending report..",
+        "instructions": "Process input for objective: Fetch external API webhook data, require human approval before sending report.."
+      },
+      "config": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Fetch external API webhook data, require human approval before sending report..",
+        "instructions": "Process input for objective: Fetch external API webhook data, require human approval before sending report.."
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T3",
+      "id": "T3",
+      "step_id": "T3",
+      "task_name": "Human Approval Checkpoint",
+      "title": "Human Approval Checkpoint",
+      "description": "Mandatory human-in-the-loop gate before protected actions and terminal output.",
+      "task_description": "Mandatory human-in-the-loop gate before protected actions and terminal output.",
+      "component": "Human Approval",
+      "component_type": "Human Approval",
+      "required_component": "Human Approval",
+      "input": "Payload from T2",
+      "expected_output": "Explicit human approval or rejection decision",
+      "inputs": [
+        "payload"
+      ],
+      "outputs": [
+        "approved",
+        "rejected"
+      ],
+      "dependencies": [
+        "T2"
+      ],
+      "next_steps": [
+        "T4"
+      ],
+      "branch_conditions": null,
+      "execution_order": 3,
+      "component_config_hints": {
+        "promptMessage": "Approve workflow step for 'Fetch external API webhook data, require human approval befo' before continuing.",
+        "timeoutMinutes": 1440,
+        "defaultAction": "reject"
+      },
+      "config": {
+        "promptMessage": "Approve workflow step for 'Fetch external API webhook data, require human approval befo' before continuing.",
+        "timeoutMinutes": 1440,
+        "defaultAction": "reject"
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T4",
+      "id": "T4",
+      "step_id": "T4",
+      "task_name": "Execute External Tool (http_request)",
+      "title": "Execute External Tool (http_request)",
+      "description": "Invoke registered M4 external tool 'http_request'.",
+      "task_description": "Invoke registered M4 external tool 'http_request'.",
+      "component": "Tool",
+      "component_type": "Tool",
+      "required_component": "Tool",
+      "input": "Approved payload from T3",
+      "expected_output": "Execution response from 'http_request'",
+      "inputs": [
+        "params"
+      ],
+      "outputs": [
+        "result",
+        "error"
+      ],
+      "dependencies": [
+        "T3"
+      ],
+      "next_steps": [
+        "T5"
+      ],
+      "branch_conditions": null,
+      "execution_order": 4,
+      "component_config_hints": {
+        "toolName": "http_request",
+        "method": "POST",
+        "timeoutSeconds": 30
+      },
+      "config": {
+        "toolName": "http_request",
+        "method": "POST",
+        "timeoutSeconds": 30
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T5",
+      "id": "T5",
+      "step_id": "T5",
+      "task_name": "Generate Final Output",
+      "title": "Generate Final Output",
+      "description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "task_description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "component": "Output",
+      "component_type": "Output",
+      "required_component": "Output",
+      "input": "Validated results from T4",
+      "expected_output": "Final markdown deliverable",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [],
+      "dependencies": [
+        "T4"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 5,
+      "component_config_hints": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "config": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "requirement_ids": []
+    }
+  ],
+  "connections": [
+    {
+      "id": "conn_T1_T2",
+      "source": "T1",
+      "target": "T2",
+      "source_handle": "output",
+      "target_handle": "prompt",
+      "condition": null
+    },
+    {
+      "id": "conn_T2_T3",
+      "source": "T2",
+      "target": "T3",
+      "source_handle": "response",
+      "target_handle": "payload",
+      "condition": null
+    },
+    {
+      "id": "conn_T3_T4",
+      "source": "T3",
+      "target": "T4",
+      "source_handle": "approved",
+      "target_handle": "params",
+      "condition": null
+    },
+    {
+      "id": "conn_T4_T5",
+      "source": "T4",
+      "target": "T5",
+      "source_handle": "result",
+      "target_handle": "input",
+      "condition": null
+    }
+  ],
+  "required_components": [
+    "Input",
+    "LLM",
+    "Tool",
+    "Human Approval",
+    "Output"
+  ],
+  "components": [
+    "Input",
+    "LLM",
+    "Tool",
+    "Human Approval",
+    "Output"
+  ],
+  "clarification_questions": [],
+  "acceptance_criteria": [
+    {
+      "id": "AC1",
+      "criterion_id": "AC1",
+      "requirement_id": "REQ-01",
+      "criteria": "System must accept valid input payload for 'Fetch external API webhook data, require human approval befo'.",
+      "assertion": "System must accept valid input payload for 'Fetch external API webhook data, require human approval befo'.",
+      "description": "Input node validates non-empty required input.",
+      "pass_condition": "Valid input payload accepted without validation errors.",
+      "expected": {
+        "type": "string"
+      },
+      "sample_input": {
+        "text": "Sample input content requiring processing and summary."
+      },
+      "expected_type": "string",
+      "required_fields": null,
+      "expected_value": null,
+      "operator": null,
+      "min_value": null,
+      "max_value": null,
+      "min_length": 1,
+      "max_length": null,
+      "expected_branch": null,
+      "expected_approval_state": null,
+      "example_type": "positive"
+    },
+    {
+      "id": "AC2",
+      "criterion_id": "AC2",
+      "requirement_id": "REQ-03",
+      "criteria": "System must produce final output strictly in 'markdown' format.",
+      "assertion": "Final output adheres to 'markdown' outputFormat.",
+      "description": "Validates Output node configuration format 'markdown'.",
+      "pass_condition": "Final deliverable generated cleanly as 'markdown'.",
+      "expected": {
+        "type": "string"
+      },
+      "sample_input": null,
+      "expected_type": "string",
+      "required_fields": null,
+      "expected_value": null,
+      "operator": null,
+      "min_value": null,
+      "max_value": null,
+      "min_length": 1,
+      "max_length": null,
+      "expected_branch": null,
+      "expected_approval_state": null,
+      "example_type": "positive"
+    },
+    {
+      "id": "AC3",
+      "criterion_id": "AC3",
+      "requirement_id": "REQ-04",
+      "criteria": "Workflow must pause at Human Approval gate before executing protected actions or final output.",
+      "assertion": "Execution pauses with WAITING_FOR_APPROVAL until authorized reviewer signs off.",
+      "description": "Ensures mandatory human-in-the-loop domination across every reachable path.",
+      "pass_condition": "Execution enters WAITING_FOR_APPROVAL prior to terminal completion.",
+      "expected": {
+        "approval_state": "WAITING_FOR_APPROVAL"
+      },
+      "sample_input": null,
+      "expected_type": null,
+      "required_fields": null,
+      "expected_value": null,
+      "operator": null,
+      "min_value": null,
+      "max_value": null,
+      "min_length": null,
+      "max_length": null,
+      "expected_branch": null,
+      "expected_approval_state": "WAITING_FOR_APPROVAL",
+      "example_type": "positive"
+    }
+  ],
+  "edge_cases": [
+    {
+      "scenario_id": "EC1",
+      "description": "Missing or empty input payload",
+      "input_condition": "Empty object {} or blank input text submitted",
+      "expected_behavior": "Input component raises safe validation rejection error",
+      "expected_result": "SAFE_REJECTION with clear missing-input explanation",
+      "sample_input": {},
+      "expected_outcome": "SAFE_REJECTION",
+      "severity": "High"
+    },
+    {
+      "scenario_id": "EC2",
+      "description": "Upstream LLM provider timeout or rate limit",
+      "input_condition": "Gemini returns HTTP 429 rate limit or request exceeds timeout budget",
+      "expected_behavior": "Bounded retry within limit; deterministic fallback without spoofing Gemini",
+      "expected_result": "Degraded or deterministic fallback status recorded cleanly",
+      "sample_input": null,
+      "expected_outcome": null,
+      "severity": "Medium"
+    }
+  ],
+  "test_scenarios": [
+    {
+      "test_id": "TS1",
+      "requirement_id": "AC1",
+      "test_description": "Verify safe rejection of empty or missing required input",
+      "test_input": {},
+      "expected_output": "Validation error indicating missing required input",
+      "expected_status": "FAILURE",
+      "expected_outcome": "SAFE_REJECTION",
+      "pass_fail_condition": "Execution safely rejects empty input without crashing",
+      "scenario_type": "negative",
+      "assert_exact_output": null
+    },
+    {
+      "test_id": "TS2",
+      "requirement_id": "AC2",
+      "test_description": "Verify nominal output generation in 'markdown' format",
+      "test_input": {
+        "text": "Sample valid input payload"
+      },
+      "expected_output": "Valid markdown deliverable",
+      "expected_status": "SUCCESS",
+      "expected_outcome": "SUCCESS",
+      "pass_fail_condition": "Output generated successfully in 'markdown' format",
+      "scenario_type": "positive",
+      "assert_exact_output": null
+    },
+    {
+      "test_id": "TS3",
+      "requirement_id": "AC3",
+      "test_description": "Verify workflow pauses at mandatory Human Approval gate before downstream action",
+      "test_input": {
+        "trigger": "valid_payload",
+        "approval_decision": "PENDING"
+      },
+      "expected_output": {
+        "status": "WAITING_FOR_APPROVAL"
+      },
+      "expected_status": "WAITING_FOR_APPROVAL",
+      "expected_outcome": "WAITING_FOR_APPROVAL",
+      "pass_fail_condition": "Protected action and Output do not run without explicit human approval",
+      "scenario_type": "edge_case",
+      "assert_exact_output": null
+    }
+  ],
+  "assumptions": [
+    "Original natural-language request remains immutable across clarification turns.",
+    "All workflow components adhere strictly to the 7 canonical M3 definitions.",
+    "All external Tool components use capabilities registered in Member 4's tool registry.",
+    "Automated verification is driven by Member 5 using typed criteria and scenarios."
+  ],
+  "confidence_score": 0.95,
+  "architecture_summary": "Execution plan for 'Fetch external API webhook data, require human approval before sending report.' with 5 ordered steps utilizing canonical components: Input, LLM, Tool, Human Approval, Output.",
+  "ai_provider": "deterministic_engine",
+  "provider": "deterministic_engine",
+  "model_used": null,
+  "model": null,
+  "source_mode": "deterministic_fallback",
+  "provider_outcome": "missing_credentials",
+  "transport_timeout": 30
+}

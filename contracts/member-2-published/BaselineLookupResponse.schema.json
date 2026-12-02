@@ -1,0 +1,542 @@
+{
+  "$defs": {
+    "AcceptanceCriterion": {
+      "description": "Measurable, testable acceptance criterion with typed expectations for Member 5 & Member 6.",
+      "properties": {
+        "id": {
+          "description": "Unique criterion identifier e.g. AC1, AC2",
+          "title": "Id",
+          "type": "string"
+        },
+        "criterion_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alias for id for baseline contract",
+          "title": "Criterion Id"
+        },
+        "requirement_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Linked unique requirement ID e.g. REQ-01",
+          "title": "Requirement Id"
+        },
+        "criteria": {
+          "description": "Specific, verifiable rule or condition to satisfy",
+          "title": "Criteria",
+          "type": "string"
+        },
+        "assertion": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alias for criteria / formal assertion text",
+          "title": "Assertion"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "",
+          "description": "Detailed explanation of the criterion",
+          "title": "Description"
+        },
+        "pass_condition": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Explicit testable pass condition",
+          "title": "Pass Condition"
+        },
+        "expected": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Structured expected verification payload {type, operator, value, required_fields, branch, approval_state}",
+          "title": "Expected"
+        },
+        "sample_input": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sample Input"
+        },
+        "expected_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Type"
+        },
+        "required_fields": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Required Fields"
+        },
+        "expected_value": {
+          "anyOf": [
+            {},
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Value"
+        },
+        "operator": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Operator"
+        },
+        "min_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Value"
+        },
+        "max_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Value"
+        },
+        "min_length": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Length"
+        },
+        "max_length": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Length"
+        },
+        "expected_branch": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Branch"
+        },
+        "expected_approval_state": {
+          "anyOf": [
+            {
+              "enum": [
+                "APPROVED",
+                "REJECTED",
+                "WAITING_FOR_APPROVAL"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Approval State"
+        },
+        "example_type": {
+          "default": "positive",
+          "enum": [
+            "positive",
+            "negative",
+            "boundary"
+          ],
+          "title": "Example Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "criteria"
+      ],
+      "title": "AcceptanceCriterion",
+      "type": "object"
+    },
+    "EdgeCaseScenario": {
+      "description": "Edge-case or invalid-input failure scenario to ensure workflow resilience.",
+      "properties": {
+        "scenario_id": {
+          "description": "Unique scenario ID e.g. EC1, EC2",
+          "title": "Scenario Id",
+          "type": "string"
+        },
+        "description": {
+          "description": "Description of the edge case or failure mode",
+          "title": "Description",
+          "type": "string"
+        },
+        "input_condition": {
+          "description": "Specific abnormal, boundary, or invalid input triggering the scenario",
+          "title": "Input Condition",
+          "type": "string"
+        },
+        "expected_behavior": {
+          "description": "Expected system handling (e.g. graceful error, fallback, human alert)",
+          "title": "Expected Behavior",
+          "type": "string"
+        },
+        "expected_result": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "",
+          "description": "Expected outcome or error response",
+          "title": "Expected Result"
+        },
+        "sample_input": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Typed sample input for Member 5",
+          "title": "Sample Input"
+        },
+        "expected_outcome": {
+          "anyOf": [
+            {
+              "enum": [
+                "SUCCESS",
+                "SAFE_REJECTION",
+                "WAITING_FOR_APPROVAL",
+                "UNVERIFIABLE_SEMANTIC"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Outcome"
+        },
+        "severity": {
+          "default": "Medium",
+          "description": "Severity level of the edge case impact",
+          "enum": [
+            "Low",
+            "Medium",
+            "High",
+            "Critical"
+          ],
+          "title": "Severity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "scenario_id",
+        "description",
+        "input_condition",
+        "expected_behavior"
+      ],
+      "title": "EdgeCaseScenario",
+      "type": "object"
+    },
+    "TestScenario": {
+      "description": "Automated test scenario for Member 5 testing module and validation.",
+      "properties": {
+        "test_id": {
+          "description": "Unique test scenario ID e.g. TS1, TS2",
+          "title": "Test Id",
+          "type": "string"
+        },
+        "requirement_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Linked criterion ID (AC1, ...) or unique requirement ID",
+          "title": "Requirement Id"
+        },
+        "test_description": {
+          "description": "Description of test purpose",
+          "title": "Test Description",
+          "type": "string"
+        },
+        "test_input": {
+          "default": "",
+          "description": "Sample test input payload or parameters",
+          "title": "Test Input"
+        },
+        "expected_output": {
+          "default": "",
+          "description": "Expected output or response payload",
+          "title": "Expected Output"
+        },
+        "expected_status": {
+          "default": "SUCCESS",
+          "description": "Expected execution status e.g. SUCCESS, FAILURE, ERROR, WAITING_FOR_APPROVAL",
+          "title": "Expected Status",
+          "type": "string"
+        },
+        "expected_outcome": {
+          "anyOf": [
+            {
+              "enum": [
+                "SUCCESS",
+                "SAFE_REJECTION",
+                "WAITING_FOR_APPROVAL",
+                "UNVERIFIABLE_SEMANTIC"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Outcome"
+        },
+        "pass_fail_condition": {
+          "description": "Measurable evaluation check to determine pass/fail",
+          "title": "Pass Fail Condition",
+          "type": "string"
+        },
+        "scenario_type": {
+          "default": "positive",
+          "description": "Scenario type for test stratification",
+          "enum": [
+            "positive",
+            "negative",
+            "edge_case"
+          ],
+          "title": "Scenario Type",
+          "type": "string"
+        },
+        "assert_exact_output": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "When True, Member 5 treats expected_output as mandatory exact-value assertion",
+          "title": "Assert Exact Output"
+        }
+      },
+      "required": [
+        "test_id",
+        "test_description",
+        "pass_fail_condition"
+      ],
+      "title": "TestScenario",
+      "type": "object"
+    }
+  },
+  "description": "Readback of immutable original requirements & criteria for M1/M5/M6.",
+  "properties": {
+    "baseline_id": {
+      "title": "Baseline Id",
+      "type": "string"
+    },
+    "baseline_digest": {
+      "title": "Baseline Digest",
+      "type": "string"
+    },
+    "source_text_digest": {
+      "title": "Source Text Digest",
+      "type": "string"
+    },
+    "workflow_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Workflow Id"
+    },
+    "revision_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Revision Id"
+    },
+    "parent_baseline_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Parent Baseline Id"
+    },
+    "original_text": {
+      "title": "Original Text",
+      "type": "string"
+    },
+    "project_objective": {
+      "title": "Project Objective",
+      "type": "string"
+    },
+    "clarification_answers": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "Clarification Answers",
+      "type": "object"
+    },
+    "requirements": {
+      "additionalProperties": true,
+      "title": "Requirements",
+      "type": "object"
+    },
+    "acceptance_criteria": {
+      "items": {
+        "$ref": "#/$defs/AcceptanceCriterion"
+      },
+      "title": "Acceptance Criteria",
+      "type": "array"
+    },
+    "edge_cases": {
+      "items": {
+        "$ref": "#/$defs/EdgeCaseScenario"
+      },
+      "title": "Edge Cases",
+      "type": "array"
+    },
+    "test_scenarios": {
+      "items": {
+        "$ref": "#/$defs/TestScenario"
+      },
+      "title": "Test Scenarios",
+      "type": "array"
+    }
+  },
+  "required": [
+    "baseline_id",
+    "baseline_digest",
+    "source_text_digest",
+    "original_text",
+    "project_objective"
+  ],
+  "title": "BaselineLookupResponse",
+  "type": "object"
+}

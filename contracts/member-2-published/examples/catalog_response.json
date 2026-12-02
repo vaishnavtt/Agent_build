@@ -1,0 +1,145 @@
+{
+  "catalog_version": "1.1.0-m4-synced",
+  "owner": "M4-ToolRegistry / M3-ComponentLibrary",
+  "supported_components": [
+    "Input",
+    "LLM",
+    "Document Reader",
+    "Tool",
+    "Condition",
+    "Human Approval",
+    "Output"
+  ],
+  "ports": {
+    "Input": {
+      "inputs": [],
+      "outputs": [
+        "output"
+      ]
+    },
+    "Document Reader": {
+      "inputs": [
+        "filePath"
+      ],
+      "outputs": [
+        "content",
+        "metadata"
+      ]
+    },
+    "LLM": {
+      "inputs": [
+        "prompt",
+        "context"
+      ],
+      "outputs": [
+        "response",
+        "tokens"
+      ]
+    },
+    "Tool": {
+      "inputs": [
+        "params"
+      ],
+      "outputs": [
+        "result",
+        "error"
+      ]
+    },
+    "Condition": {
+      "inputs": [
+        "input"
+      ],
+      "outputs": [
+        "true",
+        "false"
+      ]
+    },
+    "Human Approval": {
+      "inputs": [
+        "payload"
+      ],
+      "outputs": [
+        "approved",
+        "rejected"
+      ]
+    },
+    "Output": {
+      "inputs": [
+        "input"
+      ],
+      "outputs": []
+    }
+  },
+  "registered_tools": [
+    "calculator",
+    "text_formatter",
+    "web_search",
+    "json_parser",
+    "http_request"
+  ],
+  "tools": [
+    {
+      "name": "calculator",
+      "description": "Safe arithmetic expression evaluator without code execution.",
+      "protected_external": false,
+      "required_params": [
+        "expression"
+      ]
+    },
+    {
+      "name": "text_formatter",
+      "description": "String transformations: upper, lower, title, strip, and metrics.",
+      "protected_external": false,
+      "required_params": [
+        "text"
+      ]
+    },
+    {
+      "name": "web_search",
+      "description": "Live web search via DuckDuckGo Instant Answer API.",
+      "protected_external": false,
+      "required_params": [
+        "query"
+      ]
+    },
+    {
+      "name": "json_parser",
+      "description": "Safe JSON parsing and serializing.",
+      "protected_external": false,
+      "required_params": [
+        "data"
+      ]
+    },
+    {
+      "name": "http_request",
+      "description": "Safe external HTTP request dispatcher with SSRF protection.",
+      "protected_external": true,
+      "required_params": [
+        "endpoint"
+      ]
+    }
+  ],
+  "supported_condition_operators": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "contains",
+    "ends_with",
+    "equals",
+    "greater_than",
+    "greater_than_or_equal",
+    "is_empty",
+    "is_false",
+    "is_not_empty",
+    "is_true",
+    "less_than",
+    "less_than_or_equal",
+    "not_contains",
+    "not_equals",
+    "regex_match",
+    "starts_with"
+  ]
+}

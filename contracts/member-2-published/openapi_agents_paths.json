@@ -1,0 +1,449 @@
+{
+  "/api/v1/agents": {
+    "get": {
+      "tags": [
+        "Agents"
+      ],
+      "summary": "List Specialized AI Agents",
+      "description": "Lists the 6 active AI agents, their responsibilities, and operational statuses.",
+      "operationId": "list_agents_api_v1_agents_get",
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "items": {
+                  "$ref": "#/components/schemas/AgentInfo"
+                },
+                "type": "array",
+                "title": "Response List Agents Api V1 Agents Get"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "/api/v1/agents/plan": {
+    "post": {
+      "tags": [
+        "Agents"
+      ],
+      "summary": "Plan Workflow with Planner Agent",
+      "description": "Generates a structured workflow graph from natural language prompt.",
+      "operationId": "plan_workflow_api_v1_agents_plan_post",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/PlanRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Plan Workflow Api V1 Agents Plan Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "/api/v1/agents/research": {
+    "post": {
+      "tags": [
+        "Agents"
+      ],
+      "summary": "Collect Context with Research Agent",
+      "description": "Gathers domain information or extracts entities from text/documents.",
+      "operationId": "research_information_api_v1_agents_research_post",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ResearchRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Research Information Api V1 Agents Research Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "/api/v1/agents/diagnose": {
+    "post": {
+      "tags": [
+        "Agents"
+      ],
+      "summary": "Diagnose Error with Error Detection Agent",
+      "description": "Generates Diagnostic Triad and timestamped log evidence from failing steps.",
+      "operationId": "diagnose_error_api_v1_agents_diagnose_post",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DiagnoseRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Diagnose Error Api V1 Agents Diagnose Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "/api/v1/agents/repair": {
+    "post": {
+      "tags": [
+        "Agents"
+      ],
+      "summary": "Execute Self-Repair with Self-Repair Agent",
+      "description": "Executes autonomous 5-stage repair and verification loop (max 2 attempts).",
+      "operationId": "repair_workflow_api_v1_agents_repair_post",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/RepairRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Repair Workflow Api V1 Agents Repair Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "/api/v1/agents/catalog": {
+    "get": {
+      "tags": [
+        "Agents"
+      ],
+      "summary": "Get Shared Capability & Registered M4 Tool Catalog",
+      "description": "Returns versioned 7 canonical workflow components, handle ports, and Member 4 registered tools.",
+      "operationId": "get_capabilities_catalog_api_v1_agents_catalog_get",
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Get Capabilities Catalog Api V1 Agents Catalog Get"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "/api/v1/agents/analyze": {
+    "post": {
+      "tags": [
+        "Agents"
+      ],
+      "summary": "Analyze Requirements & Architect Agent Plan",
+      "description": "Analyzes natural language instructions using LangGraph AI planning, extracts requirements, decomposes tasks, identifies components, validates strict contracts, persists immutable baseline when ready, and produces a structured execution plan for Member 3.",
+      "operationId": "analyze_requirements_api_v1_agents_analyze_post",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/AnalysisRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecutionPlanResponse"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "/api/v1/agents/baselines/bind": {
+    "post": {
+      "tags": [
+        "Agents"
+      ],
+      "summary": "Bind Immutable Requirement Baseline to Workflow Revision (M1/M3)",
+      "operationId": "bind_baseline_to_workflow_revision_api_v1_agents_baselines_bind_post",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/BaselineBindRequest"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "201": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Response Bind Baseline To Workflow Revision Api V1 Agents Baselines Bind Post"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "/api/v1/agents/baselines/{workflow_id}/{revision_id}": {
+    "get": {
+      "tags": [
+        "Agents"
+      ],
+      "summary": "Read Original Immutable Requirements & Criteria (M5/M6)",
+      "operationId": "read_bound_baseline_api_v1_agents_baselines__workflow_id___revision_id__get",
+      "parameters": [
+        {
+          "name": "workflow_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "Workflow Id"
+          }
+        },
+        {
+          "name": "revision_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "Revision Id"
+          }
+        },
+        {
+          "name": "expected_digest",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Digest"
+          }
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BaselineLookupResponse"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "/api/v1/agents/baselines/{workflow_id}/{revision_id}/testing": {
+    "get": {
+      "tags": [
+        "Agents"
+      ],
+      "summary": "Export StructuredRequirementsInput for Member 5 Testing Engine",
+      "operationId": "read_baseline_for_testing_api_v1_agents_baselines__workflow_id___revision_id__testing_get",
+      "parameters": [
+        {
+          "name": "workflow_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "Workflow Id"
+          }
+        },
+        {
+          "name": "revision_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "title": "Revision Id"
+          }
+        },
+        {
+          "name": "expected_digest",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Digest"
+          }
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Successful Response",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Response Read Baseline For Testing Api V1 Agents Baselines  Workflow Id   Revision Id  Testing Get"
+              }
+            }
+          }
+        },
+        "422": {
+          "description": "Validation Error",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

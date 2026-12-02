@@ -1,0 +1,1533 @@
+{
+  "$defs": {
+    "AcceptanceCriterion": {
+      "description": "Measurable, testable acceptance criterion with typed expectations for Member 5 & Member 6.",
+      "properties": {
+        "id": {
+          "description": "Unique criterion identifier e.g. AC1, AC2",
+          "title": "Id",
+          "type": "string"
+        },
+        "criterion_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alias for id for baseline contract",
+          "title": "Criterion Id"
+        },
+        "requirement_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Linked unique requirement ID e.g. REQ-01",
+          "title": "Requirement Id"
+        },
+        "criteria": {
+          "description": "Specific, verifiable rule or condition to satisfy",
+          "title": "Criteria",
+          "type": "string"
+        },
+        "assertion": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alias for criteria / formal assertion text",
+          "title": "Assertion"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "",
+          "description": "Detailed explanation of the criterion",
+          "title": "Description"
+        },
+        "pass_condition": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Explicit testable pass condition",
+          "title": "Pass Condition"
+        },
+        "expected": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Structured expected verification payload {type, operator, value, required_fields, branch, approval_state}",
+          "title": "Expected"
+        },
+        "sample_input": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sample Input"
+        },
+        "expected_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Type"
+        },
+        "required_fields": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Required Fields"
+        },
+        "expected_value": {
+          "anyOf": [
+            {},
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Value"
+        },
+        "operator": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Operator"
+        },
+        "min_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Value"
+        },
+        "max_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Value"
+        },
+        "min_length": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Length"
+        },
+        "max_length": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Length"
+        },
+        "expected_branch": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Branch"
+        },
+        "expected_approval_state": {
+          "anyOf": [
+            {
+              "enum": [
+                "APPROVED",
+                "REJECTED",
+                "WAITING_FOR_APPROVAL"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Approval State"
+        },
+        "example_type": {
+          "default": "positive",
+          "enum": [
+            "positive",
+            "negative",
+            "boundary"
+          ],
+          "title": "Example Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "criteria"
+      ],
+      "title": "AcceptanceCriterion",
+      "type": "object"
+    },
+    "ClarificationQuestion": {
+      "description": "Clarification question generated when requirements are ambiguous or contradictory.",
+      "properties": {
+        "id": {
+          "description": "Identifier for question, e.g. Q1, Q2",
+          "title": "Id",
+          "type": "string"
+        },
+        "question": {
+          "description": "The clarification question for the user",
+          "title": "Question",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Explanation of why clarification is needed to build a reliable plan",
+          "title": "Reason",
+          "type": "string"
+        },
+        "category": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "clarification",
+          "description": "Question category e.g. input_source, output_format, contradiction, unsupported_capability",
+          "title": "Category"
+        }
+      },
+      "required": [
+        "id",
+        "question",
+        "reason"
+      ],
+      "title": "ClarificationQuestion",
+      "type": "object"
+    },
+    "EdgeCaseScenario": {
+      "description": "Edge-case or invalid-input failure scenario to ensure workflow resilience.",
+      "properties": {
+        "scenario_id": {
+          "description": "Unique scenario ID e.g. EC1, EC2",
+          "title": "Scenario Id",
+          "type": "string"
+        },
+        "description": {
+          "description": "Description of the edge case or failure mode",
+          "title": "Description",
+          "type": "string"
+        },
+        "input_condition": {
+          "description": "Specific abnormal, boundary, or invalid input triggering the scenario",
+          "title": "Input Condition",
+          "type": "string"
+        },
+        "expected_behavior": {
+          "description": "Expected system handling (e.g. graceful error, fallback, human alert)",
+          "title": "Expected Behavior",
+          "type": "string"
+        },
+        "expected_result": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "",
+          "description": "Expected outcome or error response",
+          "title": "Expected Result"
+        },
+        "sample_input": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Typed sample input for Member 5",
+          "title": "Sample Input"
+        },
+        "expected_outcome": {
+          "anyOf": [
+            {
+              "enum": [
+                "SUCCESS",
+                "SAFE_REJECTION",
+                "WAITING_FOR_APPROVAL",
+                "UNVERIFIABLE_SEMANTIC"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Outcome"
+        },
+        "severity": {
+          "default": "Medium",
+          "description": "Severity level of the edge case impact",
+          "enum": [
+            "Low",
+            "Medium",
+            "High",
+            "Critical"
+          ],
+          "title": "Severity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "scenario_id",
+        "description",
+        "input_condition",
+        "expected_behavior"
+      ],
+      "title": "EdgeCaseScenario",
+      "type": "object"
+    },
+    "RequirementsBreakdown": {
+      "description": "Extracted requirements categorized by purpose with immutable typed records.",
+      "properties": {
+        "functional": {
+          "description": "Functional capabilities and business logic",
+          "items": {
+            "type": "string"
+          },
+          "title": "Functional",
+          "type": "array"
+        },
+        "non_functional": {
+          "description": "Non-functional requirements like latency, safety, scalability",
+          "items": {
+            "type": "string"
+          },
+          "title": "Non Functional",
+          "type": "array"
+        },
+        "inputs": {
+          "description": "Data and trigger inputs required",
+          "items": {
+            "type": "string"
+          },
+          "title": "Inputs",
+          "type": "array"
+        },
+        "processing": {
+          "description": "Processing and reasoning steps needed",
+          "items": {
+            "type": "string"
+          },
+          "title": "Processing",
+          "type": "array"
+        },
+        "outputs": {
+          "description": "Expected artifacts, reports, or results",
+          "items": {
+            "type": "string"
+          },
+          "title": "Outputs",
+          "type": "array"
+        },
+        "expected_outputs": {
+          "description": "Alias for outputs for schema flexibility",
+          "items": {
+            "type": "string"
+          },
+          "title": "Expected Outputs",
+          "type": "array"
+        },
+        "tools": {
+          "description": "External tools, APIs, or data integrations",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tools",
+          "type": "array"
+        },
+        "constraints": {
+          "description": "Constraints, timeouts, or policy rules",
+          "items": {
+            "type": "string"
+          },
+          "title": "Constraints",
+          "type": "array"
+        },
+        "requirement_records": {
+          "description": "Typed requirement records with stable IDs (REQ-01, ...)",
+          "items": {
+            "$ref": "#/$defs/StructuredRequirementRecord"
+          },
+          "title": "Requirement Records",
+          "type": "array"
+        },
+        "typed_constraints": {
+          "description": "Structured machine-verifiable constraints extracted from user prompt",
+          "items": {
+            "$ref": "#/$defs/TypedConstraint"
+          },
+          "title": "Typed Constraints",
+          "type": "array"
+        }
+      },
+      "title": "RequirementsBreakdown",
+      "type": "object"
+    },
+    "StructuredRequirementRecord": {
+      "description": "Stable, uniquely identified requirement record linked by AcceptanceCriterion.",
+      "properties": {
+        "requirement_id": {
+          "description": "Stable requirement ID e.g. REQ-01",
+          "title": "Requirement Id",
+          "type": "string"
+        },
+        "category": {
+          "enum": [
+            "input",
+            "processing",
+            "output",
+            "threshold",
+            "approval",
+            "constraint",
+            "tool"
+          ],
+          "title": "Category",
+          "type": "string"
+        },
+        "description": {
+          "description": "Exact preserved requirement specification",
+          "title": "Description",
+          "type": "string"
+        },
+        "fields": {
+          "description": "Exact ordered field IDs if applicable",
+          "items": {
+            "type": "string"
+          },
+          "title": "Fields",
+          "type": "array"
+        },
+        "target_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Target field if threshold/filter requirement",
+          "title": "Target Field"
+        },
+        "operator": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Operator if threshold/filter requirement",
+          "title": "Operator"
+        },
+        "threshold_value": {
+          "anyOf": [
+            {},
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Numeric or scalar threshold value",
+          "title": "Threshold Value"
+        },
+        "required": {
+          "default": true,
+          "title": "Required",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "requirement_id",
+        "category",
+        "description"
+      ],
+      "title": "StructuredRequirementRecord",
+      "type": "object"
+    },
+    "TaskDecompositionItem": {
+      "description": "An ordered, executable task/step unified for Member 2 and Member 3 Generator.",
+      "properties": {
+        "task_id": {
+          "description": "Unique task identifier, e.g. T1, T2",
+          "title": "Task Id",
+          "type": "string"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alias for task_id for Member 3 ExecutionPlanStep",
+          "title": "Id"
+        },
+        "step_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alias for task_id for Member 3 ExecutionPlanStep",
+          "title": "Step Id"
+        },
+        "task_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "",
+          "description": "Concise human-readable task name",
+          "title": "Task Name"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alias for task_name for Member 3 ExecutionPlanStep",
+          "title": "Title"
+        },
+        "description": {
+          "default": "",
+          "description": "Detailed explanation of what the task performs",
+          "title": "Description",
+          "type": "string"
+        },
+        "task_description": {
+          "default": "",
+          "description": "Alias for description for backward/forward compatibility",
+          "title": "Task Description",
+          "type": "string"
+        },
+        "component": {
+          "description": "Required canonical workflow component",
+          "title": "Component",
+          "type": "string"
+        },
+        "component_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alias for component matching Member 2 & Member 3 contracts",
+          "title": "Component Type"
+        },
+        "required_component": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alias for component for contract compatibility",
+          "title": "Required Component"
+        },
+        "input": {
+          "default": "",
+          "description": "Inputs consumed by this task",
+          "title": "Input",
+          "type": "string"
+        },
+        "expected_output": {
+          "default": "",
+          "description": "Output produced by this task",
+          "title": "Expected Output",
+          "type": "string"
+        },
+        "inputs": {
+          "description": "Canonical input ports for Member 3",
+          "items": {
+            "type": "string"
+          },
+          "title": "Inputs",
+          "type": "array"
+        },
+        "outputs": {
+          "description": "Canonical output ports for Member 3",
+          "items": {
+            "type": "string"
+          },
+          "title": "Outputs",
+          "type": "array"
+        },
+        "dependencies": {
+          "description": "List of prerequisite task IDs that must complete before this task executes",
+          "items": {
+            "type": "string"
+          },
+          "title": "Dependencies",
+          "type": "array"
+        },
+        "next_steps": {
+          "description": "Forward target task/step IDs for Member 3 Generator",
+          "items": {
+            "type": "string"
+          },
+          "title": "Next Steps",
+          "type": "array"
+        },
+        "branch_conditions": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "For Condition/Human Approval tasks: maps branch key ('true'/'false' or 'approved'/'rejected') to target task_id",
+          "title": "Branch Conditions"
+        },
+        "execution_order": {
+          "default": 1,
+          "description": "1-based topological execution sequence order",
+          "minimum": 1,
+          "title": "Execution Order",
+          "type": "integer"
+        },
+        "component_config_hints": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Configuration parameters and hints for Member 3's node configuration",
+          "title": "Component Config Hints"
+        },
+        "config": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Canonical Member 3 node configuration synced from component_config_hints",
+          "title": "Config"
+        },
+        "requirement_ids": {
+          "description": "Linked StructuredRequirementRecord IDs satisfied by this task",
+          "items": {
+            "type": "string"
+          },
+          "title": "Requirement Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "task_id",
+        "component"
+      ],
+      "title": "TaskDecompositionItem",
+      "type": "object"
+    },
+    "TestScenario": {
+      "description": "Automated test scenario for Member 5 testing module and validation.",
+      "properties": {
+        "test_id": {
+          "description": "Unique test scenario ID e.g. TS1, TS2",
+          "title": "Test Id",
+          "type": "string"
+        },
+        "requirement_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Linked criterion ID (AC1, ...) or unique requirement ID",
+          "title": "Requirement Id"
+        },
+        "test_description": {
+          "description": "Description of test purpose",
+          "title": "Test Description",
+          "type": "string"
+        },
+        "test_input": {
+          "default": "",
+          "description": "Sample test input payload or parameters",
+          "title": "Test Input"
+        },
+        "expected_output": {
+          "default": "",
+          "description": "Expected output or response payload",
+          "title": "Expected Output"
+        },
+        "expected_status": {
+          "default": "SUCCESS",
+          "description": "Expected execution status e.g. SUCCESS, FAILURE, ERROR, WAITING_FOR_APPROVAL",
+          "title": "Expected Status",
+          "type": "string"
+        },
+        "expected_outcome": {
+          "anyOf": [
+            {
+              "enum": [
+                "SUCCESS",
+                "SAFE_REJECTION",
+                "WAITING_FOR_APPROVAL",
+                "UNVERIFIABLE_SEMANTIC"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Outcome"
+        },
+        "pass_fail_condition": {
+          "description": "Measurable evaluation check to determine pass/fail",
+          "title": "Pass Fail Condition",
+          "type": "string"
+        },
+        "scenario_type": {
+          "default": "positive",
+          "description": "Scenario type for test stratification",
+          "enum": [
+            "positive",
+            "negative",
+            "edge_case"
+          ],
+          "title": "Scenario Type",
+          "type": "string"
+        },
+        "assert_exact_output": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "When True, Member 5 treats expected_output as mandatory exact-value assertion",
+          "title": "Assert Exact Output"
+        }
+      },
+      "required": [
+        "test_id",
+        "test_description",
+        "pass_fail_condition"
+      ],
+      "title": "TestScenario",
+      "type": "object"
+    },
+    "TypedConstraint": {
+      "description": "Typed constraint extracted deterministically from original prompt and clarifications.",
+      "properties": {
+        "constraint_id": {
+          "description": "Unique constraint identifier e.g. CON-01",
+          "title": "Constraint Id",
+          "type": "string"
+        },
+        "constraint_type": {
+          "description": "Semantic category of the constraint",
+          "enum": [
+            "output_format",
+            "output_fields",
+            "numeric_threshold",
+            "approval",
+            "restriction",
+            "tool_requirement",
+            "general"
+          ],
+          "title": "Constraint Type",
+          "type": "string"
+        },
+        "description": {
+          "description": "Human-readable constraint text",
+          "title": "Description",
+          "type": "string"
+        },
+        "target_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Target field name e.g. age, value, score",
+          "title": "Target Field"
+        },
+        "operator": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Normalized operator e.g. greater_than, greater_than_or_equal",
+          "title": "Operator"
+        },
+        "value": {
+          "anyOf": [
+            {},
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Expected scalar threshold or format value",
+          "title": "Value"
+        },
+        "values": {
+          "description": "Ordered expected field IDs or values",
+          "items": {
+            "type": "string"
+          },
+          "title": "Values",
+          "type": "array"
+        },
+        "required": {
+          "default": true,
+          "description": "Whether constraint is mandatory",
+          "title": "Required",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "constraint_id",
+        "constraint_type",
+        "description"
+      ],
+      "title": "TypedConstraint",
+      "type": "object"
+    },
+    "ValidationIssueSpec": {
+      "description": "Structured validation issue with corrective guidance.",
+      "properties": {
+        "code": {
+          "description": "Machine-readable validation issue code",
+          "title": "Code",
+          "type": "string"
+        },
+        "severity": {
+          "default": "error",
+          "enum": [
+            "error",
+            "warning"
+          ],
+          "title": "Severity",
+          "type": "string"
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Offending task/step ID if scoped",
+          "title": "Task Id"
+        },
+        "message": {
+          "description": "Safe, understandable error message",
+          "title": "Message",
+          "type": "string"
+        },
+        "corrective_action": {
+          "description": "Actionable fix recommendation",
+          "title": "Corrective Action",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "corrective_action"
+      ],
+      "title": "ValidationIssueSpec",
+      "type": "object"
+    },
+    "WorkflowConnectionSpec": {
+      "description": "Explicit named edge/connection between workflow tasks/steps.",
+      "properties": {
+        "id": {
+          "description": "Unique edge ID",
+          "title": "Id",
+          "type": "string"
+        },
+        "source": {
+          "description": "Source task/step ID",
+          "title": "Source",
+          "type": "string"
+        },
+        "target": {
+          "description": "Target task/step ID",
+          "title": "Target",
+          "type": "string"
+        },
+        "source_handle": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Canonical output port on source component",
+          "title": "Source Handle"
+        },
+        "target_handle": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Canonical input port on target component",
+          "title": "Target Handle"
+        },
+        "condition": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Branch condition key if conditional edge",
+          "title": "Condition"
+        }
+      },
+      "required": [
+        "id",
+        "source",
+        "target"
+      ],
+      "title": "WorkflowConnectionSpec",
+      "type": "object"
+    }
+  },
+  "description": "Structured execution plan output ready for direct handoff to Member 3, Member 5, and Member 6.",
+  "properties": {
+    "schema_version": {
+      "default": "1.1.0",
+      "description": "Envelope schema version",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "contract_version": {
+      "default": "1.1.0",
+      "description": "Contract schema version for Member 3 and Member 5",
+      "title": "Contract Version",
+      "type": "string"
+    },
+    "plan_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Unique identifier for this execution plan",
+      "title": "Plan Id"
+    },
+    "baseline_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Immutable baseline identity",
+      "title": "Baseline Id"
+    },
+    "baseline_digest": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Canonical SHA-256 digest of requirements & criteria",
+      "title": "Baseline Digest"
+    },
+    "name": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Concise workflow name for Member 3 Generator",
+      "title": "Name"
+    },
+    "description": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Workflow description for Member 3 Generator",
+      "title": "Description"
+    },
+    "goal": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Alias for project_objective",
+      "title": "Goal"
+    },
+    "version": {
+      "default": "1.0.0",
+      "description": "Initial workflow version",
+      "title": "Version",
+      "type": "string"
+    },
+    "project_objective": {
+      "description": "Understood high-level objective of the agent",
+      "title": "Project Objective",
+      "type": "string"
+    },
+    "original_text": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Immutable original natural-language description",
+      "title": "Original Text"
+    },
+    "source_text_digest": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "SHA-256 digest of original_text",
+      "title": "Source Text Digest"
+    },
+    "clarification_fingerprint": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Canonical digest of applied clarification answers",
+      "title": "Clarification Fingerprint"
+    },
+    "clarification_answers": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Applied clarification answers",
+      "title": "Clarification Answers",
+      "type": "object"
+    },
+    "status": {
+      "default": "ready",
+      "description": "Status of planning: ready for workflow generation, needs clarification, or invalid",
+      "enum": [
+        "ready",
+        "needs_clarification",
+        "invalid",
+        "error"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "plan_state": {
+      "anyOf": [
+        {
+          "enum": [
+            "ready",
+            "needs_clarification",
+            "invalid",
+            "error"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Normalized plan_state synced with status",
+      "title": "Plan State"
+    },
+    "is_valid": {
+      "default": true,
+      "description": "Whether the workflow plan passed strict structural and contract validations",
+      "title": "Is Valid",
+      "type": "boolean"
+    },
+    "validation_errors": {
+      "description": "List of critical validation errors preventing plan readiness",
+      "items": {
+        "type": "string"
+      },
+      "title": "Validation Errors",
+      "type": "array"
+    },
+    "corrective_actions": {
+      "description": "List of actionable corrective recommendations to resolve validation errors",
+      "items": {
+        "type": "string"
+      },
+      "title": "Corrective Actions",
+      "type": "array"
+    },
+    "issues": {
+      "description": "Structured validation issues synced with validation_errors",
+      "items": {
+        "$ref": "#/$defs/ValidationIssueSpec"
+      },
+      "title": "Issues",
+      "type": "array"
+    },
+    "contradictions": {
+      "description": "Detected logical contradictions in user instructions or answers",
+      "items": {
+        "type": "string"
+      },
+      "title": "Contradictions",
+      "type": "array"
+    },
+    "unsupported_capabilities": {
+      "description": "Explicitly detected unsupported tools or actions requested by the user",
+      "items": {
+        "type": "string"
+      },
+      "title": "Unsupported Capabilities",
+      "type": "array"
+    },
+    "required_approvals": {
+      "description": "Mandatory human approval task IDs governing protected actions and outputs",
+      "items": {
+        "type": "string"
+      },
+      "title": "Required Approvals",
+      "type": "array"
+    },
+    "requirements": {
+      "$ref": "#/$defs/RequirementsBreakdown",
+      "description": "Structured extracted requirements"
+    },
+    "tasks": {
+      "description": "Ordered executable task decomposition",
+      "items": {
+        "$ref": "#/$defs/TaskDecompositionItem"
+      },
+      "title": "Tasks",
+      "type": "array"
+    },
+    "steps": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/TaskDecompositionItem"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Member 3 compatible step list synced with tasks",
+      "title": "Steps"
+    },
+    "execution_plan": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/TaskDecompositionItem"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Alias for tasks for Member 3 / Member 5 execution plan format",
+      "title": "Execution Plan"
+    },
+    "connections": {
+      "description": "Explicit directed connections with source/target handles",
+      "items": {
+        "$ref": "#/$defs/WorkflowConnectionSpec"
+      },
+      "title": "Connections",
+      "type": "array"
+    },
+    "required_components": {
+      "description": "Deduplicated list of required canonical components",
+      "items": {
+        "type": "string"
+      },
+      "title": "Required Components",
+      "type": "array"
+    },
+    "components": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Alias for required_components",
+      "title": "Components"
+    },
+    "clarification_questions": {
+      "description": "Questions to ask user if requirements are incomplete or contradictory",
+      "items": {
+        "$ref": "#/$defs/ClarificationQuestion"
+      },
+      "title": "Clarification Questions",
+      "type": "array"
+    },
+    "acceptance_criteria": {
+      "description": "Testable, typed acceptance criteria for Member 5 & Member 6",
+      "items": {
+        "$ref": "#/$defs/AcceptanceCriterion"
+      },
+      "title": "Acceptance Criteria",
+      "type": "array"
+    },
+    "edge_cases": {
+      "description": "Identified edge cases and invalid-input handling scenarios",
+      "items": {
+        "$ref": "#/$defs/EdgeCaseScenario"
+      },
+      "title": "Edge Cases",
+      "type": "array"
+    },
+    "test_scenarios": {
+      "description": "Generated test scenarios for Member 5 automated testing module",
+      "items": {
+        "$ref": "#/$defs/TestScenario"
+      },
+      "title": "Test Scenarios",
+      "type": "array"
+    },
+    "assumptions": {
+      "description": "Technical and operational assumptions made during architecture synthesis",
+      "items": {
+        "type": "string"
+      },
+      "title": "Assumptions",
+      "type": "array"
+    },
+    "confidence_score": {
+      "default": 1.0,
+      "description": "Confidence score in the requirement analysis and plan completeness",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Confidence Score",
+      "type": "number"
+    },
+    "architecture_summary": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Short technical architecture summary of the designed agent workflow",
+      "title": "Architecture Summary"
+    },
+    "ai_provider": {
+      "default": "deterministic_engine",
+      "description": "Transparent indicator of whether Gemini API or deterministic fallback generated the analysis",
+      "enum": [
+        "google-gemini",
+        "deterministic_engine",
+        "mock"
+      ],
+      "title": "Ai Provider",
+      "type": "string"
+    },
+    "provider": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Synced alias for ai_provider",
+      "title": "Provider"
+    },
+    "model_used": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Name of the Gemini model used or None if fallback",
+      "title": "Model Used"
+    },
+    "model": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Synced alias for model_used",
+      "title": "Model"
+    },
+    "source_mode": {
+      "default": "deterministic_fallback",
+      "description": "Explicit provenance mode distinguishing live Gemini, mocked provider, and deterministic fallback",
+      "enum": [
+        "live_gemini",
+        "mocked_provider",
+        "deterministic_fallback"
+      ],
+      "title": "Source Mode",
+      "type": "string"
+    },
+    "provider_outcome": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": "deterministic_fallback",
+      "description": "Bounded provider transport outcome classification",
+      "title": "Provider Outcome"
+    },
+    "transport_timeout": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Configured transport timeout seconds",
+      "title": "Transport Timeout"
+    }
+  },
+  "required": [
+    "project_objective"
+  ],
+  "title": "ExecutionPlanResponse",
+  "type": "object"
+}

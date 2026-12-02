@@ -1,0 +1,40 @@
+{
+  "description": "Request to bind an immutable baseline to a saved workflow revision (M1/M3).",
+  "properties": {
+    "baseline_id": {
+      "minLength": 3,
+      "title": "Baseline Id",
+      "type": "string"
+    },
+    "workflow_id": {
+      "minLength": 1,
+      "title": "Workflow Id",
+      "type": "string"
+    },
+    "revision_id": {
+      "minLength": 1,
+      "title": "Revision Id",
+      "type": "string"
+    },
+    "baseline_digest": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Expected canonical digest to verify freshness",
+      "title": "Baseline Digest"
+    }
+  },
+  "required": [
+    "baseline_id",
+    "workflow_id",
+    "revision_id"
+  ],
+  "title": "BaselineBindRequest",
+  "type": "object"
+}

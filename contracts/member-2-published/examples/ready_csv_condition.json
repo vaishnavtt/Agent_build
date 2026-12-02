@@ -1,0 +1,1018 @@
+{
+  "schema_version": "1.1.0",
+  "contract_version": "1.1.0",
+  "plan_id": "plan-6ae862dd6694",
+  "baseline_id": "bl-21d9996ede5c6749",
+  "baseline_digest": "21d9996ede5c6749305888cb4f9adeea5f03f778f0352ceba730740f4ff9dc31",
+  "name": "Filter uploaded CSV rows where value > 120 and return the results.",
+  "description": "Execution plan for 'Filter uploaded CSV rows where value > 120 and return the results.' with 5 ordered steps utilizing canonical components: Input, LLM, Document Reader, Condition, Output.",
+  "goal": "Filter uploaded CSV rows where value > 120 and return the results.",
+  "version": "1.0.0",
+  "project_objective": "Filter uploaded CSV rows where value > 120 and return the results.",
+  "original_text": "Filter uploaded CSV rows where value > 120 and return the results.",
+  "source_text_digest": "e3ee2e67c28f1e995823fc6859298b867ec714be197b6ef379757f6a9e281178",
+  "clarification_fingerprint": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+  "clarification_answers": {},
+  "status": "ready",
+  "plan_state": "ready",
+  "is_valid": true,
+  "validation_errors": [],
+  "corrective_actions": [],
+  "issues": [],
+  "contradictions": [],
+  "unsupported_capabilities": [],
+  "required_approvals": [],
+  "requirements": {
+    "functional": [
+      "Ingest and validate source input: CSV data file / tabular rows",
+      "Execute core processing pipeline for: Ingest CSV data file / tabular rows, Extract structured text, tables, and fields from uploaded file",
+      "Generate deliverable in 'markdown' format: Filtered CSV rows where value greater_than 120",
+      "Evaluate branch condition: value greater_than 120"
+    ],
+    "non_functional": [
+      "Execution respects exact topological dependencies and DAG order",
+      "Strict adherence to M3 canonical components and M4 registered tools",
+      "Immutable original requirement baseline preserved across clarification turns"
+    ],
+    "inputs": [
+      "CSV data file / tabular rows"
+    ],
+    "processing": [
+      "Ingest CSV data file / tabular rows",
+      "Extract structured text, tables, and fields from uploaded file",
+      "Process content with AI reasoning adhering to user constraints",
+      "Evaluate filter/restriction rule: value greater_than 120",
+      "Emit output in 'markdown' format"
+    ],
+    "outputs": [
+      "Filtered CSV rows where value greater_than 120"
+    ],
+    "expected_outputs": [
+      "Filtered CSV rows where value greater_than 120"
+    ],
+    "tools": [],
+    "constraints": [
+      "Output format MUST be 'markdown'",
+      "Enforce rule: value greater_than 120"
+    ],
+    "requirement_records": [
+      {
+        "requirement_id": "REQ-01",
+        "category": "input",
+        "description": "Ingest and validate source input: CSV data file / tabular rows",
+        "fields": [],
+        "target_field": null,
+        "operator": null,
+        "threshold_value": null,
+        "required": true
+      },
+      {
+        "requirement_id": "REQ-02",
+        "category": "processing",
+        "description": "Execute core processing pipeline for: Ingest CSV data file / tabular rows, Extract structured text, tables, and fields from uploaded file",
+        "fields": [],
+        "target_field": null,
+        "operator": null,
+        "threshold_value": null,
+        "required": true
+      },
+      {
+        "requirement_id": "REQ-03",
+        "category": "output",
+        "description": "Generate deliverable in 'markdown' format: Filtered CSV rows where value greater_than 120",
+        "fields": [],
+        "target_field": "outputFormat",
+        "operator": "equals",
+        "threshold_value": "markdown",
+        "required": true
+      },
+      {
+        "requirement_id": "REQ-04",
+        "category": "threshold",
+        "description": "Evaluate branch condition: value greater_than 120",
+        "fields": [],
+        "target_field": "value",
+        "operator": "greater_than",
+        "threshold_value": 120,
+        "required": true
+      }
+    ],
+    "typed_constraints": [
+      {
+        "constraint_id": "CON-01",
+        "constraint_type": "output_format",
+        "description": "Output format MUST strictly equal 'markdown'",
+        "target_field": "outputFormat",
+        "operator": "equals",
+        "value": "markdown",
+        "values": [],
+        "required": true
+      },
+      {
+        "constraint_id": "CON-02",
+        "constraint_type": "numeric_threshold",
+        "description": "Condition branch enforces value greater_than 120",
+        "target_field": "value",
+        "operator": "greater_than",
+        "value": 120,
+        "values": [],
+        "required": true
+      }
+    ]
+  },
+  "tasks": [
+    {
+      "task_id": "T1",
+      "id": "T1",
+      "step_id": "T1",
+      "task_name": "Upload Input Data",
+      "title": "Upload Input Data",
+      "description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "task_description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "component": "Input",
+      "component_type": "Input",
+      "required_component": "Input",
+      "input": "CSV data file / tabular rows",
+      "expected_output": "Validated raw input reference or text payload",
+      "inputs": [],
+      "outputs": [
+        "output"
+      ],
+      "dependencies": [],
+      "next_steps": [
+        "T2"
+      ],
+      "branch_conditions": null,
+      "execution_order": 1,
+      "component_config_hints": {
+        "inputType": "file_url",
+        "required": true
+      },
+      "config": {
+        "inputType": "file_url",
+        "required": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T2",
+      "id": "T2",
+      "step_id": "T2",
+      "task_name": "Extract Document Data",
+      "title": "Extract Document Data",
+      "description": "Parse structured text, tables, and fields from incoming .csv document.",
+      "task_description": "Parse structured text, tables, and fields from incoming .csv document.",
+      "component": "Document Reader",
+      "component_type": "Document Reader",
+      "required_component": "Document Reader",
+      "input": "Input reference from T1",
+      "expected_output": "Parsed document content and extracted fields",
+      "inputs": [
+        "filePath"
+      ],
+      "outputs": [
+        "content",
+        "metadata"
+      ],
+      "dependencies": [
+        "T1"
+      ],
+      "next_steps": [
+        "T3"
+      ],
+      "branch_conditions": null,
+      "execution_order": 2,
+      "component_config_hints": {
+        "supportedExtensions": [
+          ".csv"
+        ],
+        "chunkSize": 1000,
+        "chunkOverlap": 200,
+        "extractTables": true
+      },
+      "config": {
+        "supportedExtensions": [
+          ".csv"
+        ],
+        "chunkSize": 1000,
+        "chunkOverlap": 200,
+        "extractTables": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T3",
+      "id": "T3",
+      "step_id": "T3",
+      "task_name": "Analyze and Structure Data",
+      "title": "Analyze and Structure Data",
+      "description": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results..",
+      "task_description": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results..",
+      "component": "LLM",
+      "component_type": "LLM",
+      "required_component": "LLM",
+      "input": "Data from T2",
+      "expected_output": "Structured analysis payload",
+      "inputs": [
+        "prompt",
+        "context"
+      ],
+      "outputs": [
+        "response",
+        "tokens"
+      ],
+      "dependencies": [
+        "T2"
+      ],
+      "next_steps": [
+        "T4"
+      ],
+      "branch_conditions": null,
+      "execution_order": 3,
+      "component_config_hints": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results..",
+        "instructions": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results.."
+      },
+      "config": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results..",
+        "instructions": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results.."
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T4",
+      "id": "T4",
+      "step_id": "T4",
+      "task_name": "Filter value (greater_than 120)",
+      "title": "Filter value (greater_than 120)",
+      "description": "Evaluate condition: value greater_than 120.",
+      "task_description": "Evaluate condition: value greater_than 120.",
+      "component": "Condition",
+      "component_type": "Condition",
+      "required_component": "Condition",
+      "input": "Extracted value from T3",
+      "expected_output": "Boolean routing decision for value greater_than 120",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [
+        "true",
+        "false"
+      ],
+      "dependencies": [
+        "T3"
+      ],
+      "next_steps": [
+        "T5"
+      ],
+      "branch_conditions": {
+        "true": "T5",
+        "false": "T5"
+      },
+      "execution_order": 4,
+      "component_config_hints": {
+        "operator": "greater_than",
+        "leftOperand": "value",
+        "rightOperand": 120,
+        "true_target": "T5",
+        "false_target": "T5"
+      },
+      "config": {
+        "operator": "greater_than",
+        "leftOperand": "value",
+        "rightOperand": 120,
+        "true_target": "T5",
+        "false_target": "T5"
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T5",
+      "id": "T5",
+      "step_id": "T5",
+      "task_name": "Generate Final Output",
+      "title": "Generate Final Output",
+      "description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "task_description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "component": "Output",
+      "component_type": "Output",
+      "required_component": "Output",
+      "input": "Validated results from T4",
+      "expected_output": "Final markdown deliverable",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [],
+      "dependencies": [
+        "T4"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 5,
+      "component_config_hints": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "config": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "requirement_ids": []
+    }
+  ],
+  "steps": [
+    {
+      "task_id": "T1",
+      "id": "T1",
+      "step_id": "T1",
+      "task_name": "Upload Input Data",
+      "title": "Upload Input Data",
+      "description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "task_description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "component": "Input",
+      "component_type": "Input",
+      "required_component": "Input",
+      "input": "CSV data file / tabular rows",
+      "expected_output": "Validated raw input reference or text payload",
+      "inputs": [],
+      "outputs": [
+        "output"
+      ],
+      "dependencies": [],
+      "next_steps": [
+        "T2"
+      ],
+      "branch_conditions": null,
+      "execution_order": 1,
+      "component_config_hints": {
+        "inputType": "file_url",
+        "required": true
+      },
+      "config": {
+        "inputType": "file_url",
+        "required": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T2",
+      "id": "T2",
+      "step_id": "T2",
+      "task_name": "Extract Document Data",
+      "title": "Extract Document Data",
+      "description": "Parse structured text, tables, and fields from incoming .csv document.",
+      "task_description": "Parse structured text, tables, and fields from incoming .csv document.",
+      "component": "Document Reader",
+      "component_type": "Document Reader",
+      "required_component": "Document Reader",
+      "input": "Input reference from T1",
+      "expected_output": "Parsed document content and extracted fields",
+      "inputs": [
+        "filePath"
+      ],
+      "outputs": [
+        "content",
+        "metadata"
+      ],
+      "dependencies": [
+        "T1"
+      ],
+      "next_steps": [
+        "T3"
+      ],
+      "branch_conditions": null,
+      "execution_order": 2,
+      "component_config_hints": {
+        "supportedExtensions": [
+          ".csv"
+        ],
+        "chunkSize": 1000,
+        "chunkOverlap": 200,
+        "extractTables": true
+      },
+      "config": {
+        "supportedExtensions": [
+          ".csv"
+        ],
+        "chunkSize": 1000,
+        "chunkOverlap": 200,
+        "extractTables": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T3",
+      "id": "T3",
+      "step_id": "T3",
+      "task_name": "Analyze and Structure Data",
+      "title": "Analyze and Structure Data",
+      "description": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results..",
+      "task_description": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results..",
+      "component": "LLM",
+      "component_type": "LLM",
+      "required_component": "LLM",
+      "input": "Data from T2",
+      "expected_output": "Structured analysis payload",
+      "inputs": [
+        "prompt",
+        "context"
+      ],
+      "outputs": [
+        "response",
+        "tokens"
+      ],
+      "dependencies": [
+        "T2"
+      ],
+      "next_steps": [
+        "T4"
+      ],
+      "branch_conditions": null,
+      "execution_order": 3,
+      "component_config_hints": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results..",
+        "instructions": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results.."
+      },
+      "config": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results..",
+        "instructions": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results.."
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T4",
+      "id": "T4",
+      "step_id": "T4",
+      "task_name": "Filter value (greater_than 120)",
+      "title": "Filter value (greater_than 120)",
+      "description": "Evaluate condition: value greater_than 120.",
+      "task_description": "Evaluate condition: value greater_than 120.",
+      "component": "Condition",
+      "component_type": "Condition",
+      "required_component": "Condition",
+      "input": "Extracted value from T3",
+      "expected_output": "Boolean routing decision for value greater_than 120",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [
+        "true",
+        "false"
+      ],
+      "dependencies": [
+        "T3"
+      ],
+      "next_steps": [
+        "T5"
+      ],
+      "branch_conditions": {
+        "true": "T5",
+        "false": "T5"
+      },
+      "execution_order": 4,
+      "component_config_hints": {
+        "operator": "greater_than",
+        "leftOperand": "value",
+        "rightOperand": 120,
+        "true_target": "T5",
+        "false_target": "T5"
+      },
+      "config": {
+        "operator": "greater_than",
+        "leftOperand": "value",
+        "rightOperand": 120,
+        "true_target": "T5",
+        "false_target": "T5"
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T5",
+      "id": "T5",
+      "step_id": "T5",
+      "task_name": "Generate Final Output",
+      "title": "Generate Final Output",
+      "description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "task_description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "component": "Output",
+      "component_type": "Output",
+      "required_component": "Output",
+      "input": "Validated results from T4",
+      "expected_output": "Final markdown deliverable",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [],
+      "dependencies": [
+        "T4"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 5,
+      "component_config_hints": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "config": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "requirement_ids": []
+    }
+  ],
+  "execution_plan": [
+    {
+      "task_id": "T1",
+      "id": "T1",
+      "step_id": "T1",
+      "task_name": "Upload Input Data",
+      "title": "Upload Input Data",
+      "description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "task_description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "component": "Input",
+      "component_type": "Input",
+      "required_component": "Input",
+      "input": "CSV data file / tabular rows",
+      "expected_output": "Validated raw input reference or text payload",
+      "inputs": [],
+      "outputs": [
+        "output"
+      ],
+      "dependencies": [],
+      "next_steps": [
+        "T2"
+      ],
+      "branch_conditions": null,
+      "execution_order": 1,
+      "component_config_hints": {
+        "inputType": "file_url",
+        "required": true
+      },
+      "config": {
+        "inputType": "file_url",
+        "required": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T2",
+      "id": "T2",
+      "step_id": "T2",
+      "task_name": "Extract Document Data",
+      "title": "Extract Document Data",
+      "description": "Parse structured text, tables, and fields from incoming .csv document.",
+      "task_description": "Parse structured text, tables, and fields from incoming .csv document.",
+      "component": "Document Reader",
+      "component_type": "Document Reader",
+      "required_component": "Document Reader",
+      "input": "Input reference from T1",
+      "expected_output": "Parsed document content and extracted fields",
+      "inputs": [
+        "filePath"
+      ],
+      "outputs": [
+        "content",
+        "metadata"
+      ],
+      "dependencies": [
+        "T1"
+      ],
+      "next_steps": [
+        "T3"
+      ],
+      "branch_conditions": null,
+      "execution_order": 2,
+      "component_config_hints": {
+        "supportedExtensions": [
+          ".csv"
+        ],
+        "chunkSize": 1000,
+        "chunkOverlap": 200,
+        "extractTables": true
+      },
+      "config": {
+        "supportedExtensions": [
+          ".csv"
+        ],
+        "chunkSize": 1000,
+        "chunkOverlap": 200,
+        "extractTables": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T3",
+      "id": "T3",
+      "step_id": "T3",
+      "task_name": "Analyze and Structure Data",
+      "title": "Analyze and Structure Data",
+      "description": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results..",
+      "task_description": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results..",
+      "component": "LLM",
+      "component_type": "LLM",
+      "required_component": "LLM",
+      "input": "Data from T2",
+      "expected_output": "Structured analysis payload",
+      "inputs": [
+        "prompt",
+        "context"
+      ],
+      "outputs": [
+        "response",
+        "tokens"
+      ],
+      "dependencies": [
+        "T2"
+      ],
+      "next_steps": [
+        "T4"
+      ],
+      "branch_conditions": null,
+      "execution_order": 3,
+      "component_config_hints": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results..",
+        "instructions": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results.."
+      },
+      "config": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results..",
+        "instructions": "Process input for objective: Filter uploaded CSV rows where value > 120 and return the results.."
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T4",
+      "id": "T4",
+      "step_id": "T4",
+      "task_name": "Filter value (greater_than 120)",
+      "title": "Filter value (greater_than 120)",
+      "description": "Evaluate condition: value greater_than 120.",
+      "task_description": "Evaluate condition: value greater_than 120.",
+      "component": "Condition",
+      "component_type": "Condition",
+      "required_component": "Condition",
+      "input": "Extracted value from T3",
+      "expected_output": "Boolean routing decision for value greater_than 120",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [
+        "true",
+        "false"
+      ],
+      "dependencies": [
+        "T3"
+      ],
+      "next_steps": [
+        "T5"
+      ],
+      "branch_conditions": {
+        "true": "T5",
+        "false": "T5"
+      },
+      "execution_order": 4,
+      "component_config_hints": {
+        "operator": "greater_than",
+        "leftOperand": "value",
+        "rightOperand": 120,
+        "true_target": "T5",
+        "false_target": "T5"
+      },
+      "config": {
+        "operator": "greater_than",
+        "leftOperand": "value",
+        "rightOperand": 120,
+        "true_target": "T5",
+        "false_target": "T5"
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T5",
+      "id": "T5",
+      "step_id": "T5",
+      "task_name": "Generate Final Output",
+      "title": "Generate Final Output",
+      "description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "task_description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "component": "Output",
+      "component_type": "Output",
+      "required_component": "Output",
+      "input": "Validated results from T4",
+      "expected_output": "Final markdown deliverable",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [],
+      "dependencies": [
+        "T4"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 5,
+      "component_config_hints": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "config": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "requirement_ids": []
+    }
+  ],
+  "connections": [
+    {
+      "id": "conn_T1_T2",
+      "source": "T1",
+      "target": "T2",
+      "source_handle": "output",
+      "target_handle": "filePath",
+      "condition": null
+    },
+    {
+      "id": "conn_T2_T3",
+      "source": "T2",
+      "target": "T3",
+      "source_handle": "content",
+      "target_handle": "prompt",
+      "condition": null
+    },
+    {
+      "id": "conn_T3_T4",
+      "source": "T3",
+      "target": "T4",
+      "source_handle": "response",
+      "target_handle": "input",
+      "condition": null
+    },
+    {
+      "id": "conn_T4_T5_true",
+      "source": "T4",
+      "target": "T5",
+      "source_handle": "true",
+      "target_handle": "input",
+      "condition": "true"
+    }
+  ],
+  "required_components": [
+    "Input",
+    "LLM",
+    "Document Reader",
+    "Condition",
+    "Output"
+  ],
+  "components": [
+    "Input",
+    "LLM",
+    "Document Reader",
+    "Condition",
+    "Output"
+  ],
+  "clarification_questions": [],
+  "acceptance_criteria": [
+    {
+      "id": "AC1",
+      "criterion_id": "AC1",
+      "requirement_id": "REQ-01",
+      "criteria": "System must ingest and parse source document for 'Filter uploaded CSV rows where value > 120 and return the re'.",
+      "assertion": "System must ingest and parse source document for 'Filter uploaded CSV rows where value > 120 and return the re'.",
+      "description": "Document Reader parses incoming file without unhandled errors.",
+      "pass_condition": "Parsed text content is non-empty.",
+      "expected": {
+        "type": "string"
+      },
+      "sample_input": {
+        "filePath": "https://agentforge.ai/samples/input_document.pdf"
+      },
+      "expected_type": "string",
+      "required_fields": null,
+      "expected_value": null,
+      "operator": null,
+      "min_value": null,
+      "max_value": null,
+      "min_length": 1,
+      "max_length": null,
+      "expected_branch": null,
+      "expected_approval_state": null,
+      "example_type": "positive"
+    },
+    {
+      "id": "AC2",
+      "criterion_id": "AC2",
+      "requirement_id": "REQ-03",
+      "criteria": "System must produce final output strictly in 'markdown' format.",
+      "assertion": "Final output adheres to 'markdown' outputFormat.",
+      "description": "Validates Output node configuration format 'markdown'.",
+      "pass_condition": "Final deliverable generated cleanly as 'markdown'.",
+      "expected": {
+        "type": "string"
+      },
+      "sample_input": null,
+      "expected_type": "string",
+      "required_fields": null,
+      "expected_value": null,
+      "operator": null,
+      "min_value": null,
+      "max_value": null,
+      "min_length": 1,
+      "max_length": null,
+      "expected_branch": null,
+      "expected_approval_state": null,
+      "example_type": "positive"
+    },
+    {
+      "id": "AC3",
+      "criterion_id": "AC3",
+      "requirement_id": "REQ-04",
+      "criteria": "Condition branch must enforce 'value greater_than 120'.",
+      "assertion": "Route true when 'value greater_than 120', else route false.",
+      "description": "Deterministic boundary check for 'value' against threshold 120.",
+      "pass_condition": "Values satisfying value greater_than 120 route to 'true' branch.",
+      "expected": {
+        "operator": "greater_than",
+        "value": 120,
+        "min_value": 120.0,
+        "branch": "true"
+      },
+      "sample_input": {
+        "value": 121
+      },
+      "expected_type": null,
+      "required_fields": null,
+      "expected_value": 120,
+      "operator": "greater_than",
+      "min_value": 120.0,
+      "max_value": null,
+      "min_length": null,
+      "max_length": null,
+      "expected_branch": "true",
+      "expected_approval_state": null,
+      "example_type": "boundary"
+    }
+  ],
+  "edge_cases": [
+    {
+      "scenario_id": "EC1",
+      "description": "Missing or empty input payload",
+      "input_condition": "Empty object {} or blank input text submitted",
+      "expected_behavior": "Input component raises safe validation rejection error",
+      "expected_result": "SAFE_REJECTION with clear missing-input explanation",
+      "sample_input": {},
+      "expected_outcome": "SAFE_REJECTION",
+      "severity": "High"
+    },
+    {
+      "scenario_id": "EC2",
+      "description": "Threshold boundary check for value greater_than 120",
+      "input_condition": "value equals boundary 120 or below-threshold 119",
+      "expected_behavior": "Condition evaluates strict 'greater_than' rule deterministically without drift",
+      "expected_result": "Exact boundary handled per greater_than semantics; non-matching excluded",
+      "sample_input": {
+        "value": 119
+      },
+      "expected_outcome": "SAFE_REJECTION",
+      "severity": "High"
+    },
+    {
+      "scenario_id": "EC3",
+      "description": "Corrupt, 0-byte, or password-protected uploaded document",
+      "input_condition": "Unreadable PDF/DOCX/CSV or 0-byte file submitted to Document Reader",
+      "expected_behavior": "Document Reader catches parse error and raises safe rejection",
+      "expected_result": "SAFE_REJECTION with clear document parsing notice",
+      "sample_input": null,
+      "expected_outcome": null,
+      "severity": "High"
+    },
+    {
+      "scenario_id": "EC4",
+      "description": "Upstream LLM provider timeout or rate limit",
+      "input_condition": "Gemini returns HTTP 429 rate limit or request exceeds timeout budget",
+      "expected_behavior": "Bounded retry within limit; deterministic fallback without spoofing Gemini",
+      "expected_result": "Degraded or deterministic fallback status recorded cleanly",
+      "sample_input": null,
+      "expected_outcome": null,
+      "severity": "Medium"
+    }
+  ],
+  "test_scenarios": [
+    {
+      "test_id": "TS1",
+      "requirement_id": "AC1",
+      "test_description": "Verify safe rejection of empty or missing required input",
+      "test_input": {},
+      "expected_output": "Validation error indicating missing required input",
+      "expected_status": "FAILURE",
+      "expected_outcome": "SAFE_REJECTION",
+      "pass_fail_condition": "Execution safely rejects empty input without crashing",
+      "scenario_type": "negative",
+      "assert_exact_output": null
+    },
+    {
+      "test_id": "TS2",
+      "requirement_id": "AC2",
+      "test_description": "Verify nominal output generation in 'markdown' format",
+      "test_input": {
+        "text": "Sample valid input payload"
+      },
+      "expected_output": "Valid markdown deliverable",
+      "expected_status": "SUCCESS",
+      "expected_outcome": "SUCCESS",
+      "pass_fail_condition": "Output generated successfully in 'markdown' format",
+      "scenario_type": "positive",
+      "assert_exact_output": null
+    },
+    {
+      "test_id": "TS3",
+      "requirement_id": "AC3",
+      "test_description": "Verify 'value=121' satisfies 'value greater_than 120' (included/true)",
+      "test_input": {
+        "value": 121
+      },
+      "expected_output": {
+        "included": true,
+        "branch": "true",
+        "value": 121
+      },
+      "expected_status": "SUCCESS",
+      "expected_outcome": "SUCCESS",
+      "pass_fail_condition": "Condition routes value=121 to true branch",
+      "scenario_type": "positive",
+      "assert_exact_output": null
+    },
+    {
+      "test_id": "TS4",
+      "requirement_id": "AC3",
+      "test_description": "Verify exact boundary 'value=120' is excluded under strict 'greater_than 120'",
+      "test_input": {
+        "value": 120
+      },
+      "expected_output": {
+        "included": false,
+        "branch": "false",
+        "value": 120
+      },
+      "expected_status": "FAILURE",
+      "expected_outcome": "SAFE_REJECTION",
+      "pass_fail_condition": "Strict boundary value=120 is excluded (false branch)",
+      "scenario_type": "edge_case",
+      "assert_exact_output": null
+    },
+    {
+      "test_id": "TS5",
+      "requirement_id": "AC3",
+      "test_description": "Verify 'value=119' fails constraint 'value greater_than 120' (excluded/rejected)",
+      "test_input": {
+        "value": 119
+      },
+      "expected_output": {
+        "included": false,
+        "branch": "false",
+        "value": 119
+      },
+      "expected_status": "FAILURE",
+      "expected_outcome": "SAFE_REJECTION",
+      "pass_fail_condition": "Value value=119 is rejected / routed to false branch",
+      "scenario_type": "negative",
+      "assert_exact_output": null
+    }
+  ],
+  "assumptions": [
+    "Original natural-language request remains immutable across clarification turns.",
+    "All workflow components adhere strictly to the 7 canonical M3 definitions.",
+    "All external Tool components use capabilities registered in Member 4's tool registry.",
+    "Automated verification is driven by Member 5 using typed criteria and scenarios."
+  ],
+  "confidence_score": 0.95,
+  "architecture_summary": "Execution plan for 'Filter uploaded CSV rows where value > 120 and return the results.' with 5 ordered steps utilizing canonical components: Input, LLM, Document Reader, Condition, Output.",
+  "ai_provider": "deterministic_engine",
+  "provider": "deterministic_engine",
+  "model_used": null,
+  "model": null,
+  "source_mode": "deterministic_fallback",
+  "provider_outcome": "missing_credentials",
+  "transport_timeout": 30
+}

@@ -1,0 +1,44 @@
+{
+  "description": "User input for AI requirement analysis.",
+  "properties": {
+    "description": {
+      "description": "User's natural-language agent description",
+      "minLength": 3,
+      "title": "Description",
+      "type": "string"
+    },
+    "clarification_answers": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Key-value mapping of clarification question IDs to user answers",
+      "title": "Clarification Answers"
+    },
+    "context": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional additional context, capability catalog overrides, or user preferences",
+      "title": "Context"
+    }
+  },
+  "required": [
+    "description"
+  ],
+  "title": "AnalysisRequest",
+  "type": "object"
+}

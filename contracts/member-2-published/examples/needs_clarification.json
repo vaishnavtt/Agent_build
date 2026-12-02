@@ -1,0 +1,417 @@
+{
+  "schema_version": "1.1.0",
+  "contract_version": "1.1.0",
+  "plan_id": "plan-189372ad418b",
+  "baseline_id": "bl-189372ad418b4d12",
+  "baseline_digest": "189372ad418b4d125980d0f21dc2856aabedd29dcc1c5d3476a567aeafdb04bd",
+  "name": "Make a bot",
+  "description": "Make a bot",
+  "goal": "Make a bot",
+  "version": "1.0.0",
+  "project_objective": "Make a bot",
+  "original_text": "Make a bot",
+  "source_text_digest": "c4558aa7fc05a6d80fd06f4632119da51cff424707878587f25d35e25203d4f5",
+  "clarification_fingerprint": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+  "clarification_answers": {},
+  "status": "needs_clarification",
+  "plan_state": "needs_clarification",
+  "is_valid": false,
+  "validation_errors": [],
+  "corrective_actions": [
+    "What is the primary input source or document type (e.g., pasted text, uploaded PDF/CSV, API payload)?",
+    "What is the desired final output format (e.g., structured JSON with specific keys, markdown summary, or filtered CSV)?"
+  ],
+  "issues": [],
+  "contradictions": [],
+  "unsupported_capabilities": [],
+  "required_approvals": [],
+  "requirements": {
+    "functional": [],
+    "non_functional": [
+      "Strict adherence to canonical workflow components"
+    ],
+    "inputs": [],
+    "processing": [
+      "Awaiting clarification to determine processing requirements"
+    ],
+    "outputs": [],
+    "expected_outputs": [],
+    "tools": [],
+    "constraints": [
+      "Requirements pending user clarification"
+    ],
+    "requirement_records": [],
+    "typed_constraints": []
+  },
+  "tasks": [
+    {
+      "task_id": "T1",
+      "id": "T1",
+      "step_id": "T1",
+      "task_name": "Upload Input Data",
+      "title": "Upload Input Data",
+      "description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "task_description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "component": "Input",
+      "component_type": "Input",
+      "required_component": "Input",
+      "input": "",
+      "expected_output": "Validated raw input reference or text payload",
+      "inputs": [],
+      "outputs": [
+        "output"
+      ],
+      "dependencies": [],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 1,
+      "component_config_hints": {
+        "inputType": "text",
+        "required": true
+      },
+      "config": {
+        "inputType": "text",
+        "required": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T2",
+      "id": "T2",
+      "step_id": "T2",
+      "task_name": "Analyze and Structure Data",
+      "title": "Analyze and Structure Data",
+      "description": "Process input for objective: Make a bot.",
+      "task_description": "Process input for objective: Make a bot.",
+      "component": "LLM",
+      "component_type": "LLM",
+      "required_component": "LLM",
+      "input": "Data from T1",
+      "expected_output": "Structured analysis payload",
+      "inputs": [
+        "prompt",
+        "context"
+      ],
+      "outputs": [
+        "response",
+        "tokens"
+      ],
+      "dependencies": [
+        "T1"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 2,
+      "component_config_hints": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Make a bot.",
+        "instructions": "Process input for objective: Make a bot."
+      },
+      "config": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Make a bot.",
+        "instructions": "Process input for objective: Make a bot."
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T3",
+      "id": "T3",
+      "step_id": "T3",
+      "task_name": "Generate Final Output",
+      "title": "Generate Final Output",
+      "description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "task_description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "component": "Output",
+      "component_type": "Output",
+      "required_component": "Output",
+      "input": "Validated results from T2",
+      "expected_output": "Final markdown deliverable",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [],
+      "dependencies": [
+        "T2"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 3,
+      "component_config_hints": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "config": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "requirement_ids": []
+    }
+  ],
+  "steps": [
+    {
+      "task_id": "T1",
+      "id": "T1",
+      "step_id": "T1",
+      "task_name": "Upload Input Data",
+      "title": "Upload Input Data",
+      "description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "task_description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "component": "Input",
+      "component_type": "Input",
+      "required_component": "Input",
+      "input": "",
+      "expected_output": "Validated raw input reference or text payload",
+      "inputs": [],
+      "outputs": [
+        "output"
+      ],
+      "dependencies": [],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 1,
+      "component_config_hints": {
+        "inputType": "text",
+        "required": true
+      },
+      "config": {
+        "inputType": "text",
+        "required": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T2",
+      "id": "T2",
+      "step_id": "T2",
+      "task_name": "Analyze and Structure Data",
+      "title": "Analyze and Structure Data",
+      "description": "Process input for objective: Make a bot.",
+      "task_description": "Process input for objective: Make a bot.",
+      "component": "LLM",
+      "component_type": "LLM",
+      "required_component": "LLM",
+      "input": "Data from T1",
+      "expected_output": "Structured analysis payload",
+      "inputs": [
+        "prompt",
+        "context"
+      ],
+      "outputs": [
+        "response",
+        "tokens"
+      ],
+      "dependencies": [
+        "T1"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 2,
+      "component_config_hints": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Make a bot.",
+        "instructions": "Process input for objective: Make a bot."
+      },
+      "config": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Make a bot.",
+        "instructions": "Process input for objective: Make a bot."
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T3",
+      "id": "T3",
+      "step_id": "T3",
+      "task_name": "Generate Final Output",
+      "title": "Generate Final Output",
+      "description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "task_description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "component": "Output",
+      "component_type": "Output",
+      "required_component": "Output",
+      "input": "Validated results from T2",
+      "expected_output": "Final markdown deliverable",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [],
+      "dependencies": [
+        "T2"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 3,
+      "component_config_hints": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "config": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "requirement_ids": []
+    }
+  ],
+  "execution_plan": [
+    {
+      "task_id": "T1",
+      "id": "T1",
+      "step_id": "T1",
+      "task_name": "Upload Input Data",
+      "title": "Upload Input Data",
+      "description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "task_description": "Ingest user-provided source files, pasted text, or structured parameters.",
+      "component": "Input",
+      "component_type": "Input",
+      "required_component": "Input",
+      "input": "",
+      "expected_output": "Validated raw input reference or text payload",
+      "inputs": [],
+      "outputs": [
+        "output"
+      ],
+      "dependencies": [],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 1,
+      "component_config_hints": {
+        "inputType": "text",
+        "required": true
+      },
+      "config": {
+        "inputType": "text",
+        "required": true
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T2",
+      "id": "T2",
+      "step_id": "T2",
+      "task_name": "Analyze and Structure Data",
+      "title": "Analyze and Structure Data",
+      "description": "Process input for objective: Make a bot.",
+      "task_description": "Process input for objective: Make a bot.",
+      "component": "LLM",
+      "component_type": "LLM",
+      "required_component": "LLM",
+      "input": "Data from T1",
+      "expected_output": "Structured analysis payload",
+      "inputs": [
+        "prompt",
+        "context"
+      ],
+      "outputs": [
+        "response",
+        "tokens"
+      ],
+      "dependencies": [
+        "T1"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 2,
+      "component_config_hints": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Make a bot.",
+        "instructions": "Process input for objective: Make a bot."
+      },
+      "config": {
+        "model": "gemini-1.5-pro",
+        "temperature": 0.3,
+        "maxOutputTokens": 2048,
+        "responseFormat": "text",
+        "systemPrompt": "Process input for objective: Make a bot.",
+        "instructions": "Process input for objective: Make a bot."
+      },
+      "requirement_ids": []
+    },
+    {
+      "task_id": "T3",
+      "id": "T3",
+      "step_id": "T3",
+      "task_name": "Generate Final Output",
+      "title": "Generate Final Output",
+      "description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "task_description": "Format and emit final deliverable strictly in 'markdown' format.",
+      "component": "Output",
+      "component_type": "Output",
+      "required_component": "Output",
+      "input": "Validated results from T2",
+      "expected_output": "Final markdown deliverable",
+      "inputs": [
+        "input"
+      ],
+      "outputs": [],
+      "dependencies": [
+        "T2"
+      ],
+      "next_steps": [],
+      "branch_conditions": null,
+      "execution_order": 3,
+      "component_config_hints": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "config": {
+        "outputFormat": "markdown",
+        "includeExecutionMetrics": true
+      },
+      "requirement_ids": []
+    }
+  ],
+  "connections": [],
+  "required_components": [
+    "Input",
+    "LLM",
+    "Output"
+  ],
+  "components": [
+    "Input",
+    "LLM",
+    "Output"
+  ],
+  "clarification_questions": [
+    {
+      "id": "Q1",
+      "question": "What is the primary input source or document type (e.g., pasted text, uploaded PDF/CSV, API payload)?",
+      "reason": "Clarification is needed to select appropriate document readers and input validation components without generating an unreliable plan.",
+      "category": "input_source"
+    },
+    {
+      "id": "Q2",
+      "question": "What is the desired final output format (e.g., structured JSON with specific keys, markdown summary, or filtered CSV)?",
+      "reason": "Clarification is needed to configure the terminal output sinks and formatting requirements.",
+      "category": "output_format"
+    }
+  ],
+  "acceptance_criteria": [],
+  "edge_cases": [],
+  "test_scenarios": [],
+  "assumptions": [],
+  "confidence_score": 0.55,
+  "architecture_summary": null,
+  "ai_provider": "deterministic_engine",
+  "provider": "deterministic_engine",
+  "model_used": null,
+  "model": null,
+  "source_mode": "deterministic_fallback",
+  "provider_outcome": "missing_credentials",
+  "transport_timeout": 30
+}
