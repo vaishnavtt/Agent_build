@@ -36,13 +36,20 @@ class WorkflowModifier:
         - All edges reference valid existing nodes
         - No self-loops
         """
-        node_ids = {n.id for n in workflow.nodes}
+        node_ids: set[str] = set()
         for n in workflow.nodes:
+            if n.id in node_ids:
+                raise ValueError(f"Duplicate node ID '{n.id}' detected in workflow.")
+            node_ids.add(n.id)
             if not self.library.is_supported(n.type):
                 raise ValueError(f"Unsupported component type '{n.type}' on node '{n.id}'.")
             self.library.validate_node_config(n.type, n.config or {})
 
+        edge_ids: set[str] = set()
         for e in workflow.edges:
+            if e.id in edge_ids:
+                raise ValueError(f"Duplicate edge ID '{e.id}' detected in workflow.")
+            edge_ids.add(e.id)
             if e.source not in node_ids:
                 raise ValueError(f"Invalid reference: Edge '{e.id}' references nonexistent source '{e.source}'.")
             if e.target not in node_ids:
@@ -297,7 +304,9 @@ class WorkflowModifier:
         """
         orig_version = workflow.version
         current = copy.deepcopy(workflow)
-        bump = patch.get("bump_version", "patch")
+        bump = patch.get("bump_version") or "patch"
+        if bump not in {"major", "minor", "patch"}:
+            raise ValueError(f"Invalid bump_version '{bump}'. Must be 'major', 'minor', or 'patch'.")
 
         for item in patch.get("update_configs", []):
             current = self.update_node_config(current, item["node_id"], item["config"], bump_version=bump)

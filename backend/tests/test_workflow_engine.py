@@ -34,6 +34,7 @@ from app.schemas.workflow import (
     WorkflowNodeSchema,
     WorkflowEdgeSchema,
     NodePosition,
+    WorkflowConfigurationSchema,
 )
 from app.services.workflow import (
     component_library,
@@ -256,25 +257,75 @@ def test_5_invalid_node_configuration():
 # ---------------------------------------------------------------------------
 
 def test_6_unsupported_node_types():
-    """Test 6: Validator detects unsupported/bogus node types."""
-    invalid_wf = WorkflowBase(
-        name="Unsupported Node Type Test",
+    """Test 6: Public rejection boundary rejects unsupported node types with controlled validation error."""
+    # 1. Construct a request containing an unsupported node type without failing prematurely during test setup
+    raw_invalid_workflow = {
+        "name": "Unsupported Node Type Test",
+        "nodes": [
+            {
+                "id": "node_quantum_ai",
+                "type": "Quantum AI Engine",  # unsupported type
+                "name": "Quantum Node",
+                "position": {"x": 100.0, "y": 100.0},
+                "config": {},
+                "inputHandles": [],
+                "outputHandles": [],
+            }
+        ],
+        "edges": [],
+    }
+
+    # 2a. Submit through validator public boundary
+    res = workflow_validator.validate(raw_invalid_workflow)
+    assert res.is_valid is False
+    unsupported_errs = [e for e in res.errors if "unsupported" in e.title.lower()]
+    assert len(unsupported_errs) == 1
+    assert unsupported_errs[0].node_id == "node_quantum_ai"
+    assert "Unsupported Component Type" in unsupported_errs[0].title
+    assert "Supported types" in unsupported_errs[0].description
+
+    # 2b. Submit through public REST API validation endpoint
+    response_validate = client.post("/api/v1/workflows/validate", json={"workflow": raw_invalid_workflow})
+    assert response_validate.status_code == 200
+    val_data = response_validate.json()
+    assert val_data["is_valid"] is False
+    assert any("unsupported" in err["title"].lower() for err in val_data["errors"])
+
+    # 2c. Submit through public REST API generation endpoint
+    gen_payload = {
+        "name": "Unsupported Generation Test",
+        "tasks": [
+            {
+                "task_id": "task_quantum",
+                "name": "Quantum Processing",
+                "task_type": "Quantum AI Engine",
+                "parameters": {},
+            }
+        ],
+    }
+    response_gen = client.post("/api/v1/workflows/generate", json=gen_payload)
+    # 3 & 4. Verify system rejects with controlled validation error (HTTP 422, not HTTP 500)
+    assert response_gen.status_code == 422
+    err_detail = response_gen.json().get("detail", "")
+    assert "Unsupported task/component type 'Quantum AI Engine'" in err_detail
+    assert "Supported types are" in err_detail
+
+    # 5. Verify direct WorkflowBase schema instance also validates cleanly without test setup crashes
+    invalid_wf_model = WorkflowBase(
+        name="Unsupported Node Model",
         nodes=[
             WorkflowNodeSchema(
                 id="node_quantum_ai",
-                type="Quantum AI Engine",  # type: ignore - unsupported
+                type="Quantum AI Engine",
                 name="Quantum Node",
-                position=NodePosition(x=100, y=100),
+                position=NodePosition(x=100.0, y=100.0),
                 config={},
             )
         ],
         edges=[],
     )
-    res = workflow_validator.validate(invalid_wf)
-    assert res.is_valid is False
-    unsupported_errs = [e for e in res.errors if "unsupported" in e.title.lower()]
-    assert len(unsupported_errs) == 1
-    assert unsupported_errs[0].node_id == "node_quantum_ai"
+    res_model = workflow_validator.validate(invalid_wf_model)
+    assert res_model.is_valid is False
 
 
 # ---------------------------------------------------------------------------
@@ -1217,3 +1268,390 @@ def test_member4_shared_fixtures_compatibility():
     assert "conditional_branching" in fixtures_data
     assert "branch_joins" in fixtures_data
     assert "human_approval" in fixtures_data
+
+
+# ---------------------------------------------------------------------------
+# Task 2 Regression Tests: Metadata & Configuration Preservation
+# ---------------------------------------------------------------------------
+
+def test_collect_metrics_round_trip_true_and_false():
+    """Task 2: Verify collectMetrics=True and collectMetrics=False survive generation, schema validation, and serialization."""
+    # 1. Test explicit collectMetrics=False with WorkflowConfigurationSchema
+    plan_false_model = ExecutionPlan(
+        name="Metrics False Model Plan",
+        configuration=WorkflowConfigurationSchema(
+            timeoutSeconds=150,
+            maxRetries=1,
+            autoRepairEnabled=False,
+            executionMode="langgraph",
+            collectMetrics=False,
+        ),
+        steps=[
+            ExecutionPlanStep(title="Input Step", component_type="Input"),
+            ExecutionPlanStep(title="Output Step", component_type="Output"),
+        ],
+    )
+    wf_false = workflow_generator.generate(plan_false_model)
+    assert wf_false.configuration.collectMetrics is False
+    assert wf_false.configuration.autoRepairEnabled is False
+    assert wf_false.configuration.timeoutSeconds == 150
+    assert wf_false.configuration.maxRetries == 1
+
+    # Round-trip through definition export/import
+    def_false = workflow_generator.to_workflow_definition(wf_false)
+    assert def_false["configuration"]["collectMetrics"] is False
+    assert def_false["configuration"]["autoRepairEnabled"] is False
+    imported_false = workflow_generator.from_workflow_definition(def_false)
+    assert imported_false.configuration.collectMetrics is False
+    assert imported_false.configuration.autoRepairEnabled is False
+
+    # 2. Test explicit collectMetrics=False with raw dict
+    plan_false_dict = {
+        "name": "Metrics False Dict Plan",
+        "configuration": {
+            "timeoutSeconds": 90,
+            "maxRetries": 3,
+            "autoRepairEnabled": True,
+            "executionMode": "langgraph",
+            "collectMetrics": False,
+        },
+        "tasks": [
+            {"task_id": "t1", "name": "Input Step", "task_type": "Input"},
+            {"task_id": "t2", "name": "Output Step", "task_type": "Output", "dependencies": ["t1"]},
+        ],
+    }
+    wf_false_dict = workflow_generator.generate(plan_false_dict)
+    assert wf_false_dict.configuration.collectMetrics is False
+    assert wf_false_dict.configuration.timeoutSeconds == 90
+    assert wf_false_dict.configuration.maxRetries == 3
+
+    # Test through public REST API generation endpoint
+    resp_false = client.post("/api/v1/workflows/generate", json=plan_false_dict)
+    assert resp_false.status_code == 201
+    assert resp_false.json()["configuration"]["collectMetrics"] is False
+
+    # 3. Test explicit collectMetrics=True
+    plan_true = {
+        "name": "Metrics True Plan",
+        "configuration": {"collectMetrics": True, "timeoutSeconds": 240},
+        "tasks": [
+            {"task_id": "t1", "name": "In", "task_type": "Input"},
+            {"task_id": "t2", "name": "Out", "task_type": "Output", "dependencies": ["t1"]},
+        ],
+    }
+    wf_true = workflow_generator.generate(plan_true)
+    assert wf_true.configuration.collectMetrics is True
+    assert wf_true.configuration.timeoutSeconds == 240
+
+    resp_true = client.post("/api/v1/workflows/generate", json=plan_true)
+    assert resp_true.status_code == 201
+    assert resp_true.json()["configuration"]["collectMetrics"] is True
+
+
+def test_invalid_node_configurations_rejected():
+    """Task 2: Verify missing required configuration and invalid values are rejected with controlled errors."""
+    # 1. LLM with empty model
+    wf_bad_llm = WorkflowBase(
+        name="Bad LLM Config",
+        nodes=[
+            WorkflowNodeSchema(
+                id="n_llm",
+                type="LLM",
+                name="LLM Node",
+                position=NodePosition(x=100.0, y=100.0),
+                config={"model": "   "},  # empty model
+            )
+        ],
+        edges=[],
+    )
+    res = workflow_validator.validate(wf_bad_llm)
+    assert res.is_valid is False
+    assert any("model name must not be empty" in e.description.lower() for e in res.errors)
+
+    # 2. LLM with temperature > 1.0
+    wf_bad_temp = WorkflowBase(
+        name="Bad Temperature Config",
+        nodes=[
+            WorkflowNodeSchema(
+                id="n_llm",
+                type="LLM",
+                name="LLM Node",
+                position=NodePosition(x=100.0, y=100.0),
+                config={"model": "gemini-1.5-pro", "temperature": 2.5},
+            )
+        ],
+        edges=[],
+    )
+    res_temp = workflow_validator.validate(wf_bad_temp)
+    assert res_temp.is_valid is False
+    assert any("less than or equal to 1" in e.description for e in res_temp.errors)
+
+    # 3. Document Reader with chunkSize < 50
+    wf_bad_chunk = WorkflowBase(
+        name="Bad Chunk Config",
+        nodes=[
+            WorkflowNodeSchema(
+                id="n_doc",
+                type="Document Reader",
+                name="Doc Reader",
+                position=NodePosition(x=100.0, y=100.0),
+                config={"chunkSize": 20},  # less than min 50
+            )
+        ],
+        edges=[],
+    )
+    res_chunk = workflow_validator.validate(wf_bad_chunk)
+    assert res_chunk.is_valid is False
+    assert any("greater than or equal to 50" in e.description for e in res_chunk.errors)
+
+    # 4. Document Reader with chunkOverlap >= chunkSize
+    wf_bad_overlap = WorkflowBase(
+        name="Bad Overlap Config",
+        nodes=[
+            WorkflowNodeSchema(
+                id="n_doc",
+                type="Document Reader",
+                name="Doc Reader",
+                position=NodePosition(x=100.0, y=100.0),
+                config={"chunkSize": 500, "chunkOverlap": 600},
+            )
+        ],
+        edges=[],
+    )
+    res_overlap = workflow_validator.validate(wf_bad_overlap)
+    assert res_overlap.is_valid is False
+    assert any("must be less than chunkSize" in e.description for e in res_overlap.errors)
+
+    # 5. Tool with empty toolName
+    wf_bad_tool = WorkflowBase(
+        name="Bad Tool Config",
+        nodes=[
+            WorkflowNodeSchema(
+                id="n_tool",
+                type="Tool",
+                name="Tool Node",
+                position=NodePosition(x=100.0, y=100.0),
+                config={"toolName": ""},
+            )
+        ],
+        edges=[],
+    )
+    res_tool = workflow_validator.validate(wf_bad_tool)
+    assert res_tool.is_valid is False
+    assert any("toolName must not be empty" in e.description for e in res_tool.errors)
+
+    # 6. Condition with empty leftOperand
+    wf_bad_cond = WorkflowBase(
+        name="Bad Condition Config",
+        nodes=[
+            WorkflowNodeSchema(
+                id="n_cond",
+                type="Condition",
+                name="Condition Node",
+                position=NodePosition(x=100.0, y=100.0),
+                config={"operator": "equals", "leftOperand": ""},
+            )
+        ],
+        edges=[],
+    )
+    res_cond = workflow_validator.validate(wf_bad_cond)
+    assert res_cond.is_valid is False
+    assert any("leftOperand (variable/path) must not be empty" in e.description for e in res_cond.errors)
+
+    # 7. Output with unsupported outputFormat
+    wf_bad_out = WorkflowBase(
+        name="Bad Output Config",
+        nodes=[
+            WorkflowNodeSchema(
+                id="n_out",
+                type="Output",
+                name="Output Node",
+                position=NodePosition(x=100.0, y=100.0),
+                config={"outputFormat": "unsupported_audio_format"},
+            )
+        ],
+        edges=[],
+    )
+    res_out = workflow_validator.validate(wf_bad_out)
+    assert res_out.is_valid is False
+    assert any("outputFormat" in e.description for e in res_out.errors)
+
+
+def test_invalid_condition_operators_rejected():
+    """Task 2: Verify incorrect condition operators are rejected through controlled errors."""
+    wf_invalid_op = WorkflowBase(
+        name="Invalid Op Test",
+        nodes=[
+            WorkflowNodeSchema(
+                id="n_cond",
+                type="Condition",
+                name="Check",
+                position=NodePosition(x=100.0, y=100.0),
+                config={"operator": "unsupported_comparison_operator_xyz", "leftOperand": "x", "rightOperand": "y"},
+            )
+        ],
+        edges=[],
+    )
+    res = workflow_validator.validate(wf_invalid_op)
+    assert res.is_valid is False
+    assert any("Unsupported condition operator" in e.description for e in res.errors)
+
+    # Submit via REST API generation endpoint
+    payload = {
+        "tasks": [
+            {
+                "task_id": "c1",
+                "name": "Check Step",
+                "task_type": "Condition",
+                "parameters": {"operator": "invalid_op_xyz", "leftOperand": "status"},
+            }
+        ]
+    }
+    resp = client.post("/api/v1/workflows/generate", json=payload)
+    assert resp.status_code == 422
+    assert "Unsupported condition operator" in resp.json()["detail"]
+
+
+def test_invalid_approval_configurations_rejected():
+    """Task 2: Verify invalid human approval configurations are rejected."""
+    # 1. timeoutMinutes <= 0
+    wf_zero_timeout = WorkflowBase(
+        name="Zero Timeout Approval",
+        nodes=[
+            WorkflowNodeSchema(
+                id="n_appr",
+                type="Human Approval",
+                name="Approval Gate",
+                position=NodePosition(x=100.0, y=100.0),
+                config={"timeoutMinutes": 0, "defaultAction": "reject"},
+            )
+        ],
+        edges=[],
+    )
+    res = workflow_validator.validate(wf_zero_timeout)
+    assert res.is_valid is False
+    assert any("greater than or equal to 1" in e.description for e in res.errors)
+
+    # 2. timeoutMinutes > 1440
+    wf_excess_timeout = WorkflowBase(
+        name="Excess Timeout Approval",
+        nodes=[
+            WorkflowNodeSchema(
+                id="n_appr",
+                type="Human Approval",
+                name="Approval Gate",
+                position=NodePosition(x=100.0, y=100.0),
+                config={"timeoutMinutes": 3000, "defaultAction": "reject"},
+            )
+        ],
+        edges=[],
+    )
+    res_excess = workflow_validator.validate(wf_excess_timeout)
+    assert res_excess.is_valid is False
+    assert any("less than or equal to 1440" in e.description for e in res_excess.errors)
+
+    # 3. Invalid defaultAction
+    wf_bad_action = WorkflowBase(
+        name="Bad Action Approval",
+        nodes=[
+            WorkflowNodeSchema(
+                id="n_appr",
+                type="Human Approval",
+                name="Approval Gate",
+                position=NodePosition(x=100.0, y=100.0),
+                config={"timeoutMinutes": 60, "defaultAction": "invalid_action_choice"},
+            )
+        ],
+        edges=[],
+    )
+    res_action = workflow_validator.validate(wf_bad_action)
+    assert res_action.is_valid is False
+    assert any("defaultAction" in e.description for e in res_action.errors)
+
+
+def test_invalid_handle_references_warning():
+    """Task 2: Verify edges referencing non-existent handles produce controlled warnings."""
+    wf_bad_handles = WorkflowBase(
+        name="Bad Handles Test",
+        nodes=[
+            WorkflowNodeSchema(
+                id="node_in",
+                type="Input",
+                name="Input Node",
+                position=NodePosition(x=100.0, y=100.0),
+                outputHandles=["output"],
+            ),
+            WorkflowNodeSchema(
+                id="node_out",
+                type="Output",
+                name="Output Node",
+                position=NodePosition(x=400.0, y=100.0),
+                inputHandles=["input"],
+            ),
+        ],
+        edges=[
+            WorkflowEdgeSchema(
+                id="e_bad_handle",
+                source="node_in",
+                target="node_out",
+                sourceHandle="nonexistent_out_handle",
+                targetHandle="nonexistent_in_handle",
+            )
+        ],
+    )
+    res = workflow_validator.validate(wf_bad_handles)
+    # Unknown handle produces non-blocking warnings while keeping structure valid
+    assert len(res.warnings) >= 2
+    warn_titles = [w.title for w in res.warnings]
+    assert "Unknown Source Handle" in warn_titles
+    assert "Unknown Target Handle" in warn_titles
+
+
+def test_condition_human_approval_and_dag_member4_compatibility():
+    """Task 2: Detailed structural compatibility check for Condition, Human Approval, and DAG workflows with Member 4."""
+    # 1. Condition workflow
+    wf_cond = create_conditional_branching_workflow()
+    cond_node = next(n for n in wf_cond.nodes if n.type == "Condition")
+    assert cond_node.outputHandles == ["true", "false"]
+    assert "operator" in cond_node.config
+    assert "leftOperand" in cond_node.config or "variable" in cond_node.config
+    # Verify edge conditions
+    cond_edges = [e for e in wf_cond.edges if e.source == cond_node.id]
+    assert len(cond_edges) == 2
+    true_edge = next(e for e in cond_edges if e.condition == "true")
+    false_edge = next(e for e in cond_edges if e.condition == "false")
+    assert true_edge.sourceHandle == "true"
+    assert false_edge.sourceHandle == "false"
+    assert true_edge.target != false_edge.target
+
+    # 2. Human approval workflow
+    wf_appr = create_human_approval_workflow()
+    appr_node = next(n for n in wf_appr.nodes if n.type == "Human Approval")
+    assert "payload" in appr_node.inputHandles
+    assert "approved" in appr_node.outputHandles
+    assert "rejected" in appr_node.outputHandles
+    assert "promptMessage" in appr_node.config or "prompt" in appr_node.config
+    assert appr_node.config.get("defaultAction") in ("reject", "escalate", "proceed")
+    # Verify outgoing continuation edge uses "approved" handle
+    outgoing_appr = [e for e in wf_appr.edges if e.source == appr_node.id]
+    assert len(outgoing_appr) == 1
+    assert outgoing_appr[0].sourceHandle == "approved"
+
+    # 3. DAG & branch join workflow
+    wf_dag = create_branch_joins_workflow()
+    assert len(wf_dag.nodes) == 6
+    # No duplicate edges
+    edge_ids = [e.id for e in wf_dag.edges]
+    assert len(edge_ids) == len(set(edge_ids))
+    # No unresolved node references
+    node_ids = {n.id for n in wf_dag.nodes}
+    for e in wf_dag.edges:
+        assert e.source in node_ids
+        assert e.target in node_ids
+    # Convergent join at node_llm_join
+    join_node = next(n for n in wf_dag.nodes if n.id == "node_llm_join")
+    incoming_join = [e for e in wf_dag.edges if e.target == join_node.id]
+    assert len(incoming_join) == 2
+    # Both upstream tools target the LLM context handle
+    for edge in incoming_join:
+        assert edge.targetHandle == "context"

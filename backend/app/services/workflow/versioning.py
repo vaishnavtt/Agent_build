@@ -295,10 +295,6 @@ class WorkflowHistory:
 
     def __init__(self):
         self._history: Dict[str, WorkflowBase] = {}
-        # Global singleton for this module
-        global workflow_history
-        workflow_history = self
-        self._history: Dict[str, WorkflowBase] = {}
 
     def save_version(self, workflow: WorkflowBase, allow_overwrite: bool = False) -> str:
         """

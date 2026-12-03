@@ -8,7 +8,7 @@ from typing import List, Dict, Any, Optional, Literal
 from fastapi import APIRouter, HTTPException, Depends, status
 from pydantic import BaseModel, Field
 
-from app.schemas.workflow import WorkflowBase, WorkflowCreate
+from app.schemas.workflow import WorkflowBase, WorkflowCreate, WorkflowConfigurationSchema
 try:
     from app.services.ai import agent_architect, ArchitectExecutionPlan
     HAS_MEMBER_2 = True
@@ -105,6 +105,9 @@ class WorkflowRollbackResponse(BaseModel):
 class ReactFlowPayload(BaseModel):
     name: Optional[str] = "Visual Studio Workflow"
     description: Optional[str] = None
+    version: Optional[str] = "1.0.0"
+    tags: Optional[List[str]] = Field(default_factory=list)
+    configuration: Optional[WorkflowConfigurationSchema] = None
     nodes: List[Dict[str, Any]]
     edges: List[Dict[str, Any]]
 

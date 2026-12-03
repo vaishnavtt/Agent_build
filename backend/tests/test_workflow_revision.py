@@ -185,12 +185,99 @@ def test_unrelated_nodes_and_edges_remain_intact():
     assert updated.edges == wf.edges
 
 def test_metadata_preserved_through_modification():
-    wf = create_simple_execution_workflow()
-    updated = workflow_modifier.update_node_config(
-        wf, wf.nodes[0].id, {"new": "val"}, bump_version="patch"
+    from app.schemas.workflow import WorkflowConfigurationSchema
+
+    def _configured_base():
+        wf = create_simple_execution_workflow()
+        wf.description = "Custom preserved description"
+        wf.tags = ["critical", "audit"]
+        wf.configuration = WorkflowConfigurationSchema(
+            timeoutSeconds=120,
+            maxRetries=3,
+            autoRepairEnabled=False,
+            executionMode="dag",
+            collectMetrics=False,
+        )
+        return wf
+
+    def _assert_metadata_preserved(before, after):
+        assert after.name == before.name
+        assert after.description == before.description
+        assert after.tags == before.tags
+        assert after.configuration == before.configuration
+
+    # 1. update_node_config
+    base_cfg = _configured_base()
+    updated_cfg = workflow_modifier.update_node_config(
+        base_cfg, base_cfg.nodes[0].id, {"required": False}, bump_version="patch"
     )
-    for attr in ["name", "description", "tags"]:
-        assert getattr(updated, attr) == getattr(wf, attr)
+    _assert_metadata_preserved(base_cfg, updated_cfg)
+
+    # 2. add_node
+    base_add = _configured_base()
+    added_node_wf = workflow_modifier.add_node(
+        base_add,
+        {
+            "id": "extra_out",
+            "type": "Output",
+            "name": "Extra Output",
+            "position": {"x": 600.0, "y": 150.0},
+            "config": {},
+            "inputHandles": ["input"],
+            "outputHandles": [],
+        },
+    )
+    _assert_metadata_preserved(base_add, added_node_wf)
+
+    # 3. remove_node
+    base_rem = _configured_base()
+    removed_node_wf = workflow_modifier.remove_node(base_rem, base_rem.nodes[0].id)
+    _assert_metadata_preserved(base_rem, removed_node_wf)
+
+    # 4. add_edge
+    base_add_e = _configured_base()
+    added_edge_wf = workflow_modifier.add_edge(
+        base_add_e,
+        {
+            "id": "edge_alt",
+            "source": base_add_e.nodes[0].id,
+            "target": base_add_e.nodes[1].id,
+            "sourceHandle": "output",
+            "targetHandle": "input",
+            "condition": "alt",
+        },
+    )
+    _assert_metadata_preserved(base_add_e, added_edge_wf)
+
+    # 5. remove_edge
+    base_rem_e = _configured_base()
+    removed_edge_wf = workflow_modifier.remove_edge(base_rem_e, base_rem_e.edges[0].id)
+    _assert_metadata_preserved(base_rem_e, removed_edge_wf)
+
+    # 6. apply_patch
+    base_patch_wf = _configured_base()
+    patched_wf, _ = workflow_modifier.apply_patch(
+        base_patch_wf,
+        {
+            "update_configs": [{"node_id": base_patch_wf.nodes[0].id, "config": {"required": False}}],
+            "bump_version": "minor",
+        },
+    )
+    _assert_metadata_preserved(base_patch_wf, patched_wf)
+
+    # 7. apply_repair
+    base_repair_wf = _configured_base()
+    repaired_wf = apply_repair(
+        _make_repair_patch(
+            base_repair_wf,
+            operations=["update_configs"],
+            config_fields={"Input": ["required", "placeholder"]},
+            update_configs=[{"node_id": base_repair_wf.nodes[0].id, "config": {"required": False}}],
+        ),
+        workflow_modifier,
+    )
+    _assert_metadata_preserved(base_repair_wf, repaired_wf)
+    assert repaired_wf.version != base_repair_wf.version
 
 # ---------------------------------------------------------------------------
 # Comparison tests
@@ -229,21 +316,101 @@ def test_compare_added_removed_and_modified_elements():
 # Repair tests
 # ---------------------------------------------------------------------------
 
+def _make_repair_patch(base_wf, operations, config_fields=None, **ops_payload):
+    """Build a policy-compliant repair patch local to revision tests."""
+    patch = {
+        "base_workflow": base_wf,
+        "approved_policy": {
+            "operations": operations,
+            "config_fields": config_fields or {},
+        },
+        "provenance": "unit-test",
+    }
+    patch.update(ops_payload)
+    return patch
+
+
 def test_allowed_repair_operations_are_accepted():
-    base = create_simple_execution_workflow()
-    # Prepare patches covering each allowed operation
-    patches = [
-        {"update_configs": [{"node_id": base.nodes[0].id, "config": {"required": False}}]},
-        {"add_nodes": [{"node": {"id": "extra", "type": "Input", "name": "Extra", "position": {"x": 0, "y": 0}, "config": {}, "inputHandles": [], "outputHandles": ["out"]}}]},
-        {"remove_nodes": [base.nodes[0].id]},
-        {"add_edges": [{"id": "new_edge", "source": base.nodes[1].id, "target": base.nodes[1].id, "sourceHandle": "input", "targetHandle": "output"}]},
-        {"remove_edges": [base.edges[0].id]},
-    ]
     modifier = workflow_modifier
-    for p in patches:
-        # Should not raise
-        wf = apply_repair(p, modifier)
-        assert isinstance(wf, type(base))
+
+    base_update = create_simple_execution_workflow()
+    wf_updated = apply_repair(
+        _make_repair_patch(
+            base_update,
+            operations=["update_configs"],
+            config_fields={"Input": ["required", "placeholder"]},
+            update_configs=[{"node_id": base_update.nodes[0].id, "config": {"required": False}}],
+        ),
+        modifier,
+    )
+    assert isinstance(wf_updated, type(base_update))
+    assert wf_updated.nodes[0].config["required"] is False
+
+    base_add_node = create_simple_execution_workflow()
+    wf_added_node = apply_repair(
+        _make_repair_patch(
+            base_add_node,
+            operations=["add_nodes"],
+            config_fields={"Output": ["outputFormat", "includeExecutionMetrics"]},
+            add_nodes=[
+                {
+                    "id": "extra",
+                    "type": "Output",
+                    "name": "Extra",
+                    "position": {"x": 500, "y": 150},
+                    "config": {},
+                    "inputHandles": ["input"],
+                    "outputHandles": [],
+                }
+            ],
+        ),
+        modifier,
+    )
+    assert any(n.id == "extra" for n in wf_added_node.nodes)
+
+    base_remove_node = create_simple_execution_workflow()
+    removed_id = base_remove_node.nodes[0].id
+    wf_removed_node = apply_repair(
+        _make_repair_patch(
+            base_remove_node,
+            operations=["remove_nodes"],
+            remove_nodes=[removed_id],
+        ),
+        modifier,
+    )
+    assert all(n.id != removed_id for n in wf_removed_node.nodes)
+
+    base_add_edge = create_simple_execution_workflow()
+    wf_added_edge = apply_repair(
+        _make_repair_patch(
+            base_add_edge,
+            operations=["add_edges"],
+            add_edges=[
+                {
+                    "id": "new_edge",
+                    "source": base_add_edge.nodes[0].id,
+                    "target": base_add_edge.nodes[1].id,
+                    "sourceHandle": "output",
+                    "targetHandle": "input",
+                    "condition": "alt",
+                }
+            ],
+        ),
+        modifier,
+    )
+    assert any(e.id == "new_edge" for e in wf_added_edge.edges)
+
+    base_remove_edge = create_simple_execution_workflow()
+    removed_edge_id = base_remove_edge.edges[0].id
+    wf_removed_edge = apply_repair(
+        _make_repair_patch(
+            base_remove_edge,
+            operations=["remove_edges"],
+            remove_edges=[removed_edge_id],
+        ),
+        modifier,
+    )
+    assert all(e.id != removed_edge_id for e in wf_removed_edge.edges)
 
 def test_unsupported_repair_operation_is_rejected():
     base = create_simple_execution_workflow()

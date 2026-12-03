@@ -430,16 +430,35 @@ class WorkflowGenerator:
     def to_react_flow(self, workflow: Union[WorkflowBase, Dict[str, Any]]) -> Dict[str, Any]:
         """
         Convert canonical Workflow into React Flow node and edge definitions
-        compatible with @xyflow/react canvas editor.
+        compatible with @xyflow/react canvas editor while preserving metadata/configuration.
         """
         if isinstance(workflow, dict):
             wf_nodes = workflow.get("nodes", [])
             wf_edges = workflow.get("edges", [])
             wf_name = workflow.get("name", "Workflow")
+            wf_description = workflow.get("description")
+            wf_version = workflow.get("version", "1.0.0")
+            wf_tags = list(workflow.get("tags", []) or [])
+            raw_config = workflow.get("configuration")
+            wf_config = (
+                raw_config.model_dump()
+                if isinstance(raw_config, BaseModel)
+                else dict(raw_config)
+                if isinstance(raw_config, dict)
+                else WorkflowConfigurationSchema().model_dump()
+            )
         else:
             wf_nodes = [n.model_dump() for n in workflow.nodes]
             wf_edges = [e.model_dump() for e in workflow.edges]
             wf_name = workflow.name
+            wf_description = workflow.description
+            wf_version = workflow.version
+            wf_tags = list(workflow.tags or [])
+            wf_config = (
+                workflow.configuration.model_dump()
+                if workflow.configuration is not None
+                else WorkflowConfigurationSchema().model_dump()
+            )
 
         rf_nodes = []
         for n in wf_nodes:
@@ -472,6 +491,10 @@ class WorkflowGenerator:
 
         return {
             "name": wf_name,
+            "description": wf_description,
+            "version": wf_version,
+            "tags": wf_tags,
+            "configuration": wf_config,
             "nodes": rf_nodes,
             "edges": rf_edges,
         }
@@ -496,13 +519,16 @@ class WorkflowGenerator:
             name_label = data.get("label") or n.get("name") or n.get("id")
             pos = n.get("position", {"x": 0.0, "y": 0.0})
 
+            raw_node_config = data.get("config")
+            node_config = {} if raw_node_config is None else raw_node_config
+
             nodes.append(
                 WorkflowNodeSchema(
                     id=n["id"],
                     type=comp_type,
                     name=name_label,
                     position=NodePosition(x=float(pos.get("x", 0.0)), y=float(pos.get("y", 0.0))),
-                    config=data.get("config", {}),
+                    config=node_config,
                     inputHandles=data.get("inputHandles", []),
                     outputHandles=data.get("outputHandles", []),
                 )
@@ -521,13 +547,31 @@ class WorkflowGenerator:
                 )
             )
 
-        wf_name = name or payload.get("name", "Visual Studio Workflow")
+        raw_config = payload.get("configuration")
+        if isinstance(raw_config, WorkflowConfigurationSchema):
+            wf_config = raw_config
+        elif isinstance(raw_config, dict):
+            wf_config = WorkflowConfigurationSchema(**raw_config)
+        else:
+            wf_config = WorkflowConfigurationSchema()
+
+        wf_name = name or payload.get("name") or "Visual Studio Workflow"
+        wf_description = (
+            description
+            if description is not None
+            else payload.get("description") or "Created in React Flow visual editor"
+        )
+        wf_version = payload.get("version") or "1.0.0"
+        wf_tags = list(payload.get("tags") or [])
+
         wf = WorkflowCreate(
             name=wf_name,
-            description=description or "Created in React Flow visual editor",
-            version="1.0.0",
+            description=wf_description,
+            version=wf_version,
+            configuration=wf_config,
             nodes=nodes,
             edges=edges,
+            tags=wf_tags,
         )
 
         from app.services.workflow.validator import workflow_validator
