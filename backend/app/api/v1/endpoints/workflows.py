@@ -6,6 +6,11 @@ from app.core.config import settings
 from app.database.session import get_db
 from app.services.workflow_service import WorkflowService
 from app.services.execution_service import ExecutionService, compute_workflow_revision_id
+from app.core.security import (
+    HostPrincipal,
+    get_current_principal,
+    authorize_workflow_owner,
+)
 from app.schemas.workflow import (
     WorkflowCreate,
     WorkflowRead,
@@ -14,36 +19,34 @@ from app.schemas.workflow import (
     WorkflowValidateResponse,
     WorkflowExecutionRead,
 )
-from app.schemas.execution import WorkflowExecuteRequest, ExecutionReportResponse
+from app.schemas.execution import WorkflowExecuteRequest, ExecutionReportResponse, ExecutionStatus
 from app.engine.runner import execution_engine
 from app.engine.types import ExecutionEngineError
 
 router = APIRouter(prefix="/workflows", tags=["Workflows"])
 
 
-def _resolve_actor(
-    x_user_id: Optional[str],
-    authorization: Optional[str],
-) -> Optional[str]:
-    actor = (x_user_id or "").strip()
-    if not actor and authorization and authorization.lower().startswith("bearer "):
-        actor = authorization[7:].strip()[:64]
-    if settings.ENVIRONMENT.lower() == "production" and not actor:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication is required in production.",
-        )
-    return actor or None
-
-
 @router.post("", response_model=WorkflowRead, status_code=status.HTTP_201_CREATED)
 def create_workflow(
     workflow_in: WorkflowCreate,
     db: Session = Depends(get_db),
+    principal: HostPrincipal = Depends(get_current_principal),
 ):
-    """Create and persist a new visual workflow graph."""
+    """Create and persist a new visual workflow graph.
+
+    M4-02: the creating principal is stamped into the workflow's
+    configuration.owner_id so ownership is explicit from creation. This is
+    an interim local owner mark until M1's owner_id column and migration
+    land on the composed host.
+    """
     service = WorkflowService(db)
-    return service.create_workflow(workflow_in)
+    created = service.create_workflow(workflow_in)
+    configuration = dict(created.configuration or {})
+    configuration.setdefault("owner_id", principal.principal_id)
+    created.configuration = configuration
+    db.commit()
+    db.refresh(created)
+    return created
 
 
 @router.get("", response_model=List[WorkflowRead])
@@ -185,11 +188,9 @@ async def execute_workflow(
     workflow_id: str,
     request: WorkflowExecuteRequest,
     db: Session = Depends(get_db),
-    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
-    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+    principal: HostPrincipal = Depends(get_current_principal),
 ):
     """Execute a persisted visual workflow graph by its ID using an immutable snapshot."""
-    actor = _resolve_actor(x_user_id, authorization)
     workflow_service = WorkflowService(db)
     exec_service = ExecutionService(db)
 
@@ -199,6 +200,7 @@ async def execute_workflow(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Workflow '{workflow_id}' does not exist.",
         )
+    authorize_workflow_owner(workflow, principal)
 
     workflow_dict = {
         "id": workflow.id,
@@ -208,6 +210,7 @@ async def execute_workflow(
         "edges": workflow.edges,
         "configuration": workflow.configuration,
     }
+    # M4-03: Use only the explicit server-issued revision_id; never substitute a graph hash.
     revision_id = compute_workflow_revision_id(workflow_dict)
 
     execution_id = str(uuid.uuid4())
@@ -215,10 +218,18 @@ async def execute_workflow(
         execution_id=execution_id,
         workflow_id=workflow.id,
         input_payload=request.inputs,
+        status=ExecutionStatus.PENDING,
         workflow_revision_id=revision_id,
         workflow_snapshot=workflow_dict,
-        owner_id=actor,
+        owner_id=principal.principal_id,
     )
+
+    # M4-06: Atomic claim to prevent duplicate execution side effects
+    if not exec_service.claim_execution_start(execution_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Execution '{execution_id}' start was already claimed (duplicate request).",
+        )
 
     try:
         report = await execution_engine.execute(

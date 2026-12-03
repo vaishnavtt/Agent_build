@@ -1,3 +1,4 @@
+import copy
 import io
 import os
 import pypdf
@@ -28,7 +29,7 @@ def _create_minimal_pdf(content: str = "AgentForge Candidate Resume: 5 years Pyt
 # 1. LIVE DOCUMENT UPLOAD PIPELINE TESTS
 # =============================================================================
 
-AUTH_HEADER = {"X-User-ID": "test-user-01"}
+AUTH_HEADER = {"Authorization": "Bearer user:test-user-01"}
 
 
 def test_document_upload_valid_pdf_and_retrieval():
@@ -142,8 +143,8 @@ def test_cost_calculation_gemini_20_flash():
 
 def test_cost_calculation_fallback_unknown_model():
     cost = calculate_estimated_cost_usd("unknown-experimental-model", 1_000_000, 0)
-    # Falls back to gemini-1.5-pro rates safely ($1.25)
-    assert cost == 1.25
+    # M4-23: Unknown model pricing must be represented as unavailable/null, not substituted with default rate
+    assert cost is None
 
 
 @pytest.mark.asyncio
@@ -342,9 +343,16 @@ async def test_member5_adapter_execution_result_contract():
 # =============================================================================
 
 def test_member6_failure_information_contract():
+    """M6 evidence contract, two parts (M4-19):
+
+    1. A failed run WITH an authoritative revision yields the M6-conformant
+       two-part projection (failure_information + diagnosis_context).
+    2. A failed run WITHOUT a revision is excluded (fail-closed, M4-27).
+    """
     fail_payload = {
         "workflow": {
             "id": "wf_m6_evidence",
+            "revision_id": "rev-m6-evidence-001",
             "nodes": [
                 {"id": "in1", "type": "Input", "config": {}},
                 {"id": "calc1", "type": "Tool", "config": {"toolName": "calculator"}},
@@ -357,29 +365,321 @@ def test_member6_failure_information_contract():
         },
         "inputs": {"in1": {"expression": "100 / 0"}},
     }
-    resp = client.post("/api/v1/executions/run", json=fail_payload)
+    resp = client.post("/api/v1/executions/run", json=fail_payload, headers=AUTH_HEADER)
+    assert resp.status_code == 200
     exec_id = resp.json()["execution_id"]
+
+    no_rev_payload = copy.deepcopy(fail_payload)
+    no_rev_payload["workflow"]["id"] = "wf_m6_evidence_norev"
+    no_rev_payload["workflow"].pop("revision_id")
+    no_rev_resp = client.post("/api/v1/executions/run", json=no_rev_payload, headers=AUTH_HEADER)
+    assert no_rev_resp.status_code == 200
+    no_rev_exec_id = no_rev_resp.json()["execution_id"]
 
     db = SessionLocal()
     try:
         evidence = Member4RepairIntegrationAdapter.get_failure_evidence(
             db=db,
             workflow_id="wf_m6_evidence",
-            workflow_revision_id="",
+            workflow_revision_id="rev-m6-evidence-001",
             execution_run_id=exec_id,
         )
         assert evidence is not None
-        # Verify required FailureInformation fields
-        assert evidence["workflow_id"] == "wf_m6_evidence"
-        assert evidence["execution_run_id"] == exec_id
-        assert evidence["status"] == "FAILED"
-        assert evidence["failed_node_id"] == "calc1"
-        assert "division by zero" in evidence["error_message"].lower()
+        fi, dc = evidence["failure_information"], evidence["diagnosis_context"]
+        assert fi["workflow_id"] == "wf_m6_evidence"
+        assert fi["workflow_revision_id"] == "rev-m6-evidence-001"
+        assert fi["execution_run_id"] == exec_id
+        assert fi["failed_node_id"] == "calc1"
+        assert "division by zero" in fi["error_message"].lower()
+        assert isinstance(fi["safe_diagnostic_evidence"], list)
+        assert fi["failed_test_ids"] == []
+        assert set(fi.keys()) == {
+            "workflow_id", "workflow_revision_id", "execution_run_id", "failed_node_id",
+            "error_code", "error_message", "safe_diagnostic_evidence", "failed_test_ids",
+        }
+        assert {n["node_id"] for n in dc["nodes"]} == {"in1", "calc1", "out1"}
+        assert dc["configuration_evidence"]["node_id"] == "calc1"
 
-        # Verify required DiagnosisContext fields
-        assert "nodes" in evidence
-        assert "edges" in evidence
-        assert len(evidence["nodes"]) == 3
-        assert len(evidence["edges"]) == 2
+        # Fail-closed: no authoritative revision → no evidence.
+        no_rev_evidence = Member4RepairIntegrationAdapter.get_failure_evidence(
+            db=db,
+            workflow_id="wf_m6_evidence_norev",
+            workflow_revision_id="",
+            execution_run_id=no_rev_exec_id,
+        )
+        assert no_rev_evidence is None, (
+            "M4-27/M4-19: failed runs without an authoritative revision_id must not "
+            "produce failure evidence (M6 RecoveryScope requires a non-null revision)."
+        )
     finally:
         db.close()
+
+
+# =============================================================================
+# 6. M4-09 DOCUMENT READER FORMAT / BOUNDS TESTS
+# =============================================================================
+
+def _build_text_pdf(page_texts: list) -> bytes:
+    """Builds a structurally valid single/multi-page PDF whose pages contain
+    real, extractable text.  Object offsets and the xref table are computed
+    correctly so pypdf can parse it (unlike a hand-concatenated byte soup)."""
+    num_pages = len(page_texts)
+    font_num = 3 + num_pages * 2
+    objs: Dict[int, bytes] = {}
+    page_nums = [3 + i * 2 for i in range(num_pages)]
+    kids = " ".join(f"{n} 0 R" for n in page_nums)
+    objs[1] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objs[2] = f"<< /Type /Pages /Kids [{kids}] /Count {num_pages} >>".encode()
+    for i, text in enumerate(page_texts):
+        pn = 3 + i * 2
+        cn = pn + 1
+        safe = text.replace("(", "\\(").replace(")", "\\)")
+        stream = f"BT /F1 12 Tf 72 720 Td ({safe}) Tj ET".encode("latin-1", "replace")
+        objs[cn] = (
+            b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n"
+            + stream + b"\nendstream"
+        )
+        objs[pn] = (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {cn} 0 R "
+            f"/Resources << /Font << /F1 {font_num} 0 R >> >> >>"
+        ).encode()
+    objs[font_num] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: Dict[int, int] = {}
+    for num in sorted(objs):
+        offsets[num] = len(out)
+        out += f"{num} 0 obj ".encode() + objs[num] + b"\nendobj\n"
+    xref_pos = len(out)
+    total = font_num
+    out += f"xref\n0 {total + 1}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for num in range(1, total + 1):
+        if num in offsets:
+            out += f"{offsets[num]:010d} 00000 n \n".encode()
+        else:
+            out += b"0000000000 65535 f \n"
+    out += f"trailer << /Size {total + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF".encode()
+    return bytes(out)
+
+
+_READER_WF_NODES = [
+    {"id": "n_in", "type": "Input", "config": {}},
+    {"id": "n_reader", "type": "Document Reader", "config": {}},
+    {"id": "n_out", "type": "Output", "config": {}},
+]
+_READER_WF_EDGES = [
+    {"id": "e1", "source": "n_in", "target": "n_reader"},
+    {"id": "e2", "source": "n_reader", "target": "n_out"},
+]
+
+
+def _upload_doc(filename: str, content: bytes, content_type: str) -> str:
+    resp = client.post(
+        "/api/v1/documents/upload",
+        files={"file": (filename, io.BytesIO(content), content_type)},
+        headers=AUTH_HEADER,
+    )
+    assert resp.status_code == 201, f"upload failed: {resp.text}"
+    return resp.json()["document_id"]
+
+
+@pytest.mark.asyncio
+async def test_document_reader_nonblank_pdf_extraction():
+    """M4-09: Document Reader must SUCCEED and return the actual text content
+    of a valid, non-blank PDF.  A FAILED status is NOT acceptable here."""
+    marker = "AgentForgeM4NineMarkerExtract"
+    pdf_bytes = _build_text_pdf([
+        f"{marker} on page one.",
+        "Second page content for pagination.",
+    ])
+    doc_id = _upload_doc("content_test.pdf", pdf_bytes, "application/pdf")
+
+    report = await execution_engine.execute(
+        {"id": "wf_nonblank_pdf_read", "nodes": _READER_WF_NODES, "edges": _READER_WF_EDGES},
+        {"n_in": {"document_id": doc_id}},
+    )
+    assert report.status == ExecutionStatus.SUCCESS, (
+        f"M4-09: valid non-blank PDF must extract successfully, got "
+        f"{report.status}: {report.error_message}"
+    )
+    output_text = str(report.result)
+    assert marker in output_text, (
+        f"M4-09: extracted text must contain the page-one marker. Got: {output_text[:300]}"
+    )
+    assert "Second page" in output_text, (
+        "M4-09: multi-page PDF must extract text from all pages"
+    )
+
+
+@pytest.mark.asyncio
+async def test_document_reader_malformed_pdf_fails():
+    """M4-09: A file starting with the PDF magic bytes but internally corrupted
+    must FAIL with a document error — it must never be processed as successful.
+    (pypdf may raise or return 0 pages; either path must produce FAILED.)"""
+    corrupted_pdf = b"%PDF-1.4\n" + b"\x00" * 50 + b"GARBAGE_CONTENT_NOT_VALID_PDF" * 10
+    doc_id = _upload_doc("corrupted.pdf", corrupted_pdf, "application/pdf")
+
+    report = await execution_engine.execute(
+        {"id": "wf_corrupted_pdf_read", "nodes": _READER_WF_NODES, "edges": _READER_WF_EDGES},
+        {"n_in": {"document_id": doc_id}},
+    )
+    assert report.status == ExecutionStatus.FAILED, (
+        f"M4-09: corrupted PDF must FAIL, got {report.status}. "
+        "Malformed documents must not pass as successfully processed."
+    )
+    assert report.error_message is not None
+    failed_logs = [l for l in report.node_logs if l.status == ExecutionStatus.FAILED]
+    assert failed_logs, "M4-09: a failed node log must be present for the reader"
+    assert failed_logs[0].node_id == "n_reader"
+
+
+@pytest.mark.asyncio
+async def test_document_reader_missing_document_fails():
+    """M4-09: a document_id that does not exist must fail with DOCUMENT_READ_ERROR,
+    not crash the engine."""
+    report = await execution_engine.execute(
+        {"id": "wf_missing_doc", "nodes": _READER_WF_NODES, "edges": _READER_WF_EDGES},
+        {"n_in": {"document_id": "doc_doesnotexist000"}},
+    )
+    assert report.status == ExecutionStatus.FAILED
+    failed_logs = [l for l in report.node_logs if l.status == ExecutionStatus.FAILED]
+    assert failed_logs and failed_logs[0].node_id == "n_reader"
+    assert report.error_message and "doc_doesnotexist000" in report.error_message
+
+
+def _write_allowed_root_file(name: str, content: str) -> str:
+    """Writes a text file into the engine's allowed document root (backend/uploads)
+    and returns its absolute path for use as a filePath input."""
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parents[1] / "uploads"
+    root.mkdir(exist_ok=True)
+    target = root / name
+    target.write_text(content, encoding="utf-8")
+    return str(target)
+
+
+@pytest.mark.asyncio
+async def test_document_reader_txt_extraction():
+    """M4-09: supported .txt format is read and returned as content."""
+    marker = "TXT_MARKER_af7d3"
+    path = _write_allowed_root_file("m4test_notes.txt", f"notes {marker} plain text")
+    report = await execution_engine.execute(
+        {"id": "wf_txt_read", "nodes": _READER_WF_NODES, "edges": _READER_WF_EDGES},
+        {"n_in": {"filePath": path}},
+    )
+    assert report.status == ExecutionStatus.SUCCESS, report.error_message
+    assert marker in str(report.result)
+
+
+@pytest.mark.asyncio
+async def test_document_reader_csv_extraction():
+    """M4-09: supported .csv format is read and returned as content."""
+    marker = "CSV_MARKER_9c21e"
+    path = _write_allowed_root_file("m4test_data.csv", f"col1,col2\n{marker},42\n")
+    report = await execution_engine.execute(
+        {"id": "wf_csv_read", "nodes": _READER_WF_NODES, "edges": _READER_WF_EDGES},
+        {"n_in": {"filePath": path}},
+    )
+    assert report.status == ExecutionStatus.SUCCESS, report.error_message
+    assert marker in str(report.result)
+
+
+@pytest.mark.asyncio
+async def test_document_reader_md_and_json_extraction():
+    """M4-09: supported .md and .json formats are read and returned as content."""
+    md_marker = "MD_MARKER_5b88"
+    md_path = _write_allowed_root_file("m4test_doc.md", f"# Title\n\n{md_marker} body")
+    r1 = await execution_engine.execute(
+        {"id": "wf_md_read", "nodes": _READER_WF_NODES, "edges": _READER_WF_EDGES},
+        {"n_in": {"filePath": md_path}},
+    )
+    assert r1.status == ExecutionStatus.SUCCESS, r1.error_message
+    assert md_marker in str(r1.result)
+
+    json_marker = "JSON_MARKER_3a4f"
+    json_path = _write_allowed_root_file("m4test_conf.json", f'{{"key": "{json_marker}"}}')
+    r2 = await execution_engine.execute(
+        {"id": "wf_json_read", "nodes": _READER_WF_NODES, "edges": _READER_WF_EDGES},
+        {"n_in": {"filePath": json_path}},
+    )
+    assert r2.status == ExecutionStatus.SUCCESS, r2.error_message
+    assert json_marker in str(r2.result)
+
+
+@pytest.mark.asyncio
+async def test_document_reader_page_bound_enforced():
+    """M4-09: maxPages config bounds the number of pages parsed.  A 2-page PDF
+    with maxPages=1 must NOT extract the second page's text."""
+    pdf_bytes = _build_text_pdf([
+        "FIRST_PAGE_CONTENT_ONLY",
+        "SECOND_PAGE_MUST_NOT_APPEAR",
+    ])
+    doc_id = _upload_doc("bounded.pdf", pdf_bytes, "application/pdf")
+
+    nodes = [
+        {"id": "n_in", "type": "Input", "config": {}},
+        {"id": "n_reader", "type": "Document Reader", "config": {"maxPages": 1}},
+        {"id": "n_out", "type": "Output", "config": {}},
+    ]
+    report = await execution_engine.execute(
+        {"id": "wf_page_bound", "nodes": nodes, "edges": _READER_WF_EDGES},
+        {"n_in": {"document_id": doc_id}},
+    )
+    assert report.status == ExecutionStatus.SUCCESS, report.error_message
+    result_str = str(report.result)
+    assert "FIRST_PAGE_CONTENT_ONLY" in result_str
+    assert "SECOND_PAGE_MUST_NOT_APPEAR" not in result_str, (
+        "M4-09: maxPages=1 must bound parsing to the first page"
+    )
+
+
+def test_document_reader_path_traversal_blocked():
+    """M4-09: A document ID that resolves to a path outside the allowed upload root
+    must result in a 400, 403 or 404 — never a filesystem read outside the root."""
+    traversal_ids = [
+        "../etc/passwd",
+        "../../Windows/System32/drivers/etc/hosts",
+        "..%2F..%2Fetc%2Fpasswd",
+    ]
+    for bad_id in traversal_ids:
+        resp = client.get(
+            f"/api/v1/documents/{bad_id}",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code in (400, 403, 404), (
+            f"M4-09: Traversal document ID '{bad_id}' returned {resp.status_code} — "
+            "must be 400/403/404 to prevent outside-root access."
+        )
+
+
+@pytest.mark.asyncio
+async def test_document_reader_file_path_traversal_rejected():
+    """M4-09: a filePath input containing '..' must be rejected by the engine's
+    path validator, never reach the filesystem."""
+    import pytest as _pytest
+    from app.engine.security import validate_document_path
+    from app.engine.types import NodeExecutionError
+    with _pytest.raises(NodeExecutionError):
+        validate_document_path("../../../etc/passwd", node_id="n_reader")
+
+
+def test_document_reader_path_traversal_blocked():
+    """M4-09: A document ID that resolves to a path outside the allowed upload root
+    must result in a 403 or 404, never a filesystem read outside the upload directory."""
+    # Attempt to forge a document_id that might map to a traversal path
+    traversal_ids = [
+        "../etc/passwd",
+        "../../Windows/System32/drivers/etc/hosts",
+        "..%2F..%2Fetc%2Fpasswd",
+    ]
+    for bad_id in traversal_ids:
+        resp = client.get(
+            f"/api/v1/documents/{bad_id}",
+            headers=AUTH_HEADER,
+        )
+        # Must return 400, 403, or 404 — never 200 with file content
+        assert resp.status_code in (400, 403, 404), (
+            f"M4-09: Traversal document ID '{bad_id}' returned {resp.status_code} — "
+            "must be 400/403/404 to prevent outside-root access."
+        )

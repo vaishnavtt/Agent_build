@@ -67,19 +67,36 @@ async def tool_calculator(params: Dict[str, Any], context: Any) -> Dict[str, Any
     return {"expression": str(expr), "result": result, "formatted": str(result)}
 
 
+def _pick_text_argument(params: Dict[str, Any]) -> Any:
+    """Selects the text-bearing argument for the formatter.
+
+    Priority: text → input → formatted → value → result → output.
+    Boolean values are skipped at every position: a Condition node forwards
+    its boolean result alongside the actual branch payload under 'value',
+    and the payload (not the flag) is what a downstream formatter must
+    transform for a branch join to deliver the correct content (M4-13)."""
+    for key in ("text", "input", "formatted", "value", "result"):
+        v = params.get(key)
+        if v is not None and not isinstance(v, bool):
+            return v
+    out = params.get("output")
+    if isinstance(out, (str, int, float)) and not isinstance(out, bool):
+        return out
+    if isinstance(out, dict):
+        return out.get("result", out.get("formatted", out.get("text")))
+    return None
+
+
 async def tool_text_formatter(params: Dict[str, Any], context: Any) -> Dict[str, Any]:
-    text_val = params.get("text")
+    # M4-10: a formatter invocation with no text-bearing argument at all is an
+    # invalid-argument error, not a silent empty-string success.
+    text_val = _pick_text_argument(params)
     if text_val is None:
-        text_val = params.get("input")
-    if text_val is None:
-        text_val = params.get("result")
-    if text_val is None:
-        text_val = params.get("formatted")
-    if text_val is None and isinstance(params.get("output"), (str, int, float)):
-        text_val = params.get("output")
-    elif text_val is None and isinstance(params.get("output"), dict):
-        text_val = params["output"].get("result", params["output"].get("formatted", params["output"].get("text", "")))
-    text = str(text_val if text_val is not None else "")
+        raise ToolExecutionError(
+            "Text formatter requires a text-bearing argument "
+            "('text', 'input', 'formatted', 'value' or 'result')."
+        )
+    text = str(text_val)
     operation = str(params.get("operation", "upper")).lower()
 
     if operation == "upper":
@@ -192,28 +209,44 @@ async def tool_http_request(params: Dict[str, Any], context: Any) -> Dict[str, A
             f"Mutating HTTP method '{method}' is blocked during isolated candidate execution."
         )
 
-    async with httpx.AsyncClient(timeout=timeout_sec) as client:
+    # M4-16: redirects are followed MANUALLY so that every hop is validated
+    # against the egress policy BEFORE the request is issued.  httpx follows
+    # redirects transparently by default, which would allow a public URL to
+    # redirect into a private/loopback/metadata target and bypass the SSRF
+    # guard — the previous post-response check could never fire.
+    max_redirects = 3
+    current_url = url
+    async with httpx.AsyncClient(timeout=timeout_sec, follow_redirects=False) as client:
         try:
-            if method == "GET":
-                resp = await client.get(url, headers=headers)
-            elif method == "POST":
-                resp = await client.post(url, headers=headers, json=body)
-            else:
-                raise ToolExecutionError(f"Unsupported HTTP method '{method}'.")
+            for _hop in range(max_redirects + 1):
+                if method == "GET":
+                    resp = await client.get(current_url, headers=headers)
+                elif method == "POST":
+                    resp = await client.post(current_url, headers=headers, json=body)
+                else:
+                    raise ToolExecutionError(f"Unsupported HTTP method '{method}'.")
 
-            # Check and validate redirects against SSRF policy (M4-16)
-            if resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308):
-                redirect_target = resp.headers.get("location")
-                if redirect_target:
-                    # Validate redirected URL against private/loopback/metadata IP restrictions
-                    validate_outbound_url(redirect_target)
+                if resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location")
+                    if not location:
+                        raise ToolExecutionError(
+                            "Redirect response carried no Location header; refusing to continue."
+                        )
+                    # Resolve relative redirects and validate the target
+                    # against the egress policy BEFORE following it.
+                    joined = str(httpx.URL(current_url).join(location))
+                    current_url = validate_outbound_url(joined)
+                    continue
 
-            return {
-                "status_code": resp.status_code,
-                "url": url,
-                "headers": dict(resp.headers),
-                "text": resp.text[:2000],
-            }
+                return {
+                    "status_code": resp.status_code,
+                    "url": current_url,
+                    "headers": dict(resp.headers),
+                    "text": resp.text[:2000],
+                }
+            raise ToolExecutionError(
+                f"Too many redirects while requesting '{url}' (limit {max_redirects})."
+            )
         except ToolExecutionError:
             raise
         except Exception as e:

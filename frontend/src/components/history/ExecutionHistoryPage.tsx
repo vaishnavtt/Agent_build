@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   History,
   Search,
@@ -13,7 +13,15 @@ import { useWorkflow } from '../../context/WorkflowContext';
 import { ExecutionRecord } from '../../types';
 
 export const ExecutionHistoryPage: React.FC = () => {
-  const { executionHistory, setCurrentPage } = useWorkflow();
+  const { executionHistory, setCurrentPage, refreshExecutionHistory, backendStatus } = useWorkflow();
+
+  // M4-26: on mount (and on manual re-entry), re-fetch the REAL execution
+  // history from the backend while live — reload must reflect server state.
+  useEffect(() => {
+    if (backendStatus === 'connected') {
+      refreshExecutionHistory();
+    }
+  }, [refreshExecutionHistory, backendStatus]);
 
   const [filter, setFilter] = useState<'all' | 'completed' | 'repaired' | 'failed'>('all');
   const [searchQuery, setSearchQuery] = useState('');

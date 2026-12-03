@@ -4,6 +4,7 @@ from app.main import app
 from app.schemas.execution import ExecutionStatus
 
 client = TestClient(app)
+AUTH_HEADER = {"Authorization": "Bearer user:test-user-01"}
 
 
 def test_create_and_execute_workflow_via_api():
@@ -48,7 +49,7 @@ def test_create_and_execute_workflow_via_api():
     }
 
     # 1. Create workflow
-    create_resp = client.post("/api/v1/workflows", json=workflow_payload)
+    create_resp = client.post("/api/v1/workflows", json=workflow_payload, headers=AUTH_HEADER)
     assert create_resp.status_code == 201
     created_wf = create_resp.json()
     wf_id = created_wf["id"]
@@ -62,6 +63,7 @@ def test_create_and_execute_workflow_via_api():
     exec_resp = client.post(
         f"/api/v1/workflows/{wf_id}/execute",
         json={"inputs": {"node_in": "fastapi integration test"}},
+        headers=AUTH_HEADER,
     )
     assert exec_resp.status_code == 200
     report = exec_resp.json()
@@ -70,12 +72,12 @@ def test_create_and_execute_workflow_via_api():
     exec_id = report["execution_id"]
 
     # 4. Fetch execution record
-    rec_resp = client.get(f"/api/v1/executions/{exec_id}")
+    rec_resp = client.get(f"/api/v1/executions/{exec_id}", headers=AUTH_HEADER)
     assert rec_resp.status_code == 200
     assert rec_resp.json()["status"] == "SUCCESS"
 
     # 5. Fetch execution logs
-    logs_resp = client.get(f"/api/v1/executions/{exec_id}/logs")
+    logs_resp = client.get(f"/api/v1/executions/{exec_id}/logs", headers=AUTH_HEADER)
     assert logs_resp.status_code == 200
     assert len(logs_resp.json()) == 3
 
@@ -97,7 +99,7 @@ def test_ad_hoc_execution_run_endpoint():
         "inputs": {"n1": {"expression": "25 * 4"}},
     }
 
-    resp = client.post("/api/v1/executions/run", json=ad_hoc_payload)
+    resp = client.post("/api/v1/executions/run", json=ad_hoc_payload, headers=AUTH_HEADER)
     assert resp.status_code == 200
     data = resp.json()
     assert data["status"] == "SUCCESS"
@@ -120,13 +122,14 @@ def test_human_approval_api_flow():
         ],
     }
 
-    create_resp = client.post("/api/v1/workflows", json=workflow_payload)
+    create_resp = client.post("/api/v1/workflows", json=workflow_payload, headers=AUTH_HEADER)
     wf_id = create_resp.json()["id"]
 
     # Trigger execution - should pause at Human Approval
     exec_resp = client.post(
         f"/api/v1/workflows/{wf_id}/execute",
         json={"inputs": {"n1": "Standard Agreement v2"}},
+        headers=AUTH_HEADER,
     )
     assert exec_resp.status_code == 200
     report = exec_resp.json()
@@ -138,6 +141,7 @@ def test_human_approval_api_flow():
     approve_resp = client.post(
         f"/api/v1/executions/{exec_id}/approve",
         json={"comment": "Approved by Legal Counsel"},
+        headers=AUTH_HEADER,
     )
     assert approve_resp.status_code == 200
     resumed = approve_resp.json()
@@ -160,12 +164,13 @@ def test_human_rejection_api_flow():
         ],
     }
 
-    create_resp = client.post("/api/v1/workflows", json=workflow_payload)
+    create_resp = client.post("/api/v1/workflows", json=workflow_payload, headers=AUTH_HEADER)
     wf_id = create_resp.json()["id"]
 
     exec_resp = client.post(
         f"/api/v1/workflows/{wf_id}/execute",
         json={"inputs": {"n1": {"amount": 50000, "vendor": "ACME Corp"}}},
+        headers=AUTH_HEADER,
     )
     assert exec_resp.status_code == 200
     report = exec_resp.json()
@@ -176,6 +181,7 @@ def test_human_rejection_api_flow():
     reject_resp = client.post(
         f"/api/v1/executions/{exec_id}/reject",
         json={"comment": "Invoice exceeds budget limit"},
+        headers=AUTH_HEADER,
     )
     assert reject_resp.status_code == 200
     rejected = reject_resp.json()
@@ -183,6 +189,6 @@ def test_human_rejection_api_flow():
     assert "rejected" in str(rejected["error_message"]).lower()
 
     # Verify status via GET /executions/{id}
-    status_resp = client.get(f"/api/v1/executions/{exec_id}")
+    status_resp = client.get(f"/api/v1/executions/{exec_id}", headers=AUTH_HEADER)
     assert status_resp.status_code == 200
     assert status_resp.json()["status"] == "REJECTED"

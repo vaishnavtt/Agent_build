@@ -134,6 +134,9 @@ class ExecutionContext:
     waiting_node_id: Optional[str] = None
     failed_node_id: Optional[str] = None
     total_api_calls: int = 0
+    # M4-24: per-model token usage so a paused→resumed run prices each
+    # model's tokens at its own rate across the restart boundary.
+    model_token_usage: Dict[str, List[int]] = field(default_factory=dict)
     total_token_usage: TokenUsage = field(default_factory=TokenUsage)
     completed_nodes: Set[str] = field(default_factory=set)
     skipped_nodes: Set[str] = field(default_factory=set)
@@ -166,6 +169,7 @@ class ExecutionContext:
             "failed_node_id": self.failed_node_id,
             "total_api_calls": self.total_api_calls,
             "total_token_usage": self.total_token_usage.model_dump(),
+            "model_token_usage": self.model_token_usage,
             "completed_nodes": list(self.completed_nodes),
             "skipped_nodes": list(self.skipped_nodes),
             "start_time": self.start_time,
@@ -191,6 +195,9 @@ class ExecutionContext:
             failed_node_id=data.get("failed_node_id"),
             total_api_calls=data.get("total_api_calls", 0),
             total_token_usage=TokenUsage(**data.get("total_token_usage", {})),
+            model_token_usage={
+                k: list(v) for k, v in (data.get("model_token_usage") or {}).items()
+            },
             completed_nodes=set(data.get("completed_nodes", [])),
             skipped_nodes=set(data.get("skipped_nodes", [])),
             start_time=data.get("start_time", utc_now_iso()),

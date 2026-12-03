@@ -1,30 +1,63 @@
-import hashlib
 import json
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Set
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 from app.models.workflow import WorkflowExecutionModel
 from app.schemas.execution import ExecutionReportResponse, ExecutionStatus
 
 
-def compute_workflow_revision_id(workflow: Dict[str, Any]) -> str:
-    """Computes a deterministic immutable revision ID from workflow version and graph topology."""
+def compute_workflow_revision_id(workflow: Dict[str, Any]) -> Optional[str]:
+    """Returns the explicit server-issued revision ID if present; otherwise None.
+
+    M4-03: Do not replace a missing revision ID with a graph hash.
+    A graph hash is not an authoritative revision ID — it is not issued by Member 1
+    and cannot be used to satisfy revision-identity requirements.
+    Callers must treat None as 'revision not yet assigned by M1 revision service'.
+    """
     explicit_rev = workflow.get("revision_id") or workflow.get("workflow_revision_id")
     if explicit_rev:
         return str(explicit_rev)
-    version = str(workflow.get("version") or "1.0.0")
-    canonical = json.dumps(
-        {
-            "version": version,
-            "nodes": workflow.get("nodes", []),
-            "edges": workflow.get("edges", []),
-            "configuration": workflow.get("configuration", {}),
-        },
-        sort_keys=True,
-        default=str,
-    )
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
-    return f"{version}-{digest}"
+    # M4-03: No mutable-fallback hash — return None when no authoritative revision is present.
+    return None
+
+
+LEGAL_TRANSITIONS: Dict[str, Set[str]] = {
+    ExecutionStatus.PENDING.value: {
+        ExecutionStatus.RUNNING.value,
+        ExecutionStatus.CANCELLED.value,
+        ExecutionStatus.FAILED.value,
+    },
+    ExecutionStatus.RUNNING.value: {
+        ExecutionStatus.SUCCESS.value,
+        ExecutionStatus.FAILED.value,
+        ExecutionStatus.WAITING_FOR_APPROVAL.value,
+        ExecutionStatus.CANCELLED.value,
+        # REJECTED is reachable from RUNNING because approval-claim moves
+        # WAITING_FOR_APPROVAL -> RUNNING atomically before the rejection
+        # decision is applied.
+        ExecutionStatus.REJECTED.value,
+    },
+    ExecutionStatus.WAITING_FOR_APPROVAL.value: {
+        ExecutionStatus.RUNNING.value,
+        ExecutionStatus.REJECTED.value,
+        ExecutionStatus.CANCELLED.value,
+        ExecutionStatus.FAILED.value,
+        ExecutionStatus.SUCCESS.value,
+    },
+    # Terminal states: immutable once set
+    ExecutionStatus.SUCCESS.value: set(),
+    ExecutionStatus.FAILED.value: set(),
+    ExecutionStatus.REJECTED.value: set(),
+    ExecutionStatus.CANCELLED.value: set(),
+}
+
+
+def is_legal_transition(current_status: str, new_status: str) -> bool:
+    """Checks whether the requested execution state transition is permitted by lifecycle policy."""
+    if current_status == new_status:
+        return True
+    allowed = LEGAL_TRANSITIONS.get(current_status, set())
+    return new_status in allowed
 
 
 class ExecutionService:
@@ -78,7 +111,22 @@ class ExecutionService:
         if not record:
             return None
 
-        record.status = report.status.value
+        # M4-05: Enforce legal lifecycle transitions before persisting the new status.
+        # Illegal transitions (e.g. SUCCESS -> RUNNING, or any transition out of a
+        # terminal state) are rejected and the original terminal status is preserved.
+        new_status = report.status.value
+        current_status = record.status
+        if current_status != new_status:
+            if not is_legal_transition(current_status, new_status):
+                # Terminal / illegal target: keep current status, persist logs & metrics only.
+                record.logs = [log.model_dump() for log in report.node_logs]
+                record.metrics = report.metrics.model_dump()
+                if context_dict is not None:
+                    record.execution_context = context_dict
+                self.db.commit()
+                self.db.refresh(record)
+                return record
+        record.status = new_status
         record.output_result = report.result
         record.error_message = report.error_message
         record.failed_node_id = report.failed_node_id
@@ -98,6 +146,30 @@ class ExecutionService:
         self.db.commit()
         self.db.refresh(record)
         return record
+
+    def claim_execution_start(
+        self,
+        execution_id: str,
+        idempotency_key: Optional[str] = None,
+    ) -> bool:
+        """Atomically transitions PENDING -> RUNNING.
+
+        M4-06: Prevents duplicate execution starts.
+        Uses a database-level compare-and-set:
+        only the first caller to transition PENDING -> RUNNING wins.
+        Returns True when the claim succeeds, False when the execution
+        was already claimed by another call (duplicate).
+        """
+        updated = (
+            self.db.query(WorkflowExecutionModel)
+            .filter(
+                WorkflowExecutionModel.id == execution_id,
+                WorkflowExecutionModel.status == ExecutionStatus.PENDING.value,
+            )
+            .update({WorkflowExecutionModel.status: ExecutionStatus.RUNNING.value})
+        )
+        self.db.commit()
+        return updated == 1
 
     def claim_for_approval(self, execution_id: str) -> bool:
         """Atomically transitions WAITING_FOR_APPROVAL -> RUNNING to prevent duplicate/concurrent approvals."""
@@ -151,6 +223,36 @@ class ExecutionService:
             query = query.filter(WorkflowExecutionModel.owner_id == owner_id)
         if not include_candidates:
             query = query.filter(WorkflowExecutionModel.is_candidate == False)
+        return (
+            query.order_by(WorkflowExecutionModel.started_at.desc())
+            .offset(skip)
+            .limit(limit)
+            .all()
+        )
+
+    def list_failed_executions(
+        self,
+        workflow_id: Optional[str] = None,
+        owner_id: Optional[str] = None,
+        skip: int = 0,
+        limit: int = 20,
+    ) -> List[WorkflowExecutionModel]:
+        """M4-27: Returns authoritative failed executions for M6 repair selection scope.
+
+        Only returns persisted FAILED runs with an immutable snapshot (repair-ready).
+        Excludes candidate runs. Scoped by owner_id when provided.
+        """
+        query = self.db.query(WorkflowExecutionModel).filter(
+            WorkflowExecutionModel.status == ExecutionStatus.FAILED.value,
+            WorkflowExecutionModel.is_candidate == False,
+            # M4-27 fail-closed: only runs carrying an authoritative revision
+            # can be offered to M6 (RecoveryScope requires a non-null revision).
+            WorkflowExecutionModel.workflow_revision_id.isnot(None),
+        )
+        if workflow_id:
+            query = query.filter(WorkflowExecutionModel.workflow_id == workflow_id)
+        if owner_id:
+            query = query.filter(WorkflowExecutionModel.owner_id == owner_id)
         return (
             query.order_by(WorkflowExecutionModel.started_at.desc())
             .offset(skip)

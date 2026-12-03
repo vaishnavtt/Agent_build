@@ -28,6 +28,13 @@ _SENSITIVE_KEY_PARTS = (
 _ALLOWED_DOC_EXTENSIONS = {".pdf", ".txt", ".md", ".json", ".csv"}
 
 _SECRET_URL_RE = re.compile(r"([?&](?:key|api_key|token|access_token|secret)=)([^&\s]+)", re.IGNORECASE)
+# M4-08/M4-17: secrets assigned in plain prose (not just URL params), e.g.
+# provider error bodies echoing 'bad key=AIza... used' or 'token: xyz'.
+_SECRET_ASSIGN_RE = re.compile(
+    r"((?:api[_-]?key|key|secret|token|password|credential)\s*[=:]\s*)"
+    r"([A-Za-z0-9_\-\.~+/]{8,})",
+    re.IGNORECASE,
+)
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
 
 
@@ -36,6 +43,7 @@ def redact_text(text: str) -> str:
     if not text:
         return text
     cleaned = _SECRET_URL_RE.sub(r"\1[REDACTED]", text)
+    cleaned = _SECRET_ASSIGN_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _BEARER_RE.sub(r"\1[REDACTED]", cleaned)
     return cleaned
 

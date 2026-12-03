@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react';
+import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import {
   Node,
   Edge,
@@ -35,6 +35,7 @@ import {
   MOCK_TEST_CASES,
   MOCK_EXECUTION_HISTORY,
 } from '../data/mockData';
+import { isSimulatedRecord, resolveHistoryForLiveMode } from '../utils/executionHistoryMode';
 
 export interface ToastMessage {
   id: string;
@@ -103,6 +104,8 @@ interface WorkflowContextType {
   isValidating: boolean;
   executionHistory: ExecutionRecord[];
   currentExecution: ExecutionRecord | null;
+  refreshExecutionHistory: () => Promise<void>;
+  reloadCurrentExecution: () => Promise<void>;
   runAgentExecution: () => Promise<void>;
   isExecuting: boolean;
   approveCurrentExecution?: (comment?: string) => Promise<void>;
@@ -131,6 +134,8 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   // Backend Connection Mode
   const [backendStatus, setBackendStatus] = useState<'connected' | 'demo' | 'checking'>('demo');
+  const backendStatusRef = useRef<'connected' | 'demo' | 'checking'>(backendStatus);
+  backendStatusRef.current = backendStatus;
 
   // React Flow Nodes & Edges
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>(INITIAL_NODES);
@@ -194,8 +199,11 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [isTesting, setIsTesting] = useState<boolean>(false);
 
   // Execution & Self-Repair
-  const [executionHistory, setExecutionHistory] = useState<ExecutionRecord[]>(MOCK_EXECUTION_HISTORY);
-  const [currentExecution, setCurrentExecution] = useState<ExecutionRecord | null>(MOCK_EXECUTION_HISTORY[0]);
+  // M4-25: NO seeded mock history in live mode.  History starts empty;
+  // mock history is injected ONLY when the backend is unreachable (demo
+  // mode), and real history is fetched from the API when connected.
+  const [executionHistory, setExecutionHistory] = useState<ExecutionRecord[]>([]);
+  const [currentExecution, setCurrentExecution] = useState<ExecutionRecord | null>(null);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
 
   const [repairState, setRepairState] = useState<AutoRepairState>({
@@ -226,8 +234,156 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  // M4-26: fetch REAL execution history from the backend.  Called on connect
+  // and available for manual reload so the history page shows server records,
+  // never fabricated entries, while the backend is live.
+  const refreshExecutionHistory = useCallback(async () => {
+    if (backendStatusRef.current === 'connected') {
+      setExecutionHistory((h) => {
+        const liveOnly = resolveHistoryForLiveMode(h, null);
+        return liveOnly.length === h.length ? h : liveOnly;
+      });
+      setCurrentExecution((c) => (c && isSimulatedRecord(c) ? null : c));
+    }
+    let fetched: ExecutionRecord[] | null = null;
+    try {
+      let res: Response;
+      try {
+        res = await fetch('/api/v1/executions?limit=20', {
+          headers: { Authorization: 'Bearer user:ui-user' },
+        });
+      } catch {
+        res = await fetch('http://localhost:8000/api/v1/executions?limit=20', {
+          headers: { Authorization: 'Bearer user:ui-user' },
+        });
+      }
+      if (res.ok) {
+        const items = await res.json();
+        if (Array.isArray(items)) {
+          fetched = items.map((item) => {
+            const m = item.metrics || {};
+            const statusMap: Record<string, ExecutionRecord['status']> = {
+              SUCCESS: 'completed',
+              FAILED: 'failed',
+              REJECTED: 'failed',
+              CANCELLED: 'failed',
+              PENDING: 'running',
+              RUNNING: 'running',
+              WAITING_FOR_APPROVAL: 'running',
+            };
+            return {
+              id: item.execution_id,
+              agentId: item.workflow_id,
+              agentName: item.workflow_id,
+              startedAt: item.started_at ? new Date(item.started_at).toLocaleString() : '—',
+              duration: `${((m.total_duration_ms || 0) / 1000).toFixed(2)}s`,
+              status: statusMap[item.status] || 'running',
+              triggerType: 'Live Backend Execution (FastAPI)',
+              steps: [],
+              errorSnippet: item.error_message || undefined,
+            };
+          });
+        }
+      }
+    } catch {
+      // Network failure: fetched stays null — handled below (M4-25).
+    }
+    // M4-25 demo-to-live isolation: on success, replace with server records;
+    // on failure, strip ALL simulated records so a failed live request can
+    // never leave demo history visible in connected mode.  Genuine records
+    // fetched earlier are preserved.
+    setExecutionHistory((h) => resolveHistoryForLiveMode(h, fetched));
+    // A simulated current execution must not survive the transition either.
+    setCurrentExecution((c) => (c && isSimulatedRecord(c) ? null : c));
+  }, []);
+
+  // M4-26: reload the CURRENT execution by its exact server-issued run ID
+  // after a page reload.  The last run ID is persisted in localStorage by the
+  // live execution path; this re-fetches the authoritative status and node
+  // logs so the monitor reflects server state, not stale browser state.
+  const reloadCurrentExecution = useCallback(async () => {
+    if (backendStatus !== 'connected') return;
+    const execId = localStorage.getItem('agentforge_last_exec');
+    if (!execId) return;
+    const authHeaders = { Authorization: 'Bearer user:ui-user' };
+    try {
+      let res: Response;
+      try {
+        res = await fetch(`/api/v1/executions/${execId}`, { headers: authHeaders });
+      } catch {
+        res = await fetch(`http://localhost:8000/api/v1/executions/${execId}`, { headers: authHeaders });
+      }
+      if (!res.ok) return; // not found / not owned: leave current state
+      const item = await res.json();
+
+      let logs: any[] = [];
+      try {
+        let lres: Response;
+        try {
+          lres = await fetch(`/api/v1/executions/${execId}/logs`, { headers: authHeaders });
+        } catch {
+          lres = await fetch(`http://localhost:8000/api/v1/executions/${execId}/logs`, { headers: authHeaders });
+        }
+        if (lres.ok) logs = await lres.json();
+      } catch {
+        logs = [];
+      }
+
+      const steps: ExecutionStep[] = (logs || []).map((log: any, idx: number) => ({
+        id: `step-${log.node_id}`,
+        stepNumber: idx + 1,
+        componentName: log.node_name || log.node_id,
+        componentType: (log.node_type || 'Unknown') as any,
+        activity:
+          log.status === 'SUCCESS'
+            ? `Completed ${log.node_name} in ${log.duration_ms}ms`
+            : log.status === 'WAITING_FOR_APPROVAL'
+            ? `Paused: Sign-off required on ${log.node_name}`
+            : log.status === 'SKIPPED'
+            ? `Skipped branch step ${log.node_name}`
+            : `Error: ${log.error_message || 'Step failed'}`,
+        status:
+          log.status === 'SUCCESS'
+            ? 'completed'
+            : log.status === 'WAITING_FOR_APPROVAL'
+            ? 'waiting'
+            : log.status === 'SKIPPED'
+            ? 'skipped'
+            : 'failed',
+        timestamp: log.start_time ? new Date(log.start_time).toLocaleTimeString() : '—',
+        duration: `${log.duration_ms || 0}ms`,
+        details: log.output_summary ? JSON.stringify(log.output_summary) : undefined,
+      }));
+
+      const statusMap: Record<string, ExecutionRecord['status']> = {
+        SUCCESS: 'completed',
+        FAILED: 'failed',
+        REJECTED: 'failed',
+        CANCELLED: 'failed',
+        PENDING: 'running',
+        RUNNING: 'running',
+        WAITING_FOR_APPROVAL: 'running',
+      };
+      const m = item.metrics || {};
+      setCurrentExecution({
+        id: item.execution_id,
+        agentId: item.workflow_id,
+        agentName: item.workflow_id,
+        startedAt: item.started_at ? new Date(item.started_at).toLocaleString() : '—',
+        duration: `${((m.total_duration_ms || 0) / 1000).toFixed(2)}s`,
+        status: statusMap[item.status] || 'running',
+        triggerType: 'Live Backend Execution (FastAPI)',
+        steps,
+        errorSnippet: item.error_message || undefined,
+      });
+    } catch {
+      // Network failure: keep current state; never substitute demo (M4-25).
+    }
+  }, [backendStatus]);
+
   // Backend Health Ping Check
   const checkBackendHealth = useCallback(async () => {
+    backendStatusRef.current = 'checking';
     setBackendStatus('checking');
     try {
       let res: Response;
@@ -239,16 +395,40 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (res.ok) {
         const data = await res.json();
         if (data.status === 'ok') {
+          backendStatusRef.current = 'connected';
           setBackendStatus('connected');
+          // M4-25: Purge simulated demo records immediately on transition to connected
+          // so no render frame can display demo history while live fetch is in flight.
+          setExecutionHistory((h) => resolveHistoryForLiveMode(h, null));
+          setCurrentExecution((c) => (c && isSimulatedRecord(c) ? null : c));
           showToast('Backend Connected', 'FastAPI backend and SQLite database online.', 'success');
+          await refreshExecutionHistory(); // M4-26: real history on connect
           return;
         }
       }
+      backendStatusRef.current = 'demo';
       setBackendStatus('demo');
+      // M4-25: mock history ONLY in explicitly-labeled demo mode, and only
+      // when no real records exist yet.
+      setExecutionHistory((h) => (h.length === 0 ? MOCK_EXECUTION_HISTORY : h));
+      setCurrentExecution((c) => c ?? MOCK_EXECUTION_HISTORY[0]);
     } catch {
+      backendStatusRef.current = 'demo';
       setBackendStatus('demo');
+      setExecutionHistory((h) => (h.length === 0 ? MOCK_EXECUTION_HISTORY : h));
+      setCurrentExecution((c) => c ?? MOCK_EXECUTION_HISTORY[0]);
     }
-  }, [showToast]);
+  }, [showToast, refreshExecutionHistory]);
+
+  useEffect(() => {
+    if (backendStatus === 'connected') {
+      setExecutionHistory((h) => {
+        const liveOnly = resolveHistoryForLiveMode(h, null);
+        return liveOnly.length === h.length ? h : liveOnly;
+      });
+      setCurrentExecution((c) => (c && isSimulatedRecord(c) ? null : c));
+    }
+  }, [backendStatus]);
 
   useEffect(() => {
     checkBackendHealth();
@@ -716,13 +896,21 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         try {
           res = await fetch('/api/v1/executions/run', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              // M4-01: Include the principal header so the backend can authenticate
+              // the request. In a production SSO integration this would be a Bearer token.
+              'Authorization': 'Bearer user:ui-user',
+            },
             body: JSON.stringify(payload),
           });
         } catch {
           res = await fetch('http://localhost:8000/api/v1/executions/run', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer user:ui-user',
+            },
             body: JSON.stringify(payload),
           });
         }
@@ -751,7 +939,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 : log.status === 'WAITING_FOR_APPROVAL'
                 ? 'waiting'
                 : log.status === 'SKIPPED'
-                ? 'waiting'
+                ? 'skipped'
                 : 'failed',
             timestamp: new Date().toLocaleTimeString(),
             duration: `${log.duration_ms || 0}ms`,
@@ -797,6 +985,9 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           );
 
           setCurrentExecution(record);
+          // M4-26: persist the server-issued run ID so a page reload can
+          // re-fetch the exact execution by ID.
+          localStorage.setItem('agentforge_last_exec', report.execution_id);
           setExecutionHistory((hist) => [record, ...hist]);
           setIsExecuting(false);
 
@@ -809,8 +1000,48 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           }
           return;
         }
+
+        // M4-25: Non-OK HTTP response in live mode MUST NOT silently fall back to simulated demo!
+        setIsExecuting(false);
+        let errorDetail = 'Execution request failed.';
+        try {
+          if (res) {
+            const errJson = await res.json();
+            errorDetail = errJson.detail || errJson.message || `HTTP ${res.status}: ${res.statusText}`;
+          }
+        } catch {
+          if (res) errorDetail = `HTTP ${res.status}: ${res.statusText}`;
+        }
+        showToast('Execution Unavailable', errorDetail, 'error');
+        setCurrentExecution({
+          id: `exec-err-${Date.now()}`,
+          agentId: 'agent-active',
+          agentName: activeAgentName,
+          startedAt: 'Just now',
+          duration: '0s',
+          status: 'failed',
+          triggerType: 'Live Backend Execution (Failed)',
+          steps: [],
+          errorSnippet: errorDetail,
+        });
+        return;
       } catch (backendErr) {
-        console.warn('Backend execution failed, falling back to clearly labeled Demo Mode:', backendErr);
+        // M4-25: Live network error MUST NOT silently fall back to simulated successful demo!
+        setIsExecuting(false);
+        const errMsg = String(backendErr || 'Network error connecting to execution backend');
+        showToast('Connection Failed', errMsg, 'error');
+        setCurrentExecution({
+          id: `exec-err-${Date.now()}`,
+          agentId: 'agent-active',
+          agentName: activeAgentName,
+          startedAt: 'Just now',
+          duration: '0s',
+          status: 'failed',
+          triggerType: 'Live Backend Execution (Network Error)',
+          steps: [],
+          errorSnippet: errMsg,
+        });
+        return;
       }
     }
 
@@ -843,7 +1074,12 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setCurrentExecution(newExec);
     showToast('Demo Mode', 'Running in simulated in-browser demo mode.', 'info');
 
+    const isLiveMode = () => backendStatusRef.current === 'connected';
     for (let i = 0; i < steps.length; i++) {
+      if (isLiveMode()) {
+        setIsExecuting(false);
+        return;
+      }
       setNodes((nds) =>
         nds.map((n, idx) => {
           const oldData = n.data as unknown as WorkflowNodeData;
@@ -868,6 +1104,10 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       });
 
       await new Promise((r) => setTimeout(r, 500));
+      if (isLiveMode()) {
+        setIsExecuting(false);
+        return;
+      }
 
       setCurrentExecution((prev) => {
         if (!prev) return null;
@@ -878,6 +1118,11 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ),
         };
       });
+    }
+
+    if (isLiveMode()) {
+      setIsExecuting(false);
+      return;
     }
 
     setNodes((nds) =>
@@ -909,23 +1154,47 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!currentExecution) return;
     try {
       const url = `/api/v1/executions/${currentExecution.id}/approve`;
+      // M4-25 / M4-26: Include the execution owner principal header so the
+      // backend can authorize the request. The execution was started with the
+      // current execution's agentId as the owner context.
+      const authHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer user:ui-user',
+      };
       let res: Response | null = null;
       try {
         res = await fetch(url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
           body: JSON.stringify({ comment: comment || 'Approved by user via UI' }),
         });
       } catch {
         res = await fetch(`http://localhost:8000${url}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
           body: JSON.stringify({ comment: comment || 'Approved by user via UI' }),
         });
       }
       if (res && res.ok) {
-        showToast('Approved', 'Workflow resumed and completed successfully.', 'success');
-        setCurrentExecution((prev) => (prev ? { ...prev, status: 'completed' } : null));
+        const report = await res.json();
+        const isSuccess = report.status === 'SUCCESS';
+        const isWaiting = report.status === 'WAITING_FOR_APPROVAL';
+        showToast('Approval Processed', `Execution resumed: ${report.status}`, isSuccess ? 'success' : isWaiting ? 'warning' : 'info');
+        setCurrentExecution((prev) => (prev ? {
+          ...prev,
+          status: isSuccess ? 'completed' : isWaiting ? 'running' : 'failed',
+          duration: `${((report.total_duration_ms || 0) / 1000).toFixed(2)}s`,
+          errorSnippet: report.error_message || undefined,
+        } : null));
+      } else {
+        let errDetail = 'Approval request failed.';
+        try {
+          if (res) {
+            const errJson = await res.json();
+            errDetail = errJson.detail || errJson.message || `HTTP ${res.status}`;
+          }
+        } catch {}
+        showToast('Approval Failed', errDetail, 'error');
       }
     } catch (e) {
       showToast('Approval Failed', String(e), 'error');
@@ -936,23 +1205,43 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!currentExecution) return;
     try {
       const url = `/api/v1/executions/${currentExecution.id}/reject`;
+      // M4-25 / M4-26: Include the execution owner principal header.
+      const authHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer user:ui-user',
+      };
       let res: Response | null = null;
       try {
         res = await fetch(url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
           body: JSON.stringify({ comment: comment || 'Rejected by user via UI' }),
         });
       } catch {
         res = await fetch(`http://localhost:8000${url}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
           body: JSON.stringify({ comment: comment || 'Rejected by user via UI' }),
         });
       }
       if (res && res.ok) {
-        showToast('Rejected', 'Workflow execution terminated.', 'info');
-        setCurrentExecution((prev) => (prev ? { ...prev, status: 'failed' } : null));
+        const report = await res.json();
+        showToast('Rejected', 'Workflow execution rejected.', 'info');
+        setCurrentExecution((prev) => (prev ? {
+          ...prev,
+          status: 'failed',
+          duration: `${((report.total_duration_ms || 0) / 1000).toFixed(2)}s`,
+          errorSnippet: report.error_message || 'Human approval was rejected.',
+        } : null));
+      } else {
+        let errDetail = 'Rejection request failed.';
+        try {
+          if (res) {
+            const errJson = await res.json();
+            errDetail = errJson.detail || errJson.message || `HTTP ${res.status}`;
+          }
+        } catch {}
+        showToast('Rejection Failed', errDetail, 'error');
       }
     } catch (e) {
       showToast('Rejection Failed', String(e), 'error');
@@ -1139,6 +1428,22 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     showToast('Workflow Repaired & Verified', 'Applied prompt instructions. Workflow passed validation and all test cases.', 'success');
   }, [repairState.attemptCount, currentExecution, activeAgentName, setNodes, showToast]);
 
+  const exposedExecutionHistory = useMemo(
+    () =>
+      backendStatus === 'connected'
+        ? resolveHistoryForLiveMode(executionHistory, null)
+        : executionHistory,
+    [backendStatus, executionHistory]
+  );
+
+  const exposedCurrentExecution = useMemo(
+    () =>
+      backendStatus === 'connected' && isSimulatedRecord(currentExecution)
+        ? null
+        : currentExecution,
+    [backendStatus, currentExecution]
+  );
+
   return (
     <WorkflowContext.Provider
       value={{
@@ -1184,8 +1489,10 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         validationMetrics,
         runValidation,
         isValidating,
-        executionHistory,
-        currentExecution,
+        executionHistory: exposedExecutionHistory,
+        currentExecution: exposedCurrentExecution,
+        refreshExecutionHistory,
+        reloadCurrentExecution,
         runAgentExecution,
         approveCurrentExecution,
         rejectCurrentExecution,

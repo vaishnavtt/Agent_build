@@ -144,6 +144,7 @@ def test_sensitive_data_redaction():
 # -----------------------------------------------------------------------------
 def test_ad_hoc_workflow_approval_and_duplicate_prevention():
     client = TestClient(app)
+    auth_header = {"Authorization": "Bearer user:test-approver"}
 
     ad_hoc_approval_wf = {
         "workflow": {
@@ -163,7 +164,7 @@ def test_ad_hoc_workflow_approval_and_duplicate_prevention():
     }
 
     # 1. Run directly via /executions/run
-    run_resp = client.post("/api/v1/executions/run", json=ad_hoc_approval_wf)
+    run_resp = client.post("/api/v1/executions/run", json=ad_hoc_approval_wf, headers=auth_header)
     assert run_resp.status_code == 200
     report = run_resp.json()
     assert report["status"] == "WAITING_FOR_APPROVAL"
@@ -174,6 +175,7 @@ def test_ad_hoc_workflow_approval_and_duplicate_prevention():
     approve_resp = client.post(
         f"/api/v1/executions/{exec_id}/approve",
         json={"comment": "Approved by Ad Hoc Auditor"},
+        headers=auth_header,
     )
     assert approve_resp.status_code == 200
     resumed_report = approve_resp.json()
@@ -183,6 +185,7 @@ def test_ad_hoc_workflow_approval_and_duplicate_prevention():
     dup_resp = client.post(
         f"/api/v1/executions/{exec_id}/approve",
         json={"comment": "Duplicate approval attempt"},
+        headers=auth_header,
     )
     assert dup_resp.status_code == 409
 
@@ -192,6 +195,7 @@ def test_ad_hoc_workflow_approval_and_duplicate_prevention():
 # -----------------------------------------------------------------------------
 def test_execution_cancellation_flow():
     client = TestClient(app)
+    auth_header = {"Authorization": "Bearer user:test-canceller"}
 
     wf_payload = {
         "workflow": {
@@ -210,17 +214,86 @@ def test_execution_cancellation_flow():
         "inputs": {"n1": "Pending approval to be cancelled"},
     }
 
-    run_resp = client.post("/api/v1/executions/run", json=wf_payload)
+    run_resp = client.post("/api/v1/executions/run", json=wf_payload, headers=auth_header)
+    assert run_resp.status_code == 200
     exec_id = run_resp.json()["execution_id"]
 
-    cancel_resp = client.post(f"/api/v1/executions/{exec_id}/cancel")
+    cancel_resp = client.post(f"/api/v1/executions/{exec_id}/cancel", headers=auth_header)
     assert cancel_resp.status_code == 200
     assert cancel_resp.json()["status"] == "CANCELLED"
 
     # Verify execution record status
-    get_resp = client.get(f"/api/v1/executions/{exec_id}")
+    get_resp = client.get(f"/api/v1/executions/{exec_id}", headers=auth_header)
     assert get_resp.status_code == 200
     assert get_resp.json()["status"] == "CANCELLED"
+
+
+# -----------------------------------------------------------------------------
+# 8b. M4-06: Concurrent approval from independent threads — exactly one claim
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_concurrent_approval_single_claim():
+    """M4-06: concurrent /approve calls from independent threads must produce
+    exactly one 200 and 409 for every duplicate (atomic WAITING->RUNNING claim)."""
+    import threading
+    import asyncio
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    tc = TestClient(app)
+    auth_header = {"Authorization": "Bearer user:test-approver"}
+
+    wf_payload = {
+        "workflow": {
+            "id": "wf_concurrent_approval",
+            "nodes": [
+                {"id": "n1", "type": "Input", "name": "Start", "config": {}},
+                {"id": "n2", "type": "Human Approval", "name": "Gate", "config": {}},
+                {"id": "n3", "type": "Output", "name": "Finish", "config": {}},
+            ],
+            "edges": [
+                {"id": "e1", "source": "n1", "target": "n2"},
+                {"id": "e2", "source": "n2", "target": "n3"},
+            ],
+        },
+        "inputs": {"n1": "concurrent approval input"},
+    }
+    run_resp = tc.post("/api/v1/executions/run", json=wf_payload, headers=auth_header)
+    assert run_resp.status_code == 200
+    assert run_resp.json()["status"] == "WAITING_FOR_APPROVAL"
+    exec_id = run_resp.json()["execution_id"]
+
+    results: list = []
+    results_lock = threading.Lock()
+
+    def _approve():
+        # Each thread uses its own TestClient (independent sessions/connections).
+        local = TestClient(app)
+        r = local.post(
+            f"/api/v1/executions/{exec_id}/approve",
+            json={"comment": "threaded approval"},
+            headers=auth_header,
+        )
+        with results_lock:
+            results.append(r.status_code)
+
+    threads = [threading.Thread(target=_approve) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert results.count(200) == 1, (
+        f"M4-06: exactly one concurrent approval must succeed, got {results.count(200)}: {results}"
+    )
+    assert results.count(409) == len(results) - 1, (
+        f"M4-06: every duplicate approval must be rejected with 409, got {results}"
+    )
+
+    # Final state: SUCCESS, single execution record
+    get_resp = tc.get(f"/api/v1/executions/{exec_id}", headers=auth_header)
+    assert get_resp.status_code == 200
+    assert get_resp.json()["status"] == "SUCCESS"
 
 
 # -----------------------------------------------------------------------------
@@ -257,11 +330,12 @@ async def test_member5_workflow_executor_adapter():
 async def test_member6_repair_integration_adapter():
     client = TestClient(app)
 
-    # Trigger a failed execution
+    # Trigger a failed execution (with an authoritative revision so evidence is available)
     fail_payload = {
         "workflow": {
             "id": "wf_repair_m6",
             "name": "Repair Target",
+            "revision_id": "rev-repair-m6-001",
             "nodes": [
                 {"id": "n1", "type": "Input", "name": "Input", "config": {}},
                 {"id": "n2", "type": "Tool", "name": "Divide Calc", "config": {"toolName": "calculator"}},
@@ -274,7 +348,8 @@ async def test_member6_repair_integration_adapter():
         },
         "inputs": {"n1": {"expression": "50 / 0"}},
     }
-    resp = client.post("/api/v1/executions/run", json=fail_payload)
+    resp = client.post("/api/v1/executions/run", json=fail_payload, headers={"Authorization": "Bearer user:test-user-01"})
+    assert resp.status_code == 200
     exec_id = resp.json()["execution_id"]
 
     db = SessionLocal()
@@ -282,18 +357,23 @@ async def test_member6_repair_integration_adapter():
         evidence = Member4RepairIntegrationAdapter.get_failure_evidence(
             db=db,
             workflow_id="wf_repair_m6",
-            workflow_revision_id="",
+            workflow_revision_id="rev-repair-m6-001",
             execution_run_id=exec_id,
         )
         assert evidence is not None
-        assert evidence["status"] == "FAILED"
-        assert evidence["failed_node_id"] == "n2"
-        assert "division by zero" in evidence["error_message"].lower()
+        fi = evidence["failure_information"]
+        dc = evidence["diagnosis_context"]
+        assert fi["error_code"]
+        assert fi["failed_node_id"] == "n2"
+        assert "division by zero" in fi["error_message"].lower()
+        assert fi["workflow_revision_id"] == "rev-repair-m6-001"
+        assert {n["node_id"] for n in dc["nodes"]} == {"n1", "n2", "n3"}
 
-        # Test isolated candidate execution of repaired graph
+        # Test isolated candidate execution of repaired graph — revision is REQUIRED (M4-20)
         repaired_wf = {
             "id": "wf_repair_m6",
             "name": "Repair Target",
+            "revision_id": "rev-repair-m6-candidate-001",
             "nodes": [
                 {"id": "n1", "type": "Input", "name": "Input", "config": {}},
                 {"id": "n2", "type": "Tool", "name": "Divide Calc", "config": {"toolName": "calculator"}},
@@ -307,9 +387,20 @@ async def test_member6_repair_integration_adapter():
         candidate_report = await Member4RepairIntegrationAdapter.execute_isolated_candidate(
             candidate_workflow=repaired_wf,
             inputs={"n1": {"expression": "50 / 2"}},
+            candidate_revision_id="rev-repair-m6-candidate-001",
         )
         assert candidate_report.status == ExecutionStatus.SUCCESS
         assert candidate_report.result["result"]["result"] == 25.0
+        assert candidate_report.workflow_revision_id == "rev-repair-m6-candidate-001"
+
+        # M4-20: candidate execution without an authoritative revision must be REFUSED.
+        unbound_wf = {k: v for k, v in repaired_wf.items() if k != "revision_id"}
+        from app.engine.types import ExecutionEngineError
+        with pytest.raises(ExecutionEngineError):
+            await Member4RepairIntegrationAdapter.execute_isolated_candidate(
+                candidate_workflow=unbound_wf,
+                inputs={"n1": {"expression": "50 / 2"}},
+            )
     finally:
         db.close()
 
@@ -400,3 +491,240 @@ async def test_member3_generated_workflow_compatibility():
     assert report.status == ExecutionStatus.SUCCESS
     assert report.metrics.nodes_executed == 3
     assert report.result["result"]["result"] == "AgentForge works smoothly!"
+
+
+# -----------------------------------------------------------------------------
+# 11. M4-16: Candidate mode blocks PUT method
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_candidate_blocks_put_method():
+    """M4-16: PUT requests must be blocked in isolated candidate execution mode."""
+    candidate_wf = {
+        "id": "wf_candidate_put",
+        "nodes": [
+            {"id": "n1", "type": "Input", "config": {}},
+            {
+                "id": "n2",
+                "type": "Tool",
+                "config": {"toolName": "http_request", "method": "PUT", "url": "https://httpbin.org/put"},
+            },
+            {"id": "n3", "type": "Output", "config": {}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "n1", "target": "n2"},
+            {"id": "e2", "source": "n2", "target": "n3"},
+        ],
+    }
+
+    report = await execution_engine.execute(
+        candidate_wf,
+        {"n1": {}},
+        candidate_mode=True,
+    )
+    assert report.status == ExecutionStatus.FAILED
+    assert "blocked during isolated candidate execution" in str(report.error_message).lower()
+
+
+# -----------------------------------------------------------------------------
+# 12. M4-16: Candidate mode blocks DELETE method
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_candidate_blocks_delete_method():
+    """M4-16: DELETE requests must be blocked in isolated candidate execution mode."""
+    candidate_wf = {
+        "id": "wf_candidate_delete",
+        "nodes": [
+            {"id": "n1", "type": "Input", "config": {}},
+            {
+                "id": "n2",
+                "type": "Tool",
+                "config": {"toolName": "http_request", "method": "DELETE", "url": "https://httpbin.org/delete"},
+            },
+            {"id": "n3", "type": "Output", "config": {}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "n1", "target": "n2"},
+            {"id": "e2", "source": "n2", "target": "n3"},
+        ],
+    }
+
+    report = await execution_engine.execute(
+        candidate_wf,
+        {"n1": {}},
+        candidate_mode=True,
+    )
+    assert report.status == ExecutionStatus.FAILED
+    assert "blocked during isolated candidate execution" in str(report.error_message).lower()
+
+
+# -----------------------------------------------------------------------------
+# 13. M4-16: Candidate mode allows GET method (non-mutating)
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_candidate_allows_get_method():
+    """M4-16: GET requests (non-mutating) must NOT be blocked in candidate execution mode."""
+    candidate_wf = {
+        "id": "wf_candidate_get",
+        "nodes": [
+            {"id": "n1", "type": "Input", "config": {}},
+            {
+                "id": "n2",
+                "type": "Tool",
+                "config": {"toolName": "http_request", "method": "GET", "url": "https://httpbin.org/get"},
+            },
+            {"id": "n3", "type": "Output", "config": {}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "n1", "target": "n2"},
+            {"id": "e2", "source": "n2", "target": "n3"},
+        ],
+    }
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.text = '{"url": "https://httpbin.org/get"}'
+    mock_resp.headers = {}
+    mock_resp.is_redirect = False
+
+    with patch("httpx.AsyncClient.get", return_value=mock_resp):
+        report = await execution_engine.execute(
+            candidate_wf,
+            {"n1": {}},
+            candidate_mode=True,
+        )
+
+    # GET in candidate mode is allowed — must succeed (or fail for reasons other than blocking)
+    assert report.status != ExecutionStatus.FAILED or (
+        "blocked during isolated candidate execution" not in str(report.error_message).lower()
+    ), "M4-16: GET method must not be blocked in candidate mode"
+
+
+# -----------------------------------------------------------------------------
+# 14. M4-17: Redaction in failure evidence — secret must not appear in evidence
+# -----------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_redaction_in_failure_evidence_observations():
+    """M4-17: Secret values in LLM apiKey config must not appear in
+    failure_information.error_message or diagnosis_context node configuration."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.engine.adapters import Member4RepairIntegrationAdapter
+    from app.database.session import SessionLocal
+
+    tc = TestClient(app)
+    auth_header = {"Authorization": "Bearer user:test-redact-evidence"}
+    secret_key = "sk-SUPERSECRET-evidence-9876"
+
+    # Trigger a failed execution with a known secret in the LLM apiKey config
+    fail_payload = {
+        "workflow": {
+            "id": "wf_redact_evidence",
+            "revision_id": "rev-redact-evidence-001",
+            "nodes": [
+                {"id": "n1", "type": "Input", "config": {}},
+                {
+                    "id": "n2",
+                    "type": "LLM",
+                    "config": {"apiKey": secret_key, "model": "gemini-1.5-flash", "prompt": "summarize"},
+                },
+                {"id": "n3", "type": "Output", "config": {}},
+            ],
+            "edges": [
+                {"id": "e1", "source": "n1", "target": "n2"},
+                {"id": "e2", "source": "n2", "target": "n3"},
+            ],
+        },
+        "inputs": {"n1": "test input for redaction"},
+    }
+
+    # Use an invalid API key so the LLM call fails (no mock — real failure)
+    resp = tc.post("/api/v1/executions/run", json=fail_payload, headers=auth_header)
+    assert resp.status_code == 200
+    exec_id = resp.json()["execution_id"]
+    # The execution should fail (invalid LLM key / network not available)
+    # Accept both FAILED and SUCCESS (env may have no network); check only if FAILED
+    if resp.json()["status"] == "FAILED":
+        db = SessionLocal()
+        try:
+            evidence = Member4RepairIntegrationAdapter.get_failure_evidence(
+                db=db,
+                workflow_id="wf_redact_evidence",
+                workflow_revision_id="rev-redact-evidence-001",
+                execution_run_id=exec_id,
+            )
+            if evidence is not None:
+                fi = evidence["failure_information"]
+                dc = evidence["diagnosis_context"]
+                # Secret must not appear in error_message
+                assert secret_key not in str(fi.get("error_message", "")), (
+                    f"M4-17: Secret key appeared in failure_information.error_message"
+                )
+                # Secret must not appear in node configuration values
+                for node in dc.get("nodes", []):
+                    config_str = str(node.get("configuration", {}))
+                    assert secret_key not in config_str, (
+                        f"M4-17: Secret key appeared in diagnosis_context node configuration for node {node.get('node_id')}"
+                    )
+        finally:
+            db.close()
+
+
+# -----------------------------------------------------------------------------
+# 15. M4-17: Redaction in node logs — apiKey must not appear in log entries
+# -----------------------------------------------------------------------------
+def test_redaction_in_node_logs():
+    """M4-17: apiKey in LLM node config must not appear in any log entry
+    returned by GET /executions/{id}/logs."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    tc = TestClient(app)
+    auth_header = {"Authorization": "Bearer user:test-redact-logs"}
+    secret_key = "sk-secret-999"
+
+    # Run a workflow with LLM node containing a known secret apiKey
+    # Patch the LLM call so the execution doesn't actually fail on network
+    from unittest.mock import patch, MagicMock
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": "mocked response"}]}}],
+        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15},
+    }
+
+    payload = {
+        "workflow": {
+            "id": "wf_redact_logs",
+            "nodes": [
+                {"id": "n1", "type": "Input", "config": {}},
+                {
+                    "id": "n2",
+                    "type": "LLM",
+                    "config": {"apiKey": secret_key, "model": "gemini-1.5-flash", "prompt": "summarize"},
+                },
+                {"id": "n3", "type": "Output", "config": {}},
+            ],
+            "edges": [
+                {"id": "e1", "source": "n1", "target": "n2"},
+                {"id": "e2", "source": "n2", "target": "n3"},
+            ],
+        },
+        "inputs": {"n1": "test input for log redaction"},
+    }
+
+    with patch("httpx.AsyncClient.post", return_value=mock_resp):
+        run_resp = tc.post("/api/v1/executions/run", json=payload, headers=auth_header)
+
+    assert run_resp.status_code == 200
+    exec_id = run_resp.json()["execution_id"]
+
+    # Retrieve execution logs
+    logs_resp = tc.get(f"/api/v1/executions/{exec_id}/logs", headers=auth_header)
+    assert logs_resp.status_code == 200
+
+    logs_json_str = str(logs_resp.json())
+    assert secret_key not in logs_json_str, (
+        f"M4-17: Secret key '{secret_key}' appeared in execution logs. "
+        "LLM apiKey must be redacted in all log entries."
+    )

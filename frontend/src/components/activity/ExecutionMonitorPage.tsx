@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
   Play,
@@ -26,6 +26,8 @@ export const ExecutionMonitorPage: React.FC = () => {
     activeAgentName,
     currentExecution,
     runAgentExecution,
+    approveCurrentExecution,
+    rejectCurrentExecution,
     isExecuting,
     repairState,
     repairReport,
@@ -33,9 +35,21 @@ export const ExecutionMonitorPage: React.FC = () => {
     executeAutoRepair,
     setCurrentPage,
     showToast,
+    reloadCurrentExecution,
+    refreshExecutionHistory,
+    backendStatus,
   } = useWorkflow();
 
   const [showLogEvidence, setShowLogEvidence] = useState(true);
+
+  // M4-26: after a page reload, re-fetch the current execution by its exact
+  // server-issued run ID (and refresh history) while the backend is live.
+  useEffect(() => {
+    if (backendStatus === 'connected') {
+      reloadCurrentExecution();
+      refreshExecutionHistory();
+    }
+  }, [reloadCurrentExecution, refreshExecutionHistory, backendStatus]);
 
   const isFailed = currentExecution?.status === 'failed' || repairState.isActive || repairState.stage !== 'idle';
   const isRepaired = currentExecution?.status === 'repaired' || repairState.stage === 'completed' || repairReport !== null;
@@ -115,6 +129,37 @@ export const ExecutionMonitorPage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Human Approval Required Action Banner */}
+      {currentExecution?.steps.some((s) => s.status === 'waiting') && (
+        <div className="p-5 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <Clock className="w-5 h-5 text-amber-600 animate-pulse" />
+            <div>
+              <h4 className="text-sm font-bold text-amber-900">Sign-Off Required</h4>
+              <p className="text-xs text-amber-700">
+                A workflow step is currently paused awaiting manual human verification.
+                {/* M4-26: Show the server-authoritative execution ID for traceability */}
+                <span className="ml-2 font-mono text-[11px] text-amber-600">{currentExecution?.id}</span>
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => rejectCurrentExecution && rejectCurrentExecution('Rejected via Monitor UI')}
+              className="px-4 py-1.5 rounded-full bg-rose-100 hover:bg-rose-200 text-rose-800 text-xs font-semibold border border-rose-300 transition-colors"
+            >
+              Reject Execution
+            </button>
+            <button
+              onClick={() => approveCurrentExecution && approveCurrentExecution('Approved via Monitor UI')}
+              className="px-4 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition-colors"
+            >
+              Approve Step
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Execution Summary Metadata Card */}
       <div className="p-6 rounded-3xl bg-[#FFFFFF] border border-[#E6E5E2] shadow-card grid grid-cols-2 sm:grid-cols-4 gap-4">
@@ -453,6 +498,8 @@ export const ExecutionMonitorPage: React.FC = () => {
                       ? 'bg-amber-50 text-amber-800 border border-amber-200 animate-pulse'
                       : st.status === 'failed'
                       ? 'bg-rose-50 text-rose-800 border border-rose-200'
+                      : st.status === 'skipped'
+                      ? 'bg-slate-50 text-slate-500 border border-slate-200'
                       : 'bg-[#F1F0EE] text-[#8D8D8D]'
                   }`}
                 >
@@ -494,6 +541,8 @@ export const ExecutionMonitorPage: React.FC = () => {
                           ? 'bg-amber-50 text-amber-800'
                           : st.status === 'failed'
                           ? 'bg-rose-50 text-rose-800'
+                          : st.status === 'skipped'
+                          ? 'bg-slate-50 text-slate-500'
                           : 'bg-[#F1F0EE] text-[#8D8D8D]'
                       }`}
                     >

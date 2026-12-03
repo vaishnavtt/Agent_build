@@ -165,3 +165,88 @@ def test_null_token_usage_when_absent():
     assert metrics.total_token_usage is None, (
         f"Expected None token_usage when no tokens consumed, got {metrics.total_token_usage}"
     )
+
+
+# ---------------------------------------------------------------------------
+# M4-18 / M4-22: Timeout & 429 transport accounting and error codes
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_llm_node_timeout_error_code_and_call_count():
+    """M4-18 / M4-22: Mocked timeout in LLM node records 1 attempt, 1 failure, and emits EXECUTION_TIMEOUT."""
+    import httpx
+    from app.engine.handlers.llm_node import LLMNodeHandler
+    from app.engine.types import ExecutionContext
+
+    handler = LLMNodeHandler()
+    node = {
+        "id": "llm_timeout",
+        "name": "LLM Timeout Step",
+        "config": {"apiKey": "test-key", "model": "gemini-1.5-flash"},
+    }
+    context = ExecutionContext(execution_id="exec-to", workflow_id="wf-to")
+
+    with patch("httpx.AsyncClient.post", side_effect=httpx.TimeoutException("Connection timed out")):
+        with pytest.raises(Exception) as excinfo:
+            await handler.execute(node, {"prompt": "hello"}, context)
+
+        err = excinfo.value
+        assert hasattr(err, "error_code")
+        assert err.error_code == ExecutionErrorCode.EXECUTION_TIMEOUT
+        assert handler.api_calls_made == 1
+        assert handler.failed_api_calls == 1
+        assert handler.successful_api_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_llm_node_429_records_failed_attempt():
+    """M4-22: Mocked HTTP 429 records 1 attempt and 1 failure with PROVIDER_FAILURE code."""
+    from app.engine.handlers.llm_node import LLMNodeHandler
+    from app.engine.types import ExecutionContext
+    import httpx
+
+    handler = LLMNodeHandler()
+    node = {
+        "id": "llm_429",
+        "name": "LLM 429 Step",
+        "config": {"apiKey": "test-key", "model": "gemini-1.5-flash"},
+    }
+    context = ExecutionContext(execution_id="exec-429", workflow_id="wf-429")
+
+    mock_resp = MagicMock(spec=httpx.Response)
+    mock_resp.status_code = 429
+    mock_resp.text = "Quota exceeded (RESOURCE_EXHAUSTED)"
+    mock_resp.json.return_value = {"error": {"message": "Quota exceeded"}}
+
+    with patch("httpx.AsyncClient.post", return_value=mock_resp):
+        with pytest.raises(Exception) as excinfo:
+            await handler.execute(node, {"prompt": "hello"}, context)
+
+        err = excinfo.value
+        assert hasattr(err, "error_code")
+        assert err.error_code == ExecutionErrorCode.PROVIDER_FAILURE
+        assert handler.api_calls_made == 1
+        assert handler.failed_api_calls == 1
+        assert handler.successful_api_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_workflow_level_timeout_sets_execution_timeout_code():
+    """M4-18: Workflow-level timeout emits EXECUTION_TIMEOUT error code in the execution report."""
+    workflow = {
+        "id": "wf_overall_to",
+        "configuration": {"timeoutSeconds": 0.001},  # extremely small timeout
+        "nodes": [
+            {"id": "n_in", "type": "Input", "config": {}},
+            {"id": "n_out", "type": "Output", "config": {}},
+        ],
+        "edges": [{"id": "e1", "source": "n_in", "target": "n_out"}],
+    }
+    async def _mock_sleep(*args, **kwargs):
+        await asyncio.sleep(0.5)
+
+    with patch("app.engine.handlers.input_node.InputNodeHandler.execute", side_effect=_mock_sleep):
+        report = await execution_engine.execute(workflow, {})
+        assert report.status == ExecutionStatus.FAILED
+        assert report.error_code == ExecutionErrorCode.EXECUTION_TIMEOUT.value
+        assert "timed out" in (report.error_message or "").lower()

@@ -1,5 +1,6 @@
 import json
-from typing import Dict, Any
+import uuid
+from typing import Any, Dict, List, Optional
 import httpx
 from app.core.config import settings
 from app.engine.handlers.base import BaseNodeHandler, get_node_meta
@@ -16,8 +17,44 @@ from app.schemas.execution import TokenUsage
 class LLMNodeHandler(BaseNodeHandler):
     """Handler for Gemini LLM reasoning nodes with actual API call and token tracking."""
 
+    PROVIDER_NAME = "gemini"
+
     def __init__(self):
         super().__init__("LLM")
+        # M4-22: Per-attempt provider transport records
+        self.provider_attempts: List[Dict[str, Any]] = []
+
+    def _record_attempt(
+        self,
+        model: str,
+        status: str,
+        error_code: Optional[str] = None,
+        input_tokens: Optional[int] = None,
+        output_tokens: Optional[int] = None,
+        retry_of: Optional[str] = None,
+    ) -> str:
+        """Records a single physical provider transport attempt (M4-22).
+
+        The attempt is registered immediately at dispatch time (before awaiting
+        the response), so timeouts and 429s are always captured.
+        Returns the attempt_id for retry linkage.
+        """
+        attempt_id = f"att-{uuid.uuid4().hex[:12]}"
+        self.provider_attempts.append(
+            {
+                "attempt_id": attempt_id,
+                "provider": self.PROVIDER_NAME,
+                "model": model,
+                "status": status,
+                "error_code": error_code,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "success": status == "success",
+                "retry_of": retry_of,
+                "recorded_at_dispatch": True,
+            }
+        )
+        return attempt_id
 
     async def execute(
         self,
@@ -86,17 +123,32 @@ class LLMNodeHandler(BaseNodeHandler):
 
         async with httpx.AsyncClient(timeout=60.0) as client:
             self.api_calls_made += 1
+            # M4-22: Register attempt immediately at dispatch (before awaiting response)
+            attempt_id = self._record_attempt(model=model, status="pending")
             try:
                 resp = await client.post(endpoint, json=payload)
             except httpx.TimeoutException:
                 self.failed_api_calls += 1
+                # Update the attempt record with the timeout result
+                for a in self.provider_attempts:
+                    if a["attempt_id"] == attempt_id:
+                        a["status"] = "timeout"
+                        a["error_code"] = ExecutionErrorCode.EXECUTION_TIMEOUT.value
+                        a["success"] = False
+                        break
                 raise NodeExecutionError(
                     f"Gemini API call timed out after 60 seconds for node '{node_name}'.",
                     node_id=node_id,
-                    error_code=ExecutionErrorCode.PROVIDER_FAILURE,
+                    error_code=ExecutionErrorCode.EXECUTION_TIMEOUT,
                 )
             except Exception as e:
                 self.failed_api_calls += 1
+                for a in self.provider_attempts:
+                    if a["attempt_id"] == attempt_id:
+                        a["status"] = "network_error"
+                        a["error_code"] = ExecutionErrorCode.PROVIDER_FAILURE.value
+                        a["success"] = False
+                        break
                 raise NodeExecutionError(
                     redact_text(f"Network error communicating with Gemini API: {str(e)}"),
                     node_id=node_id,
@@ -105,6 +157,12 @@ class LLMNodeHandler(BaseNodeHandler):
 
         if resp.status_code != 200:
             self.failed_api_calls += 1
+            for a in self.provider_attempts:
+                if a["attempt_id"] == attempt_id:
+                    a["status"] = f"http_{resp.status_code}"
+                    a["error_code"] = ExecutionErrorCode.PROVIDER_FAILURE.value
+                    a["success"] = False
+                    break
             error_detail = resp.text
             try:
                 err_json = resp.json()
@@ -118,6 +176,12 @@ class LLMNodeHandler(BaseNodeHandler):
             )
 
         self.successful_api_calls += 1
+        # Update the attempt record with token usage and success status
+        for a in self.provider_attempts:
+            if a["attempt_id"] == attempt_id:
+                a["status"] = "success"
+                a["success"] = True
+                break
         try:
             resp_data = resp.json()
         except Exception as exc:
@@ -140,6 +204,17 @@ class LLMNodeHandler(BaseNodeHandler):
         parts = candidates[0].get("content", {}).get("parts", [])
         response_text = "".join(part.get("text", "") for part in parts)
 
+        # M4-08: a 200 response whose candidate parts carry no text is a
+        # malformed provider output — it must NOT be treated as a successful
+        # (empty) generation.  No fake success.
+        if not response_text.strip():
+            raise NodeExecutionError(
+                f"Gemini returned no text content on node '{node_name}' "
+                "(empty candidate parts).",
+                node_id=node_id,
+                error_code=ExecutionErrorCode.PROVIDER_FAILURE,
+            )
+
         # Extract actual provider token usage (M4-22: unavailable token usage remains null, not zero)
         usage_meta = resp_data.get("usageMetadata")
         if usage_meta and isinstance(usage_meta, dict):
@@ -151,6 +226,12 @@ class LLMNodeHandler(BaseNodeHandler):
                 completion_tokens=completion_tokens,
                 total_tokens=total_tokens,
             )
+            # Update attempt record with token counts
+            for a in self.provider_attempts:
+                if a["attempt_id"] == attempt_id:
+                    a["input_tokens"] = prompt_tokens
+                    a["output_tokens"] = completion_tokens
+                    break
         else:
             self.token_usage = None
 

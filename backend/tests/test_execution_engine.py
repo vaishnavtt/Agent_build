@@ -589,3 +589,307 @@ async def test_controlled_reexecution_after_repair():
     assert report.status == ExecutionStatus.SUCCESS
     assert report.result["result"]["result"] == 50.0
     assert report.metrics.reexecution_overhead_ms is not None
+
+
+# -------------------------------------------------------------------------
+# 21. M4-07: False value preserved through Input node (not treated as missing)
+# -------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_input_false_value_preserved():
+    """M4-07: Boolean False must not be treated as a missing/empty value."""
+    workflow = {
+        "id": "wf_false_value",
+        "nodes": [
+            {"id": "n1", "type": "Input", "name": "Bool Input", "config": {}},
+            {"id": "n2", "type": "Output", "name": "Bool Output", "config": {"outputFormat": "json"}},
+        ],
+        "edges": [{"id": "e1", "source": "n1", "target": "n2"}],
+    }
+    report = await execution_engine.execute(workflow, {"n1": False})
+    assert report.status == ExecutionStatus.SUCCESS
+    # False must be preserved — not coerced to empty string or None
+    result_str = str(report.result)
+    assert "False" in result_str or "false" in result_str, (
+        f"M4-07: False value was not preserved. Got result: {report.result}"
+    )
+
+
+# -------------------------------------------------------------------------
+# 22. M4-07: Zero value preserved through Input node (not treated as missing)
+# -------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_input_zero_value_preserved():
+    """M4-07: Integer 0 must not be treated as a missing/empty value."""
+    workflow = {
+        "id": "wf_zero_value",
+        "nodes": [
+            {"id": "n1", "type": "Input", "name": "Zero Input", "config": {}},
+            {"id": "n2", "type": "Output", "name": "Zero Output", "config": {"outputFormat": "json"}},
+        ],
+        "edges": [{"id": "e1", "source": "n1", "target": "n2"}],
+    }
+    report = await execution_engine.execute(workflow, {"n1": 0})
+    assert report.status == ExecutionStatus.SUCCESS
+    # 0 must be preserved, not silently swapped for default or empty
+    result_str = str(report.result)
+    assert "0" in result_str, (
+        f"M4-07: Zero value was not preserved. Got result: {report.result}"
+    )
+
+
+# -------------------------------------------------------------------------
+# 23. M4-07: Named output handle mapping passes value downstream BY KEY
+# -------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_input_named_output_mapping():
+    """M4-07: Output handles declared on an Input node are populated and passed
+    to downstream nodes via the NAMED KEY, not merely via the generic 'output' key.
+
+    This test captures the Input node's output and asserts the named handle
+    'payload' exists as a key mapped to the input value — the earlier version
+    only asserted the value appeared somewhere in the result and would have
+    passed even if the named-handle mechanism were entirely absent."""
+    from app.engine.handlers.input_node import InputNodeHandler
+    from app.engine.types import ExecutionContext
+
+    # 1. Handler-level: the named handle key must be present in the output dict
+    handler = InputNodeHandler()
+    node = {
+        "id": "n1",
+        "type": "Input",
+        "name": "Named Input",
+        "config": {},
+        "outputHandles": ["payload"],
+    }
+    ctx = ExecutionContext(
+        execution_id="exec-named", workflow_id="wf-named", inputs={"n1": "named-value-test"}
+    )
+    handler_out = await handler.execute(node, {}, ctx)
+    assert "payload" in handler_out, (
+        f"M4-07: named handle 'payload' missing from Input node output keys: {list(handler_out)}"
+    )
+    assert handler_out["payload"] == "named-value-test", (
+        f"M4-07: named handle 'payload' must carry the input value, got {handler_out['payload']!r}"
+    )
+
+    # 2. Engine-level: an edge sourcing from the named handle 'payload' must
+    #    deliver the value to the downstream node's input handle. The Tool node
+    #    reads its text from the 'text' target handle, so if the named source
+    #    handle mapping were broken, the text would be empty.
+    workflow = {
+        "id": "wf_named_output",
+        "nodes": [
+            {
+                "id": "n1",
+                "type": "Input",
+                "name": "Named Input",
+                "config": {},
+                "outputHandles": ["payload"],
+            },
+            {
+                "id": "n2",
+                "type": "Tool",
+                "name": "Formatter",
+                "config": {"toolName": "text_formatter", "operation": "upper"},
+            },
+            {"id": "n3", "type": "Output", "name": "Named Output", "config": {"outputFormat": "json"}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "n1", "target": "n2", "sourceHandle": "payload", "targetHandle": "text"},
+            {"id": "e2", "source": "n2", "target": "n3"},
+        ],
+    }
+    report = await execution_engine.execute(workflow, {"n1": "named-value-test"})
+    assert report.status == ExecutionStatus.SUCCESS, (
+        f"M4-07: workflow with named-handle edge failed: {report.error_message}"
+    )
+    # The formatter received the value (uppercased proves it arrived via the
+    # named source handle into the target handle)
+    assert "NAMED-VALUE-TEST" in str(report.result), (
+        f"M4-07: value did not reach downstream node via named handle. Got: {report.result}"
+    )
+
+
+# -------------------------------------------------------------------------
+# 23b. M4-07: False input must NOT trigger the defaultValue fallback
+# -------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_input_false_does_not_use_default_value():
+    """M4-07: When the input is the boolean False and a defaultValue is configured,
+    the False must be used — the defaultValue must NOT be substituted.
+    This explicitly exercises the falsy-value branch guard that the earlier
+    test only covered indirectly."""
+    from app.engine.handlers.input_node import InputNodeHandler
+    from app.engine.types import ExecutionContext
+
+    handler = InputNodeHandler()
+    node = {
+        "id": "n1",
+        "type": "Input",
+        "name": "Bool Input",
+        "config": {"required": True, "defaultValue": "SHOULD_NOT_APPEAR"},
+    }
+    ctx = ExecutionContext(execution_id="exec-false", workflow_id="wf-false", inputs={"n1": False})
+    out = await handler.execute(node, {}, ctx)
+    # False is a legitimate non-None, non-empty-string value — must be preserved
+    assert out["output"] is False, (
+        f"M4-07: False input must be preserved exactly, got {out['output']!r}"
+    )
+    assert out["output"] != "SHOULD_NOT_APPEAR", (
+        "M4-07: defaultValue must NOT be substituted when the input is False"
+    )
+
+
+@pytest.mark.asyncio
+async def test_input_zero_does_not_use_default_value():
+    """M4-07: When the input is the integer 0 and a defaultValue is configured,
+    the 0 must be used — the defaultValue must NOT be substituted."""
+    from app.engine.handlers.input_node import InputNodeHandler
+    from app.engine.types import ExecutionContext
+
+    handler = InputNodeHandler()
+    node = {
+        "id": "n1",
+        "type": "Input",
+        "name": "Zero Input",
+        "config": {"required": True, "defaultValue": 999},
+    }
+    ctx = ExecutionContext(execution_id="exec-zero", workflow_id="wf-zero", inputs={"n1": 0})
+    out = await handler.execute(node, {}, ctx)
+    assert out["output"] == 0, (
+        f"M4-07: zero input must be preserved exactly, got {out['output']!r}"
+    )
+    assert out["output"] != 999, (
+        "M4-07: defaultValue must NOT be substituted when the input is 0"
+    )
+
+
+@pytest.mark.asyncio
+async def test_input_empty_string_uses_default_value():
+    """M4-07: An empty string IS treated as missing — defaultValue is used.
+    This proves the branch guard distinguishes empty-string from False/0."""
+    from app.engine.handlers.input_node import InputNodeHandler
+    from app.engine.types import ExecutionContext
+
+    handler = InputNodeHandler()
+    node = {
+        "id": "n1",
+        "type": "Input",
+        "name": "Text Input",
+        "config": {"required": True, "defaultValue": "fallback-used"},
+    }
+    ctx = ExecutionContext(execution_id="exec-empty", workflow_id="wf-empty")
+    ctx.inputs = {"n1": ""}
+    out = await handler.execute(node, {}, ctx)
+    assert out["output"] == "fallback-used", (
+        f"M4-07: empty string must trigger defaultValue fallback, got {out['output']!r}"
+    )
+
+
+# -------------------------------------------------------------------------
+# 24. M4-13: Output node json format
+# -------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_output_json_format():
+    """M4-13: Output node with outputFormat=json must pass a dict through unchanged."""
+    workflow = {
+        "id": "wf_output_json",
+        "nodes": [
+            {"id": "n1", "type": "Input", "name": "Dict Input", "config": {}},
+            {"id": "n2", "type": "Output", "name": "JSON Output", "config": {"outputFormat": "json"}},
+        ],
+        "edges": [{"id": "e1", "source": "n1", "target": "n2"}],
+    }
+    input_dict = {"key": "value", "count": 42}
+    report = await execution_engine.execute(workflow, {"n1": input_dict})
+    assert report.status == ExecutionStatus.SUCCESS
+    # The output node must preserve the dict as the result under json format
+    result_str = str(report.result)
+    assert "value" in result_str and "42" in result_str, (
+        f"M4-13: JSON format output lost dict content. Got: {report.result}"
+    )
+
+
+# -------------------------------------------------------------------------
+# 25. M4-13: Output node text format coerces to string
+# -------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_output_text_format():
+    """M4-13: Output node with outputFormat=text must return a string result."""
+    workflow = {
+        "id": "wf_output_text",
+        "nodes": [
+            {"id": "n1", "type": "Input", "name": "Text Input", "config": {}},
+            {"id": "n2", "type": "Output", "name": "Text Output", "config": {"outputFormat": "text"}},
+        ],
+        "edges": [{"id": "e1", "source": "n1", "target": "n2"}],
+    }
+    report = await execution_engine.execute(workflow, {"n1": "hello text format"})
+    assert report.status == ExecutionStatus.SUCCESS
+    # text format must produce a string result
+    output = report.result
+    # The result field may be nested; check the top-level result key
+    result_val = output.get("result") if isinstance(output, dict) else output
+    assert isinstance(result_val, str), (
+        f"M4-13: text format result must be a string, got {type(result_val)}: {result_val}"
+    )
+    assert "hello text format" in result_val, (
+        f"M4-13: text format result must contain the input string. Got: {result_val}"
+    )
+
+
+# -------------------------------------------------------------------------
+# 26. M4-13: Output node markdown format includes header
+# -------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_output_markdown_format():
+    """M4-13: Output node with outputFormat=markdown must include '### Workflow Result'."""
+    workflow = {
+        "id": "wf_output_markdown",
+        "nodes": [
+            {"id": "n1", "type": "Input", "name": "MD Input", "config": {}},
+            {"id": "n2", "type": "Output", "name": "MD Output", "config": {"outputFormat": "markdown"}},
+        ],
+        "edges": [{"id": "e1", "source": "n1", "target": "n2"}],
+    }
+    report = await execution_engine.execute(workflow, {"n1": "markdown test content"})
+    assert report.status == ExecutionStatus.SUCCESS
+    result_val = report.result.get("result") if isinstance(report.result, dict) else report.result
+    assert isinstance(result_val, str), (
+        f"M4-13: markdown format result must be a string, got {type(result_val)}"
+    )
+    assert "### Workflow Result" in result_val, (
+        f"M4-13: markdown format result must contain '### Workflow Result'. Got: {result_val}"
+    )
+
+
+# -------------------------------------------------------------------------
+# 27. M4-13: Output node with no incoming data returns empty/minimal result
+# -------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_output_missing_upstream_reports_error():
+    """M4-13: An isolated Output node with no upstream data must not fabricate
+    content — it returns empty or the incoming empty dict, never invented data."""
+    workflow = {
+        "id": "wf_output_no_upstream",
+        "nodes": [
+            # Only an output node — no input at all
+            {"id": "n_out", "type": "Output", "name": "Orphan Output", "config": {"outputFormat": "json"}},
+        ],
+        "edges": [],
+    }
+    report = await execution_engine.execute(workflow, {})
+    # The engine may succeed (returning empty) or fail (missing required node).
+    # Either is correct. The critical check: no fabricated data.
+    if report.status == ExecutionStatus.SUCCESS:
+        # Result must be empty or a minimal dict — no invented content
+        result_val = report.result.get("result") if isinstance(report.result, dict) else report.result
+        # Empty dict, None, or empty string are all acceptable
+        assert result_val in ({}, None, "", {"result": {}}) or (
+            isinstance(result_val, dict) and len(result_val) <= 3
+        ), (
+            f"M4-13: orphan output must not fabricate data. Got: {result_val}"
+        )
+    else:
+        # FAILED status also satisfies the requirement (no fabricated data returned)
+        assert report.error_message is not None

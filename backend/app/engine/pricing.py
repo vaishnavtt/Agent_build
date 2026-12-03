@@ -55,23 +55,37 @@ def calculate_estimated_cost_usd(
     model: Optional[str],
     prompt_tokens: int,
     completion_tokens: int,
-) -> float:
+) -> Optional[float]:
     """Calculates estimated execution cost in USD based on verified model rates.
 
-    Safely handles missing or zero token counts and falls back to base model pricing.
+    M4-23: Price per verified model/rate basis, report unknown as null.
+    Never substitute another model's rate for unknown prices.
+    Distinguishes measured zero from unknown cost.
+
+    Rules:
+    - Zero tokens from a known model → $0.00 (measurably zero cost)
+    - Zero tokens from an unknown/null model → None (cost unavailable, not zero)
+    - Positive tokens from a known model → calculated cost
+    - Positive tokens from an unknown/null model → None (cost unavailable)
     """
+    # Resolve model rates first so we know if the model is known
+    rates = None
+    if model:
+        model_key = model.strip().lower()
+        rates = MODEL_PRICING.get(model_key)
+        if not rates:
+            for known_key in MODEL_PRICING:
+                if known_key in model_key or model_key in known_key:
+                    rates = MODEL_PRICING[known_key]
+                    break
+
+    if rates is None:
+        # M4-23: Unknown or missing model → cost unavailable regardless of token count
+        return None
+
+    # Known model: zero tokens = measurably zero cost; positive tokens = calculated cost
     if prompt_tokens <= 0 and completion_tokens <= 0:
         return 0.0
-
-    model_key = (model or DEFAULT_MODEL_FALLBACK).strip().lower()
-    rates = MODEL_PRICING.get(model_key)
-    if not rates:
-        for known_key in MODEL_PRICING:
-            if known_key in model_key or model_key in known_key:
-                rates = MODEL_PRICING[known_key]
-                break
-    if not rates:
-        rates = MODEL_PRICING[DEFAULT_MODEL_FALLBACK]
 
     prompt_cost = (max(0, prompt_tokens) / 1_000_000.0) * rates["prompt_rate_per_m"]
     completion_cost = (max(0, completion_tokens) / 1_000_000.0) * rates["completion_rate_per_m"]

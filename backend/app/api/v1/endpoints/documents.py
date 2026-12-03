@@ -4,7 +4,7 @@ import re
 import uuid
 from pathlib import Path
 from typing import Dict, Any, Optional
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 
 from app.core.security import HostPrincipal, get_current_principal
@@ -41,6 +41,53 @@ def _load_metadata() -> Dict[str, Any]:
 def _save_metadata(meta: Dict[str, Any]) -> None:
     meta_file = _get_metadata_file()
     meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+
+def _cleanup_orphaned_uploads(max_age_hours: int = 24) -> int:
+    """Removes upload files whose metadata entry is absent (orphaned by failed uploads).
+
+    This function is callable on demand but is NOT wired to any automatic process.
+    It is a local provision that keeps in-root storage from accumulating unbounded
+    orphaned files left by interrupted uploads.
+
+    Args:
+        max_age_hours: Only remove orphaned files older than this many hours (default 24).
+                       Files younger than this threshold are considered in-flight.
+
+    Returns:
+        Number of orphaned files removed.
+    """
+    upload_dir = _get_upload_dir()
+    metadata = _load_metadata()
+    # Build set of stored_filenames that have valid metadata entries
+    known_stored_names = {v.get("stored_filename") for v in metadata.values() if v.get("stored_filename")}
+
+    cutoff_time = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+    removed = 0
+
+    for file_path in upload_dir.iterdir():
+        # Skip the metadata file itself and any hidden/system files not matching the doc pattern
+        if file_path.name.startswith(".") or not file_path.is_file():
+            continue
+        # Only consider files that follow the doc_<id>_<name>.<ext> naming pattern
+        if not file_path.name.startswith("doc_"):
+            continue
+        # If this file is referenced in metadata, it is valid — leave it alone
+        if file_path.name in known_stored_names:
+            continue
+        # Orphaned candidate: check age before removing (spare recently-written files)
+        try:
+            mtime = datetime.fromtimestamp(file_path.stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            continue
+        if mtime < cutoff_time:
+            try:
+                file_path.unlink()
+                removed += 1
+            except OSError:
+                pass  # Best-effort: skip files that cannot be removed
+
+    return removed
 
 
 def resolve_document_file(document_id: str, owner_id: Optional[str] = None) -> Path:

@@ -92,7 +92,7 @@ export interface ExecutionStep {
   componentName: string;
   componentType: ComponentType;
   activity: string;
-  status: 'completed' | 'processing' | 'failed' | 'waiting';
+  status: 'completed' | 'processing' | 'failed' | 'waiting' | 'skipped';
   timestamp: string;
   duration?: string;
   details?: string;

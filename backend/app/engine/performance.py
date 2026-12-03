@@ -1,5 +1,5 @@
 import time
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
 from app.schemas.execution import ExecutionMetrics, TokenUsage, ExecutionStatus
 from app.engine.pricing import calculate_estimated_cost_usd
 
@@ -15,6 +15,7 @@ class ExecutionPerformanceMonitor:
         prior_node_durations: Optional[Dict[str, float]] = None,
         prior_api_calls: int = 0,
         prior_token_usage: Optional[TokenUsage] = None,
+        prior_model_token_usage: Optional[Dict[str, List[int]]] = None,
         prior_nodes_executed: int = 0,
         prior_nodes_skipped: int = 0,
         prior_nodes_failed: int = 0,
@@ -39,6 +40,15 @@ class ExecutionPerformanceMonitor:
         self.failed_node_id: Optional[str] = prior_failed_node_id
         self.reexecution_overhead_ms: Optional[float] = None
         self.model_used: Optional[str] = None
+        # M4-23: per-model token accounting so mixed-model runs price each
+        # model at its own rate instead of the last-seen model's rate.
+        # Seeded from the persisted context on resume (M4-24).
+        # model -> [prompt_tokens, completion_tokens]
+        self.model_token_usage: Dict[str, List[int]] = {
+            k: list(v) for k, v in (prior_model_token_usage or {}).items()
+        }
+        # M4-22: Accumulated per-attempt provider transport records
+        self.provider_attempts: List[Dict[str, Any]] = []
 
     def start_node(self, node_id: str) -> None:
         self._node_start_times[node_id] = time.perf_counter()
@@ -75,6 +85,10 @@ class ExecutionPerformanceMonitor:
             self.prompt_tokens += token_usage.prompt_tokens
             self.completion_tokens += token_usage.completion_tokens
             self.total_tokens += token_usage.total_tokens
+            if model_name:
+                mt = self.model_token_usage.setdefault(model_name, [0, 0])
+                mt[0] += token_usage.prompt_tokens
+                mt[1] += token_usage.completion_tokens
 
         return duration_ms
 
@@ -86,17 +100,35 @@ class ExecutionPerformanceMonitor:
         total_duration = round(self._prior_duration_ms + elapsed_ms, 2)
         total_tokens_obj = None
         estimated_cost: Optional[float] = None
+        cost_currency: Optional[str] = None
+        pricing_basis_version: Optional[str] = None
         if self.has_tokens:
             total_tokens_obj = TokenUsage(
                 prompt_tokens=self.prompt_tokens,
                 completion_tokens=self.completion_tokens,
                 total_tokens=self.total_tokens,
             )
-            estimated_cost = calculate_estimated_cost_usd(
-                self.model_used or default_model,
-                self.prompt_tokens,
-                self.completion_tokens,
-            )
+            if self.model_token_usage:
+                # M4-23: mixed-model runs price each model at its own rate.
+                # Any model with unknown pricing makes the overall estimate
+                # unavailable (None), never a substituted rate.
+                per_model_costs: List[Optional[float]] = []
+                for m, (p, c) in self.model_token_usage.items():
+                    per_model_costs.append(calculate_estimated_cost_usd(m, p, c))
+                if any(c is None for c in per_model_costs):
+                    estimated_cost = None
+                else:
+                    estimated_cost = round(sum(c for c in per_model_costs if c is not None), 6)
+            else:
+                estimated_cost = calculate_estimated_cost_usd(
+                    self.model_used or default_model,
+                    self.prompt_tokens,
+                    self.completion_tokens,
+                )
+            # M4-23: Include pricing basis metadata when cost is available
+            if estimated_cost is not None:
+                cost_currency = "USD"
+                pricing_basis_version = "gemini-pricing-2024-q4"
 
         return ExecutionMetrics(
             execution_id=self.execution_id,
@@ -108,6 +140,9 @@ class ExecutionPerformanceMonitor:
             failed_api_calls=self.failed_api_calls,
             total_token_usage=total_tokens_obj,
             estimated_cost_usd=estimated_cost,
+            cost_currency=cost_currency,
+            pricing_basis_version=pricing_basis_version,
+            provider_attempts=list(self.provider_attempts),
             nodes_executed=self.nodes_executed,
             nodes_skipped=self.nodes_skipped,
             nodes_failed=self.nodes_failed,

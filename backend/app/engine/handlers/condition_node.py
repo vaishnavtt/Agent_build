@@ -105,6 +105,24 @@ class ConditionNodeHandler(BaseNodeHandler):
             actual_cmp = actual
             expected_cmp = expected
 
+        # M4-11: missing values and incompatible operand types must never crash
+        # the engine. Any ordered/comparison operator that cannot be evaluated
+        # deterministically resolves to the FALSE branch (skipped path).
+        _ORDERED = (">", "greater_than", "gt", "<", "less_than", "lt",
+                    ">=", "greater_than_or_equal", "gte",
+                    "<=", "less_than_or_equal", "lte")
+        if actual is None or expected is None:
+            if operator in _ORDERED or operator in ("contains", "in", "not_contains", "not_in",
+                                                     "starts_with", "ends_with", "regex"):
+                return False
+        elif operator in _ORDERED and isinstance(actual_cmp, str) and isinstance(expected_cmp, str):
+            # Mixed incomparable string operands for an ordering operator: false branch.
+            try:
+                actual_cmp = float(actual_cmp)
+                expected_cmp = float(expected_cmp)
+            except (ValueError, TypeError):
+                return False
+
         if operator in ("==", "equals", "eq", "is"):
             return actual_cmp == expected_cmp
         elif operator in ("!=", "not_equals", "neq", "is_not"):

@@ -95,7 +95,8 @@ class WorkflowExecutionEngine:
             prior_duration_ms=context.total_duration_ms,
             prior_node_durations=context.node_durations,
             prior_api_calls=context.total_api_calls,
-            prior_token_usage=context.total_token_usage,
+            prior_token_usage=context.total_token_usage if context.total_token_usage.total_tokens > 0 else None,
+            prior_model_token_usage=context.model_token_usage,
             prior_nodes_executed=prior_executed,
             prior_nodes_skipped=prior_skipped,
             prior_nodes_failed=prior_failed,
@@ -149,6 +150,7 @@ class WorkflowExecutionEngine:
                     perf_monitor.start_node(node_id)
                     context.node_states[node_id] = ExecutionStatus.RUNNING
 
+                    handler = None
                     try:
                         handler = get_handler_for_node(node_type)
                         node_output = await handler.execute(node, incoming_data, context)
@@ -158,6 +160,8 @@ class WorkflowExecutionEngine:
                             if isinstance(node_output, dict)
                             else None
                         )
+                        # M4-22: Collect per-attempt provider transport records
+                        handler_attempts = getattr(handler, "provider_attempts", [])
                         duration_ms = perf_monitor.end_node(
                             node_id,
                             ExecutionStatus.SUCCESS,
@@ -167,6 +171,8 @@ class WorkflowExecutionEngine:
                             token_usage=handler.token_usage,
                             model_name=model_name,
                         )
+                        if handler_attempts:
+                            perf_monitor.provider_attempts.extend(handler_attempts)
 
                         context.node_outputs[node_id] = node_output
                         context.node_states[node_id] = ExecutionStatus.SUCCESS
@@ -177,6 +183,11 @@ class WorkflowExecutionEngine:
                             context.total_token_usage.prompt_tokens += handler.token_usage.prompt_tokens
                             context.total_token_usage.completion_tokens += handler.token_usage.completion_tokens
                             context.total_token_usage.total_tokens += handler.token_usage.total_tokens
+                            # M4-24: per-model attribution for cross-restart pricing
+                            if model_name:
+                                mt = context.model_token_usage.setdefault(model_name, [0, 0])
+                                mt[0] += handler.token_usage.prompt_tokens
+                                mt[1] += handler.token_usage.completion_tokens
 
                         if node_type == "Condition" or str(node_type).lower() == "condition":
                             branch_taken = node_output.get("branch", "true")
@@ -246,7 +257,24 @@ class WorkflowExecutionEngine:
                         )
 
                     except Exception as ne:
-                        duration_ms = perf_monitor.end_node(node_id, ExecutionStatus.FAILED)
+                        handler_api_calls = getattr(handler, "api_calls_made", 0) if handler else 0
+                        handler_success_calls = getattr(handler, "successful_api_calls", 0) if handler else 0
+                        handler_failed_calls = getattr(handler, "failed_api_calls", 0) if handler else 0
+                        handler_attempts = getattr(handler, "provider_attempts", []) if handler else []
+                        # If a transport-level error occurred (e.g. 429 or timeout) without setting failed_api_calls
+                        if handler_api_calls > 0 and handler_failed_calls == 0 and handler_success_calls == 0:
+                            handler_failed_calls = handler_api_calls
+
+                        duration_ms = perf_monitor.end_node(
+                            node_id,
+                            ExecutionStatus.FAILED,
+                            api_calls=handler_api_calls,
+                            successful_api_calls=handler_success_calls,
+                            failed_api_calls=handler_failed_calls,
+                        )
+                        if handler_attempts:
+                            perf_monitor.provider_attempts.extend(handler_attempts)
+                        context.total_api_calls += handler_api_calls
                         err_msg = redact_text(str(ne))
                         err_code = getattr(ne, "error_code", ExecutionErrorCode.UNKNOWN_ERROR)
                         err_edge_id = getattr(ne, "edge_id", None)
@@ -352,6 +380,7 @@ class WorkflowExecutionEngine:
                 end_time=context.end_time,
                 total_duration_ms=metrics.total_duration_ms,
                 error_message=f"Workflow execution timed out after {timeout_seconds}s.",
+                error_code=ExecutionErrorCode.EXECUTION_TIMEOUT.value,
                 node_logs=context.logs,
                 metrics=metrics,
             )
@@ -405,7 +434,8 @@ class WorkflowExecutionEngine:
                 prior_duration_ms=context.total_duration_ms,
                 prior_node_durations=context.node_durations,
                 prior_api_calls=context.total_api_calls,
-                prior_token_usage=context.total_token_usage,
+                prior_token_usage=context.total_token_usage if context.total_token_usage.total_tokens > 0 else None,
+                prior_model_token_usage=context.model_token_usage,
                 prior_nodes_executed=prior_executed,
                 prior_nodes_skipped=prior_skipped,
                 prior_nodes_failed=1,
