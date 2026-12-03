@@ -157,4 +157,7 @@ async def run_reliability_scenarios(
         max_scenarios=req.max_scenarios,
         timeout_seconds=req.timeout_seconds,
         structured_requirements=req.structured_requirements,
+        # M1 has not supplied an immutable revision ID; keep execution evidence
+        # blocked instead of manufacturing a snapshot identity.
+        expected_snapshot_id=None,
     )

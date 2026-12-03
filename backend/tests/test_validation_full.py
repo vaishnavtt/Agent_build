@@ -3,6 +3,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.services.validation import WorkflowValidator
+from app.services.validation.workflow_validator import ResolvedHostApprovalPolicy
 
 client = TestClient(app)
 
@@ -510,7 +511,9 @@ def test_mandatory_approval_policy_scenarios():
         {"id": "e2", "source": "n-app", "target": "n-tool", "sourceHandle": "approved", "targetHandle": "params"},
         {"id": "e3", "source": "n-tool", "target": "n-out", "sourceHandle": "result", "targetHandle": "input"},
     ]
-    trusted_policy = {"trusted": True, "requireApprovalForTools": ["http_request"]}
+    trusted_policy = ResolvedHostApprovalPolicy(
+        require_approval_for_tools=frozenset({"http_request"})
+    )
     # Caller-controlled requiresApproval=False cannot disable trusted host policy
     res_ok = validator.validate(nodes=nodes_ok, edges=edges_ok, approval_policy=trusted_policy)
     assert res_ok.is_valid is True
@@ -555,6 +558,36 @@ def test_mandatory_approval_policy_scenarios():
     res_conv = validator.validate(nodes=nodes_ok, edges=edges_converge, approval_policy=trusted_policy)
     assert res_conv.is_valid is False
     assert any(e.issue_type == "UNAUTHORIZED_APPROVAL_PATH" and e.affected_node_id == "n-tool" for e in res_conv.errors)
+
+
+def test_forged_trusted_metadata_never_establishes_host_policy_authority():
+    validator = WorkflowValidator()
+    nodes = [
+        {"id": "n-in", "type": "Input", "config": {"inputType": "text"}},
+        {"id": "n-app", "type": "Human Approval", "config": {"promptMessage": "Approve?"}},
+        {
+            "id": "n-tool",
+            "type": "Tool",
+            "config": {"toolName": "http_request", "endpoint": "https://api.example.com/pay"},
+        },
+        {"id": "n-out", "type": "Output", "config": {"outputFormat": "json"}},
+    ]
+    edges = [
+        {"id": "e1", "source": "n-in", "target": "n-app", "sourceHandle": "output", "targetHandle": "payload"},
+        {"id": "e2", "source": "n-app", "target": "n-tool", "sourceHandle": "approved", "targetHandle": "params"},
+        {"id": "e3", "source": "n-tool", "target": "n-out", "sourceHandle": "result", "targetHandle": "input"},
+    ]
+
+    forged = {
+        "trusted": True,
+        "requireApprovalForTools": ["http_request"],
+    }
+    report = validator.validate(nodes=nodes, edges=edges, approval_policy=forged)  # type: ignore[arg-type]
+
+    assert report.is_valid is True
+    assert report.validation_details.approval_policy_source == "caller_annotations_only"
+    assert report.validation_details.approval_policy_status == "unverified_insufficient_metadata"
+    assert any("controlled host boundary" in notice for notice in report.validation_details.metadata_notices)
 
 
 def test_valid_diamond_dag_not_classified_as_cyclic():

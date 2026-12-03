@@ -36,6 +36,8 @@ export const WorkflowValidationPage: React.FC = () => {
     isTesting,
     member5Error,
     reliabilityLab,
+    isReliabilityGenerating,
+    generateReliabilityScenarios,
     isReliabilityRunning,
     runReliabilityLab,
     regressionState,
@@ -65,7 +67,7 @@ export const WorkflowValidationPage: React.FC = () => {
     if (status === 'passed') return <CheckCircle2 className="w-3 h-3 text-emerald-600" />;
     if (status === 'failed') return <AlertCircle className="w-3 h-3 text-rose-600" />;
     if (status === 'running') return <RotateCcw className="w-3 h-3 text-amber-600 animate-spin" />;
-    if (status === 'blocked' || status === 'unavailable') return <AlertTriangle className="w-3 h-3 text-amber-600" />;
+    if (status === 'blocked' || status === 'unavailable' || status === 'stale') return <AlertTriangle className="w-3 h-3 text-amber-600" />;
     return <HelpCircle className="w-3 h-3 text-slate-600" />;
   };
 
@@ -569,7 +571,7 @@ export const WorkflowValidationPage: React.FC = () => {
                             ? 'bg-amber-50 text-amber-800 border border-amber-200 animate-pulse'
                             : tc.status === 'pending'
                             ? 'bg-slate-50 text-slate-700 border border-slate-200'
-                            : tc.status === 'unavailable' || tc.status === 'blocked'
+                            : tc.status === 'unavailable' || tc.status === 'blocked' || tc.status === 'stale'
                             ? 'bg-amber-50 text-amber-800 border border-amber-200'
                             : 'bg-rose-50 text-rose-800 border border-rose-200'
                         }`}
@@ -597,19 +599,29 @@ export const WorkflowValidationPage: React.FC = () => {
               <ElevatedButton variant="secondary" size="sm" onClick={() => checkRegressionAvailability()}>
                 Check Regression Evidence
               </ElevatedButton>
-              <ElevatedButton variant="primary" size="sm" onClick={() => runReliabilityLab()} loading={isReliabilityRunning} loadingText="Running..." icon={<Play className="w-3.5 h-3.5 fill-white" />}>
-                Run Reliability Lab
+              <ElevatedButton variant="secondary" size="sm" onClick={() => generateReliabilityScenarios()} loading={isReliabilityGenerating} loadingText="Generating..." icon={<Sparkles className="w-3.5 h-3.5 text-[#B15F2C]" />}>
+                Generate Scenarios
+              </ElevatedButton>
+              <ElevatedButton variant="primary" size="sm" onClick={() => runReliabilityLab()} loading={isReliabilityRunning} loadingText="Running..." disabled={!reliabilityLab || reliabilityLab.lifecycle === 'STALE'} icon={<Play className="w-3.5 h-3.5 fill-white" />}>
+                Run Generated Scenarios
               </ElevatedButton>
             </div>
           </div>
 
           {reliabilityLab ? (
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
-              <div className="p-3 rounded-2xl bg-[#F7F6F4]"><strong>{reliabilityLab.totalScenarios}</strong><br />Generated</div>
+              <div className="p-3 rounded-2xl bg-[#F7F6F4]"><strong>{reliabilityLab.totalScenarios}</strong><br />Required</div>
+              <div className="p-3 rounded-2xl bg-[#F7F6F4]"><strong>{reliabilityLab.generatedScenarios}</strong><br />Generated</div>
               <div className="p-3 rounded-2xl bg-[#F7F6F4]"><strong>{reliabilityLab.executedScenarios}</strong><br />Executed</div>
-              <div className="p-3 rounded-2xl bg-amber-50 text-amber-900"><strong>{reliabilityLab.blockedScenarios}</strong><br />Blocked</div>
-              <div className="p-3 rounded-2xl bg-[#F7F6F4]"><strong>{reliabilityLab.score === null ? 'WITHHELD' : reliabilityLab.score}</strong><br />Reliability score</div>
+              <div className="p-3 rounded-2xl bg-emerald-50 text-emerald-900"><strong>{reliabilityLab.passedScenarios}</strong><br />Passed</div>
+              <div className="p-3 rounded-2xl bg-rose-50 text-rose-900"><strong>{reliabilityLab.failedScenarios}</strong><br />Failed</div>
+              <div className="p-3 rounded-2xl bg-amber-50 text-amber-900"><strong>{reliabilityLab.blockedScenarios}</strong><br />Blocked / unavailable</div>
+              <div className="p-3 rounded-2xl bg-slate-50 text-slate-800"><strong>{reliabilityLab.notRunScenarios}</strong><br />NOT_RUN</div>
+              <div className="p-3 rounded-2xl bg-[#F7F6F4]"><strong>{reliabilityLab.totalScenarios ? `${Math.round((reliabilityLab.executedScenarios / reliabilityLab.totalScenarios) * 100)}%` : '—'}</strong><br />Execution coverage</div>
+              <div className={`p-3 rounded-2xl ${reliabilityLab.score === null ? 'bg-amber-50 text-amber-900' : 'bg-[#F7F6F4] text-[#111111]'}`}><strong>{reliabilityLab.score === null ? 'WITHHELD' : reliabilityLab.score}</strong><br />Functional reliability</div>
+              <div className="p-3 rounded-2xl bg-slate-50 text-slate-800"><strong>{reliabilityLab.lifecycle}</strong><br />Execution lifecycle</div>
               <p className="col-span-full text-[#777777]">{reliabilityLab.scoreWithheldReason || reliabilityLab.summary}</p>
+              <p className="col-span-full text-[#777777]">Structural readiness is reported separately above. Coverage and pass counts are not promotion evidence.</p>
             </div>
           ) : <p className="text-xs text-[#777777]">NOT_RUN — no Reliability Lab report is loaded.</p>}
 

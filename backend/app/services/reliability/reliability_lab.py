@@ -14,13 +14,34 @@ from app.schemas.reliability import (
 from app.schemas.testing import StructuredRequirementsInput
 from app.services.reliability.assertion_evaluator import AssertionEvaluator
 from app.services.reliability.execution_adapter import (
+    ExecutionEvidenceExpectation,
     ExecutionResult,
     FixtureExecutor,
     IWorkflowExecutor,
     Member4EngineAdapter,
+    validate_execution_evidence,
 )
 from app.services.reliability.reliability_scorer import ReliabilityScorer
 from app.services.reliability.scenario_generator import ReliabilityScenarioGenerator
+from app.services.testing import compute_definition_digest
+
+
+def compute_scenario_definition_digest(scenario: ReliabilityScenario) -> str:
+    """Bind a scenario's selected inputs/assertions without serialising observations."""
+    return compute_definition_digest({
+        "schema": "agentforge.member5.reliability-scenario.v1",
+        "case_id": scenario.scenario_id,
+        "requirement_id": scenario.requirement_id,
+        "criterion_id": scenario.criterion_id,
+        "source_scenario_id": scenario.source_scenario_id,
+        "category": scenario.category,
+        "stress_vector": scenario.stress_vector,
+        "sample_input": scenario.sample_input,
+        "expected_handling": scenario.expected_handling,
+        "typed_assertions": [item.model_dump(exclude_none=False) for item in scenario.typed_assertions],
+        "deterministic_verifiable": scenario.deterministic_verifiable,
+        "verification_limitation": scenario.verification_limitation,
+    })
 
 
 def _map_failure_type(res: ScenarioResult) -> FailureType:
@@ -43,6 +64,20 @@ def _resolve_execution_mode(
     if isinstance(executor, Member4EngineAdapter):
         return "member4_engine" if executor.is_available else "unavailable"
     return "member4_engine"
+
+
+def _has_validated_execution_observation(result: ScenarioResult) -> bool:
+    """True only for a terminal result produced by the controlled execution path."""
+    return (
+        result.status in ("PASSED", "FAILED")
+        and bool(getattr(result, "_controlled_execution_evidence", False))
+    )
+
+
+def _mark_validated_execution_observation(result: ScenarioResult) -> ScenarioResult:
+    """Keep validated provenance internal rather than expanding public schemas."""
+    result._controlled_execution_evidence = True
+    return result
 
 
 class ReliabilityLabService:
@@ -80,6 +115,7 @@ class ReliabilityLabService:
         max_scenarios: int = 20,
         timeout_seconds: float = 10.0,
         structured_requirements: Optional[StructuredRequirementsInput] = None,
+        expected_snapshot_id: Optional[str] = None,
     ) -> ReliabilityReport:
         """Execute reliability scenarios through the provided executor and return a full report.
 
@@ -113,6 +149,7 @@ class ReliabilityLabService:
                 workflow_id=workflow_id,
                 executor=executor,
                 timeout_seconds=timeout_seconds,
+                expected_snapshot_id=expected_snapshot_id,
             )
             scenario_results.append(result)
 
@@ -124,7 +161,7 @@ class ReliabilityLabService:
         score_withheld = any_blocked or any_not_run or engine_unavailable
 
         # Build counts (BLOCKED does NOT count as executed)
-        executed = sum(1 for r in scenario_results if r.status not in ("NOT_RUN", "BLOCKED"))
+        executed = sum(1 for r in scenario_results if _has_validated_execution_observation(r))
         not_run = sum(1 for r in scenario_results if r.status == "NOT_RUN")
         blocked_count = sum(1 for r in scenario_results if r.status == "BLOCKED")
         passed = sum(1 for r in scenario_results if r.status == "PASSED")
@@ -132,7 +169,7 @@ class ReliabilityLabService:
 
         # Score computation — withheld when blocked
         if score_withheld:
-            score_breakdown = self._scorer.score(scenario_results)
+            score_breakdown = self._scorer.score(scenario_results, require_validated_evidence=True)
             score_breakdown = score_breakdown.model_copy(update={"final_score": None})
             if engine_unavailable:
                 withheld_reason = (
@@ -150,7 +187,7 @@ class ReliabilityLabService:
                     "scenarios have genuine execution evidence."
                 )
         else:
-            score_breakdown = self._scorer.score(scenario_results)
+            score_breakdown = self._scorer.score(scenario_results, require_validated_evidence=True)
             withheld_reason = None
 
         # Build failure diagnostics for FAILED (not BLOCKED) scenarios
@@ -228,11 +265,33 @@ class ReliabilityLabService:
         workflow_id: str,
         executor: IWorkflowExecutor,
         timeout_seconds: float,
+        expected_snapshot_id: Optional[str] = None,
+        expected_definition_digest: Optional[str] = None,
     ) -> ScenarioResult:
         """Execute a single scenario; classify as BLOCKED on timeout or provider failure."""
+        if not scenario.deterministic_verifiable:
+            return ScenarioResult(
+                scenario_id=scenario.scenario_id, category=scenario.category,
+                stress_vector=scenario.stress_vector, expected_handling=scenario.expected_handling,
+                criterion_id=scenario.criterion_id, requirement_id=scenario.requirement_id,
+                sample_input=scenario.sample_input, typed_assertions=scenario.typed_assertions,
+                status="BLOCKED",
+                blocked_reason=scenario.verification_limitation or "Scenario has no deterministic typed assertion.",
+                evidence_source="none",
+            )
+        definition_digest = expected_definition_digest or compute_scenario_definition_digest(scenario)
         try:
             exec_result: ExecutionResult = await asyncio.wait_for(
-                executor.execute(workflow_id, scenario.sample_input),
+                executor.execute(
+                    workflow_id,
+                    scenario.sample_input,
+                    expectation=ExecutionEvidenceExpectation(
+                        case_id=scenario.scenario_id,
+                        definition_digest=definition_digest,
+                        expected_snapshot_id=expected_snapshot_id,
+                        typed_assertions=scenario.typed_assertions,
+                    ),
+                ),
                 timeout=timeout_seconds,
             )
         except asyncio.TimeoutError:
@@ -265,7 +324,8 @@ class ReliabilityLabService:
                 evidence_source="none",
             )
 
-        # Engine unavailable → BLOCKED
+        # Engine unavailable, infrastructure failures, and incomplete terminal
+        # states are BLOCKED rather than safe workflow rejections.
         if exec_result.error_code == "EXECUTOR_UNAVAILABLE":
             return ScenarioResult(
                 scenario_id=scenario.scenario_id,
@@ -279,6 +339,27 @@ class ReliabilityLabService:
                 status="BLOCKED",
                 blocked_reason=exec_result.error or "Execution engine unavailable.",
                 evidence_source="none",
+            )
+
+        if exec_result.status == "TIMEOUT" or exec_result.is_timeout:
+            return ScenarioResult(
+                scenario_id=scenario.scenario_id, category=scenario.category,
+                stress_vector=scenario.stress_vector, expected_handling=scenario.expected_handling,
+                criterion_id=scenario.criterion_id, requirement_id=scenario.requirement_id,
+                sample_input=scenario.sample_input, typed_assertions=scenario.typed_assertions,
+                status="BLOCKED", blocked_reason="Execution returned a timeout/incomplete terminal result.",
+                error_code=exec_result.error_code, evidence_source=exec_result.evidence_source,
+                critical_defect="TIMEOUT_VIOLATION",
+            )
+
+        if exec_result.error_code in ("ENGINE_INVOCATION_FAILED", "EXECUTION_INTERRUPTED", "NON_TERMINAL"):
+            return ScenarioResult(
+                scenario_id=scenario.scenario_id, category=scenario.category,
+                stress_vector=scenario.stress_vector, expected_handling=scenario.expected_handling,
+                criterion_id=scenario.criterion_id, requirement_id=scenario.requirement_id,
+                sample_input=scenario.sample_input, typed_assertions=scenario.typed_assertions,
+                status="BLOCKED", blocked_reason="Execution infrastructure did not produce a terminal workflow result.",
+                error_code=exec_result.error_code, evidence_source=exec_result.evidence_source,
             )
 
         # Provider/credential failure → BLOCKED (not safe rejection)
@@ -321,6 +402,27 @@ class ReliabilityLabService:
                 evidence_source=exec_result.evidence_source,
             )
 
+        evidence_error = validate_execution_evidence(
+            exec_result,
+            ExecutionEvidenceExpectation(
+                case_id=scenario.scenario_id,
+                definition_digest=definition_digest,
+                expected_snapshot_id=expected_snapshot_id,
+                typed_assertions=scenario.typed_assertions,
+            ),
+        )
+        if evidence_error:
+            return ScenarioResult(
+                scenario_id=scenario.scenario_id, category=scenario.category,
+                stress_vector=scenario.stress_vector, expected_handling=scenario.expected_handling,
+                criterion_id=scenario.criterion_id, requirement_id=scenario.requirement_id,
+                sample_input=scenario.sample_input, typed_assertions=scenario.typed_assertions,
+                status="BLOCKED", blocked_reason=evidence_error,
+                error_message=exec_result.error, error_code=exec_result.error_code,
+                execution_id=exec_result.execution_id, workflow_snapshot_id=exec_result.snapshot_id,
+                duration_ms=exec_result.duration_ms, evidence_source=exec_result.evidence_source,
+            )
+
         # ── Evaluate typed assertions ─────────────────────────────────────────
         assertion_results: List[AssertionEvaluationResult] = []
         for assertion in scenario.typed_assertions:
@@ -347,7 +449,7 @@ class ReliabilityLabService:
 
         actual_handling: Optional[str] = exec_result.status
 
-        return ScenarioResult(
+        return _mark_validated_execution_observation(ScenarioResult(
             scenario_id=scenario.scenario_id,
             category=scenario.category,
             stress_vector=scenario.stress_vector,
@@ -367,7 +469,7 @@ class ReliabilityLabService:
             typed_assertions=scenario.typed_assertions,
             assertion_results=assertion_results,
             evidence_source=exec_result.evidence_source,
-        )
+        ))
 
     async def execute_scenario(
         self,
@@ -375,6 +477,8 @@ class ReliabilityLabService:
         workflow_id: str,
         executor: IWorkflowExecutor,
         timeout_seconds: float,
+        expected_snapshot_id: Optional[str] = None,
+        expected_definition_digest: Optional[str] = None,
     ) -> ScenarioResult:
         """Execute a pre-built scenario through the shared controlled path.
 
@@ -387,6 +491,8 @@ class ReliabilityLabService:
             workflow_id=workflow_id,
             executor=executor,
             timeout_seconds=timeout_seconds,
+            expected_snapshot_id=expected_snapshot_id,
+            expected_definition_digest=expected_definition_digest,
         )
 
     def build_report(
@@ -396,19 +502,52 @@ class ReliabilityLabService:
         scenarios: List[ReliabilityScenario],
         supplied_results: Optional[List[ScenarioResult]] = None,
     ) -> ReliabilityReport:
-        """Assemble a ReliabilityReport from scenarios and any genuine supplied ScenarioResults."""
-        result_by_id: Dict[str, ScenarioResult] = {
-            r.scenario_id: r for r in (supplied_results or [])
-        }
+        """Assemble a report from prior controlled-path observations only.
+
+        This helper is intentionally conservative: API callers cannot supply
+        results here, and even in-process callers must pass objects that were
+        marked by ``_execute_one`` after evidence validation.  Missing,
+        duplicate, and unexpected observations withhold the score.
+        """
+        supplied = list(supplied_results or [])
+        observation_counts: Dict[str, int] = {}
+        for result in supplied:
+            observation_counts[result.scenario_id] = observation_counts.get(result.scenario_id, 0) + 1
+        duplicate_ids = {scenario_id for scenario_id, count in observation_counts.items() if count > 1}
         scenario_by_id: Dict[str, ReliabilityScenario] = {
             s.scenario_id: s for s in scenarios
+        }
+        expected_ids = set(scenario_by_id)
+        unexpected_ids = sorted({result.scenario_id for result in supplied} - expected_ids)
+        result_by_id: Dict[str, ScenarioResult] = {
+            result.scenario_id: result
+            for result in supplied
+            if observation_counts[result.scenario_id] == 1 and result.scenario_id in expected_ids
         }
 
         aligned_results: List[ScenarioResult] = []
         for scenario in scenarios:
-            if scenario.scenario_id in result_by_id:
+            if scenario.scenario_id in duplicate_ids:
+                aligned_results.append(
+                    ScenarioResult(
+                        scenario_id=scenario.scenario_id,
+                        category=scenario.category,
+                        stress_vector=scenario.stress_vector,
+                        expected_handling=scenario.expected_handling,
+                        status="BLOCKED",
+                        passed=None,
+                        blocked_reason="Duplicate execution observations for this scenario.",
+                    )
+                )
+            elif scenario.scenario_id in result_by_id:
                 res = result_by_id[scenario.scenario_id]
-                if res.status == "PASSED":
+                if not _has_validated_execution_observation(res):
+                    res = res.model_copy(update={
+                        "status": "BLOCKED",
+                        "passed": None,
+                        "blocked_reason": "Observation was not produced by the controlled evidence-validation path.",
+                    })
+                elif res.status == "PASSED":
                     res = res.model_copy(update={"passed": True})
                 elif res.status == "FAILED":
                     res = res.model_copy(update={"passed": False})
@@ -427,10 +566,10 @@ class ReliabilityLabService:
                     )
                 )
 
-        score_breakdown = self._scorer.score(aligned_results)
+        score_breakdown = self._scorer.score(aligned_results, require_validated_evidence=True)
 
         # BLOCKED does NOT count as executed
-        executed = sum(1 for r in aligned_results if r.status not in ("NOT_RUN", "BLOCKED"))
+        executed = sum(1 for r in aligned_results if _has_validated_execution_observation(r))
         not_run = sum(1 for r in aligned_results if r.status == "NOT_RUN")
         blocked_count = sum(1 for r in aligned_results if r.status == "BLOCKED")
         passed = sum(1 for r in aligned_results if r.status == "PASSED")
@@ -460,12 +599,19 @@ class ReliabilityLabService:
                     )
                 )
 
-        score_withheld = not score_breakdown.is_complete
+        report_integrity_errors: List[str] = []
+        if duplicate_ids:
+            report_integrity_errors.append(f"duplicate observation IDs: {', '.join(sorted(duplicate_ids))}")
+        if unexpected_ids:
+            report_integrity_errors.append(f"unexpected observation IDs: {', '.join(unexpected_ids)}")
+        score_withheld = not score_breakdown.is_complete or bool(report_integrity_errors)
         if score_withheld:
-            score_breakdown = score_breakdown.model_copy(update={"final_score": None})
+            score_breakdown = score_breakdown.model_copy(update={"final_score": None, "is_complete": False})
+            detail = "; ".join(report_integrity_errors)
             score_withheld_reason = (
                 "Reliability score withheld because the report does not contain complete genuine "
                 "PASSED or FAILED evidence for every generated scenario."
+                + (f" Observation integrity error: {detail}." if detail else "")
             )
         else:
             score_withheld_reason = None

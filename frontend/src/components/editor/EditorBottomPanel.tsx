@@ -37,7 +37,7 @@ export const EditorBottomPanel: React.FC = () => {
     if (status === 'passed') return <CheckCircle2 className="w-3 h-3 text-emerald-600" />;
     if (status === 'failed') return <AlertTriangle className="w-3 h-3 text-rose-600" />;
     if (status === 'running') return <RotateCcw className="w-3 h-3 text-amber-600 animate-spin" />;
-    if (status === 'blocked' || status === 'unavailable') return <AlertTriangle className="w-3 h-3 text-amber-600" />;
+    if (status === 'blocked' || status === 'unavailable' || status === 'stale') return <AlertTriangle className="w-3 h-3 text-amber-600" />;
     return <HelpCircle className="w-3 h-3 text-slate-600" />;
   };
 
@@ -213,7 +213,7 @@ export const EditorBottomPanel: React.FC = () => {
                               ? 'bg-amber-50 text-amber-800 border border-amber-200'
                               : tc.status === 'pending'
                               ? 'bg-slate-50 text-slate-700 border border-slate-200'
-                              : tc.status === 'unavailable' || tc.status === 'blocked'
+                              : tc.status === 'unavailable' || tc.status === 'blocked' || tc.status === 'stale'
                               ? 'bg-amber-50 text-amber-800 border border-amber-200'
                               : 'bg-rose-50 text-rose-800 border border-rose-200'
                           }`}

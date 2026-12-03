@@ -204,4 +204,8 @@ async def run_generated_workflow_tests(
         cases=generated_cases,
         executor=executor,
         timeout_seconds=request.timeout_seconds,
+        # No immutable M1 revision identity exists on this branch.  The shared
+        # execution path therefore blocks rather than treating a local hash as
+        # authoritative snapshot evidence.
+        expected_snapshot_id=None,
     )

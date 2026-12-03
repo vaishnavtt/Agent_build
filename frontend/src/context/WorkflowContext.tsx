@@ -69,6 +69,7 @@ type ValidationStatus = 'not_validated' | 'valid' | 'invalid' | 'stale' | 'unava
 
 interface ReliabilityLabState {
   totalScenarios: number;
+  generatedScenarios: number;
   executedScenarios: number;
   blockedScenarios: number;
   notRunScenarios: number;
@@ -78,6 +79,8 @@ interface ReliabilityLabState {
   scoreWithheldReason?: string | null;
   executionMode?: string;
   summary?: string;
+  lifecycle: 'NOT_RUN' | 'RUNNING' | 'BLOCKED' | 'UNAVAILABLE' | 'COMPLETE' | 'STALE';
+  snapshotKey: string;
 }
 
 interface RegressionState {
@@ -156,6 +159,8 @@ interface WorkflowContextType {
   isValidating: boolean;
   member5Error: string | null;
   reliabilityLab: ReliabilityLabState | null;
+  isReliabilityGenerating: boolean;
+  generateReliabilityScenarios: () => Promise<void>;
   isReliabilityRunning: boolean;
   runReliabilityLab: () => Promise<void>;
   regressionState: RegressionState | null;
@@ -251,11 +256,13 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [validationStatus, setValidationStatus] = useState<ValidationStatus>('not_validated');
   const [lastValidatedSnapshotKey, setLastValidatedSnapshotKey] = useState<string | null>(null);
   const [testCases, setTestCases] = useState<TestCase[]>([]);
+  const [testEvidenceSnapshotKey, setTestEvidenceSnapshotKey] = useState<string | null>(null);
   const [isTesting, setIsTesting] = useState<boolean>(false);
   const [member5WorkflowId, setMember5WorkflowId] = useState<string | null>(null);
   const [member5SnapshotKey, setMember5SnapshotKey] = useState<string | null>(null);
   const [member5Error, setMember5Error] = useState<string | null>(null);
   const [reliabilityLab, setReliabilityLab] = useState<ReliabilityLabState | null>(null);
+  const [isReliabilityGenerating, setIsReliabilityGenerating] = useState(false);
   const [isReliabilityRunning, setIsReliabilityRunning] = useState(false);
   const [regressionState, setRegressionState] = useState<RegressionState | null>(null);
 
@@ -838,6 +845,28 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [currentWorkflowSnapshotKey, lastValidatedSnapshotKey]);
 
+  // Test definitions and reliability observations are bound to the editor
+  // snapshot that requested them.  They remain visible as historical context,
+  // but are never shown as current evidence after the workflow changes.
+  useEffect(() => {
+    const currentSnapshot = currentWorkflowSnapshotKey();
+    if (testEvidenceSnapshotKey && testEvidenceSnapshotKey !== currentSnapshot) {
+      setTestCases((previous) => previous.map((testCase) => ({
+        ...testCase,
+        status: 'stale',
+        actualOutput: 'STALE — workflow changed after this definition or execution request.',
+      })));
+    }
+    if (reliabilityLab && reliabilityLab.snapshotKey !== currentSnapshot && reliabilityLab.lifecycle !== 'STALE') {
+      setReliabilityLab((previous) => previous ? {
+        ...previous,
+        lifecycle: 'STALE',
+        score: null,
+        scoreWithheldReason: 'Workflow changed after this Reliability Lab request. Generate scenarios again before treating any result as current evidence.',
+      } : previous);
+    }
+  }, [currentWorkflowSnapshotKey, reliabilityLab, testEvidenceSnapshotKey]);
+
   const mapValidationIssue = useCallback((issue: any): ValidationIssue => {
     const issueType = String(issue.issue_type || 'VALIDATION_ISSUE').toUpperCase();
     const connectionTypes = new Set([
@@ -926,6 +955,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const generateRequirementTests = useCallback(async () => {
     setIsTesting(true);
     setMember5Error(null);
+    const requestSnapshotKey = currentWorkflowSnapshotKey();
     try {
       const workflowId = await ensureMember5Workflow();
       const response = await member5Request(`/api/v1/workflows/${workflowId}/tests/generate`, {
@@ -935,6 +965,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       });
       if (!response.ok) throw new Error(await responseMessage(response));
       const report = await response.json();
+      if (requestSnapshotKey !== currentWorkflowSnapshotKey()) return;
       const generated: TestCase[] = (report.test_cases || []).map((item: any) => ({
         id: item.test_case_id,
         name: item.name,
@@ -950,6 +981,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         verificationLimitation: item.verification_limitation || undefined,
       }));
       setTestCases(generated);
+      setTestEvidenceSnapshotKey(requestSnapshotKey);
       setRequirementCoverage((report.criterion_ids_covered || []).map((criterionId: string) => ({
         id: criterionId,
         requirement: criterionId,
@@ -966,13 +998,19 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } finally {
       setIsTesting(false);
     }
-  }, [activePrompt, ensureMember5Workflow, member5Request, responseMessage, showToast]);
+  }, [activePrompt, currentWorkflowSnapshotKey, ensureMember5Workflow, member5Request, responseMessage, showToast]);
 
   // Execute backend-generated tests through the same controlled adapter used by
   // Reliability Lab. BLOCKED is shown as evidence unavailable, never as pass.
   const runTestCases = useCallback(async () => {
     setIsTesting(true);
     setMember5Error(null);
+    const requestSnapshotKey = currentWorkflowSnapshotKey();
+    setTestCases((previous) => previous.map((testCase) => ({
+      ...testCase,
+      status: 'running',
+      actualOutput: 'RUNNING — awaiting controlled server-side execution evidence.',
+    })));
     try {
       const workflowId = await ensureMember5Workflow();
       const response = await member5Request(`/api/v1/workflows/${workflowId}/tests/run`, {
@@ -982,6 +1020,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       });
       if (!response.ok) throw new Error(await responseMessage(response));
       const report = await response.json();
+      if (requestSnapshotKey !== currentWorkflowSnapshotKey()) return;
       const resultById = new Map<string, any>((report.results || []).map((item: any) => [item.test_case_id, item]));
       const executedCases: TestCase[] = (report.test_cases || []).map((item: any) => {
         const result = resultById.get(item.test_case_id);
@@ -1004,6 +1043,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         };
       });
       setTestCases(executedCases);
+      setTestEvidenceSnapshotKey(requestSnapshotKey);
       setValidationMetrics((previous) => ({
         ...previous,
         totalTests: report.total_tests,
@@ -1017,16 +1057,24 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Generated test execution is unavailable.';
+      if (requestSnapshotKey === currentWorkflowSnapshotKey()) {
+        setTestCases((previous) => previous.map((testCase) => ({
+          ...testCase,
+          status: 'unavailable',
+          actualOutput: `UNAVAILABLE — ${message}`,
+        })));
+      }
       setMember5Error(message);
       showToast('Test Execution Unavailable', message, 'warning');
     } finally {
       setIsTesting(false);
     }
-  }, [activePrompt, ensureMember5Workflow, member5Request, responseMessage, showToast]);
+  }, [activePrompt, currentWorkflowSnapshotKey, ensureMember5Workflow, member5Request, responseMessage, showToast]);
 
-  const runReliabilityLab = useCallback(async () => {
-    setIsReliabilityRunning(true);
+  const generateReliabilityScenarios = useCallback(async () => {
+    setIsReliabilityGenerating(true);
     setMember5Error(null);
+    const requestSnapshotKey = currentWorkflowSnapshotKey();
     try {
       const workflowId = await ensureMember5Workflow();
       const scenarioResponse = await member5Request(`/api/v1/workflows/${workflowId}/reliability/scenarios`, {
@@ -1034,6 +1082,57 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       });
       if (!scenarioResponse.ok) throw new Error(await responseMessage(scenarioResponse));
       const scenarios = await scenarioResponse.json();
+      if (requestSnapshotKey !== currentWorkflowSnapshotKey()) return;
+      setReliabilityLab({
+        totalScenarios: scenarios.total_scenarios,
+        generatedScenarios: scenarios.total_scenarios,
+        executedScenarios: 0,
+        blockedScenarios: 0,
+        notRunScenarios: scenarios.total_scenarios,
+        passedScenarios: 0,
+        failedScenarios: 0,
+        score: null,
+        scoreWithheldReason: 'Scenarios are generated with NOT_RUN status. Execution requires a separate explicit request.',
+        executionMode: 'unavailable',
+        summary: 'Definitions generated; no execution observations are available.',
+        lifecycle: 'NOT_RUN',
+        snapshotKey: requestSnapshotKey,
+      });
+      showToast('Reliability Scenarios Generated', `${scenarios.total_scenarios} scenario definition(s) are NOT_RUN. Run separately to request execution.`, 'info');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Reliability scenario generation is unavailable.';
+      if (requestSnapshotKey === currentWorkflowSnapshotKey()) {
+        setReliabilityLab((previous) => previous ? {
+          ...previous,
+          lifecycle: 'UNAVAILABLE',
+          score: null,
+          scoreWithheldReason: message,
+        } : previous);
+      }
+      setMember5Error(message);
+      showToast('Reliability Generation Unavailable', message, 'warning');
+    } finally {
+      setIsReliabilityGenerating(false);
+    }
+  }, [currentWorkflowSnapshotKey, ensureMember5Workflow, member5Request, responseMessage, showToast]);
+
+  const runReliabilityLab = useCallback(async () => {
+    setIsReliabilityRunning(true);
+    setMember5Error(null);
+    const requestSnapshotKey = currentWorkflowSnapshotKey();
+    if (!reliabilityLab || reliabilityLab.snapshotKey !== requestSnapshotKey) {
+      setIsReliabilityRunning(false);
+      showToast('Generate Scenarios First', 'Reliability execution requires current NOT_RUN scenario definitions.', 'warning');
+      return;
+    }
+    setReliabilityLab((previous) => previous ? {
+      ...previous,
+      lifecycle: 'RUNNING',
+      score: null,
+      scoreWithheldReason: 'RUNNING — awaiting controlled server-side execution evidence.',
+    } : previous);
+    try {
+      const workflowId = await ensureMember5Workflow();
       const runResponse = await member5Request(`/api/v1/workflows/${workflowId}/reliability/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1041,8 +1140,10 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       });
       if (!runResponse.ok) throw new Error(await responseMessage(runResponse));
       const report = await runResponse.json();
+      if (requestSnapshotKey !== currentWorkflowSnapshotKey()) return;
       setReliabilityLab({
-        totalScenarios: report.total_scenarios ?? scenarios.total_scenarios,
+        totalScenarios: report.total_scenarios,
+        generatedScenarios: reliabilityLab.generatedScenarios,
         executedScenarios: report.executed_scenarios,
         blockedScenarios: report.blocked_scenarios,
         notRunScenarios: report.not_run_scenarios,
@@ -1052,6 +1153,8 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         scoreWithheldReason: report.score_withheld_reason,
         executionMode: report.execution_mode,
         summary: report.summary,
+        lifecycle: report.blocked_scenarios > 0 ? 'BLOCKED' : report.reliability_score === null ? 'UNAVAILABLE' : 'COMPLETE',
+        snapshotKey: requestSnapshotKey,
       });
       showToast(
         report.reliability_score === null ? 'Reliability Evidence Incomplete' : 'Reliability Lab Complete',
@@ -1060,12 +1163,20 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Reliability Lab is unavailable.';
+      if (requestSnapshotKey === currentWorkflowSnapshotKey()) {
+        setReliabilityLab((previous) => previous ? {
+          ...previous,
+          lifecycle: 'UNAVAILABLE',
+          score: null,
+          scoreWithheldReason: message,
+        } : previous);
+      }
       setMember5Error(message);
       showToast('Reliability Lab Unavailable', message, 'warning');
     } finally {
       setIsReliabilityRunning(false);
     }
-  }, [ensureMember5Workflow, member5Request, responseMessage, showToast]);
+  }, [currentWorkflowSnapshotKey, ensureMember5Workflow, member5Request, reliabilityLab, responseMessage, showToast]);
 
   const checkRegressionAvailability = useCallback(async () => {
     try {
@@ -1406,6 +1517,8 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         isValidating,
         member5Error,
         reliabilityLab,
+        isReliabilityGenerating,
+        generateReliabilityScenarios,
         isReliabilityRunning,
         runReliabilityLab,
         regressionState,

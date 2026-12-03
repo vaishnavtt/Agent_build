@@ -183,6 +183,38 @@ class TestCaseGenerator:
                 )
             )
 
+        if "boundary" in selected_categories:
+            test_cases.extend(
+                self._generate_boundary_cases(
+                    input_type=input_type,
+                    input_field=input_field,
+                    condition_nodes=condition_nodes,
+                )
+            )
+
+        if "conditional" in selected_categories:
+            test_cases.extend(
+                self._generate_conditional_cases(
+                    input_type=input_type,
+                    input_field=input_field,
+                    condition_nodes=condition_nodes,
+                )
+            )
+
+        if "approval" in selected_categories:
+            test_cases.extend(
+                self._generate_approval_cases(
+                    input_type=input_type,
+                    input_field=input_field,
+                    approval_nodes=approval_nodes,
+                )
+            )
+
+        # Heuristic prose is useful for case coverage but must not masquerade as
+        # deterministic proof.  Only graph-supported input rejection and the
+        # explicit conditional/approval helpers below create typed expectations.
+        test_cases = [self._constrain_heuristic_case(case) for case in test_cases]
+
         return {
             "test_cases": test_cases,
             "requirement_used": requirement_used,
@@ -548,6 +580,171 @@ class TestCaseGenerator:
             )
 
         return cases
+
+    @staticmethod
+    def _constrain_heuristic_case(case: TestCaseSchema) -> TestCaseSchema:
+        """Mark unsupported heuristic expectations as non-deterministic.
+
+        Required Input configuration is structural evidence that malformed input
+        should be safely rejected, so invalid generated cases receive that typed
+        expectation.  A successful run alone cannot prove any other prose
+        expectation, including a normal or edge case's claimed output quality.
+        """
+        if case.typed_assertions:
+            return case
+        if case.category == "invalid":
+            return case.model_copy(
+                update={
+                    "expected_outcome": "SAFE_REJECTION",
+                    "typed_assertions": [
+                        TypedOutputAssertion(
+                            assertion_type="safe_rejection",
+                            expected_value="SAFE_REJECTION",
+                        )
+                    ],
+                    "deterministic_verifiable": True,
+                    "verification_limitation": None,
+                }
+            )
+        return case.model_copy(
+            update={
+                "expected_outcome": "UNVERIFIABLE_SEMANTIC",
+                "deterministic_verifiable": False,
+                "verification_limitation": (
+                    "This heuristic case has no graph- or requirement-supplied typed assertion; "
+                    "execution status alone cannot verify its expected behavior."
+                ),
+            }
+        )
+
+    def _generate_boundary_cases(
+        self,
+        input_type: str,
+        input_field: str,
+        condition_nodes: List[Dict[str, Any]],
+    ) -> List[TestCaseSchema]:
+        """Generate a stable boundary definition without inventing an output assertion."""
+        if condition_nodes:
+            config = _extract_node_config(condition_nodes[0])
+            left = str(config.get("leftOperand") or config.get("fieldToCheck") or "value")
+            boundary = config.get("rightOperand") or config.get("targetValue")
+            if boundary is not None:
+                sample = (
+                    {input_field: {left: boundary}}
+                    if input_type == "json"
+                    else {input_field: f"Boundary value: {boundary}"}
+                )
+                description = f"Tests the configured condition boundary value '{boundary}'."
+            else:
+                sample = {input_field: "x" * 1024}
+                description = "Tests a bounded long-input value when the condition has no configured threshold."
+        elif input_type == "json":
+            sample = {input_field: {"boundary": 0}}
+            description = "Tests a minimal structured boundary payload."
+        elif input_type == "file_url":
+            sample = {input_field: "https://example.com/files/boundary.pdf?size=0"}
+            description = "Tests a boundary document reference without asserting provider output."
+        else:
+            sample = {input_field: "x" * 1024}
+            description = "Tests a bounded long-text input without inventing a semantic output assertion."
+
+        return [
+            TestCaseSchema(
+                test_case_id="tc-boundary-1",
+                name="Boundary Input Definition",
+                description=description,
+                category="boundary",
+                sample_input=sample,
+                expected_behavior="Observe configured boundary handling; no exact output is inferred.",
+                status="NOT_RUN",
+            )
+        ]
+
+    def _generate_conditional_cases(
+        self,
+        input_type: str,
+        input_field: str,
+        condition_nodes: List[Dict[str, Any]],
+    ) -> List[TestCaseSchema]:
+        """Generate conditional cases; assert a branch only for an unambiguous JSON equality rule."""
+        if not condition_nodes:
+            return []
+        config = _extract_node_config(condition_nodes[0])
+        label = _extract_node_label(condition_nodes[0])
+        left = config.get("leftOperand") or config.get("fieldToCheck")
+        right = config.get("rightOperand") or config.get("targetValue")
+        operator = str(config.get("operator") or "equals").strip().lower()
+        can_assert_true_branch = (
+            input_type == "json"
+            and isinstance(left, str)
+            and bool(left.strip())
+            and right is not None
+            and operator in {"equals", "equal", "==", "eq"}
+        )
+        assertions: List[TypedOutputAssertion] = []
+        if can_assert_true_branch:
+            assertions = [
+                TypedOutputAssertion(assertion_type="execution_status", expected_value="SUCCESS"),
+                TypedOutputAssertion(assertion_type="conditional_branch", expected_branch="true"),
+            ]
+            sample = {input_field: {left: right}}
+            limitation = None
+        else:
+            sample = {input_field: f"Input for condition '{label}'"}
+            limitation = (
+                "The graph does not provide an unambiguous JSON equality input/branch mapping; "
+                "no typed branch assertion was inferred."
+            )
+        return [
+            TestCaseSchema(
+                test_case_id="tc-conditional-1",
+                name=f"Conditional Branch Definition ({label})",
+                description=f"Covers configured branch behavior for condition node '{label}'.",
+                category="conditional",
+                sample_input=sample,
+                expected_behavior="Follow the configured condition branch.",
+                status="NOT_RUN",
+                expected_outcome="SUCCESS" if assertions else "UNVERIFIABLE_SEMANTIC",
+                typed_assertions=assertions,
+                deterministic_verifiable=bool(assertions),
+                verification_limitation=limitation,
+            )
+        ]
+
+    def _generate_approval_cases(
+        self,
+        input_type: str,
+        input_field: str,
+        approval_nodes: List[Dict[str, Any]],
+    ) -> List[TestCaseSchema]:
+        """Generate a typed approval-paused definition when the graph has an approval gate."""
+        if not approval_nodes:
+            return []
+        label = _extract_node_label(approval_nodes[0])
+        sample: Dict[str, Any] = (
+            {input_field: {"approval": "requested"}}
+            if input_type == "json"
+            else {input_field: "Request requiring human approval."}
+        )
+        return [
+            TestCaseSchema(
+                test_case_id="tc-approval-1",
+                name=f"Human Approval Pause ({label})",
+                description=f"Verifies that the graph reaches Human Approval node '{label}' and pauses.",
+                category="approval",
+                sample_input=sample,
+                expected_behavior="Execution pauses awaiting a human approval decision.",
+                status="NOT_RUN",
+                expected_outcome="WAITING_FOR_APPROVAL",
+                typed_assertions=[
+                    TypedOutputAssertion(
+                        assertion_type="approval_state",
+                        expected_approval_state="WAITING_FOR_APPROVAL",
+                    )
+                ],
+                deterministic_verifiable=True,
+            )
+        ]
 
     def _generate_from_structured_requirements(
         self,

@@ -1,8 +1,12 @@
 from abc import ABC, abstractmethod
 import hashlib
 import json
-from typing import Any, Dict, Literal, Optional
+import math
+from dataclasses import dataclass
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
+
+from app.schemas.testing import TypedOutputAssertion
 
 
 class ExecutionResult(BaseModel):
@@ -16,6 +20,8 @@ class ExecutionResult(BaseModel):
     execution_id: Optional[str] = None
     snapshot_id: Optional[str] = None
     duration_ms: Optional[float] = None
+    case_id: Optional[str] = None
+    definition_digest: Optional[str] = None
     is_provider_failure: bool = False
     is_timeout: bool = False
     approval_paused: bool = False
@@ -29,6 +35,49 @@ class ExecutorUnavailableError(Exception):
     """Raised when the execution engine is not available on the local branch."""
 
 
+@dataclass(frozen=True)
+class ExecutionEvidenceExpectation:
+    """Internal-only evidence binding for one selected deterministic definition."""
+
+    case_id: str
+    definition_digest: str
+    expected_snapshot_id: Optional[str]
+    typed_assertions: List[TypedOutputAssertion]
+
+
+def validate_execution_evidence(
+    result: ExecutionResult,
+    expectation: ExecutionEvidenceExpectation,
+) -> Optional[str]:
+    """Return a fail-closed reason when execution evidence cannot support evaluation.
+
+    This establishes local controlled-boundary integrity only.  An execution ID
+    and snapshot value are not treated as proof of M1 persistence or M4
+    authority; those contracts remain required for integrated evidence.
+    """
+    if result.evidence_source == "none":
+        return "No controlled execution evidence was returned."
+    if not expectation.expected_snapshot_id:
+        return "Expected immutable workflow snapshot identity is unavailable."
+    if not isinstance(result.execution_id, str) or not result.execution_id.strip():
+        return "Execution evidence is missing a non-empty execution ID."
+    if result.snapshot_id != expectation.expected_snapshot_id:
+        return "Execution evidence snapshot identity does not match the selected workflow snapshot."
+    if result.case_id != expectation.case_id:
+        return "Execution evidence is not associated with the selected test case."
+    if result.definition_digest != expectation.definition_digest:
+        return "Execution evidence definition digest does not match the selected input/assertions."
+    if not isinstance(result.duration_ms, (int, float)) or isinstance(result.duration_ms, bool):
+        return "Execution evidence is missing a measured duration."
+    if not math.isfinite(float(result.duration_ms)) or result.duration_ms < 0:
+        return "Execution evidence duration must be finite and non-negative."
+    if result.status == "COMPLETED" and result.output_data is None:
+        return "Completed execution returned no actual output evidence."
+    if result.status in ("FAILED", "SAFE_REJECTION") and result.output_data is None and not result.error:
+        return "Terminal failure/rejection returned neither actual output nor error evidence."
+    return None
+
+
 class IWorkflowExecutor(ABC):
     """Abstract adapter decoupling Member 5's Reliability Lab from Member 4's execution engine."""
 
@@ -37,6 +86,7 @@ class IWorkflowExecutor(ABC):
         self,
         workflow_id: str,
         input_payload: Dict[str, Any],
+        expectation: Optional[ExecutionEvidenceExpectation] = None,
     ) -> ExecutionResult:
         """Execute a workflow with the given input payload and return structured results."""
         raise NotImplementedError
@@ -102,6 +152,7 @@ class Member4EngineAdapter(IWorkflowExecutor):
         self,
         workflow_id: str,
         input_payload: Dict[str, Any],
+        expectation: Optional[ExecutionEvidenceExpectation] = None,
     ) -> ExecutionResult:
         """Execute the exact candidate snapshot only when the engine is safety-capable."""
         if not self.is_available:
@@ -151,8 +202,10 @@ class Member4EngineAdapter(IWorkflowExecutor):
             error=getattr(report, "error_message", None),
             error_code=getattr(report, "error_code", None),
             execution_id=getattr(report, "execution_id", None),
-            snapshot_id=getattr(report, "workflow_revision_id", None) or self._snapshot_id(self._workflow_snapshot),
+            snapshot_id=getattr(report, "workflow_revision_id", None),
             duration_ms=getattr(report, "total_duration_ms", None),
+            case_id=getattr(report, "test_case_id", None),
+            definition_digest=getattr(report, "definition_digest", None),
             is_timeout="timeout" in str(getattr(report, "error_message", "")).lower(),
             approval_paused=engine_status == "WAITING_FOR_APPROVAL",
             approval_state=approval_state,
@@ -180,6 +233,7 @@ class FixtureExecutor(IWorkflowExecutor):
         self,
         workflow_id: str,
         input_payload: Dict[str, Any],
+        expectation: Optional[ExecutionEvidenceExpectation] = None,
     ) -> ExecutionResult:
         result = self._responses.get(workflow_id)
         if result is None:

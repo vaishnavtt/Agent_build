@@ -2,6 +2,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.services.testing import TestCaseGenerator
 
 client = TestClient(app)
 
@@ -89,7 +90,7 @@ def test_generate_tests_text_input_all_categories_and_structure():
         assert body["total_tests"] >= 3
 
         categories = {tc["category"] for tc in body["test_cases"]}
-        assert categories == {"normal", "invalid", "edge"}
+        assert categories == {"normal", "invalid", "edge", "boundary"}
 
         for tc in body["test_cases"]:
             assert set(tc.keys()) >= {
@@ -203,6 +204,50 @@ def test_generate_tests_invalid_workflow_returns_400():
 def test_generate_tests_nonexistent_workflow_returns_404():
     res = client.post("/api/v1/workflows/does-not-exist-999/tests/generate")
     assert res.status_code == 404
+
+
+def test_heuristic_generation_covers_boundary_conditional_and_approval_without_inventing_outputs():
+    nodes = [
+        {"id": "input", "type": "Input", "config": {"inputType": "json", "required": True}},
+        {
+            "id": "condition",
+            "type": "Condition",
+            "config": {"leftOperand": "score", "rightOperand": 7, "operator": "equals"},
+        },
+        {"id": "approval", "type": "Human Approval", "config": {"promptMessage": "Approve?"}},
+        {"id": "output", "type": "Output", "config": {"outputFormat": "json"}},
+    ]
+    meta = TestCaseGenerator().generate_detailed(nodes=nodes, edges=[], workflow_name="Bounded fixture")
+    cases = {case.category: case for case in meta["test_cases"] if case.category in {"boundary", "conditional", "approval"}}
+
+    assert set(cases) == {"boundary", "conditional", "approval"}
+    assert cases["boundary"].test_case_id == "tc-boundary-1"
+    assert cases["boundary"].status == "NOT_RUN"
+    assert cases["boundary"].deterministic_verifiable is False
+    assert cases["conditional"].sample_input == {"input": {"score": 7}}
+    assert [item.assertion_type for item in cases["conditional"].typed_assertions] == [
+        "execution_status", "conditional_branch"
+    ]
+    assert cases["approval"].expected_outcome == "WAITING_FOR_APPROVAL"
+    assert [item.assertion_type for item in cases["approval"].typed_assertions] == ["approval_state"]
+    assert all(case.status == "NOT_RUN" for case in meta["test_cases"])
+
+
+def test_heuristic_generation_is_stable_and_does_not_treat_prose_as_proof():
+    nodes = [
+        {"id": "input", "type": "Input", "config": {"inputType": "text", "required": True}},
+        {"id": "output", "type": "Output", "config": {"outputFormat": "markdown"}},
+    ]
+    first = TestCaseGenerator().generate_detailed(nodes=nodes, edges=[], workflow_name="Stable")
+    second = TestCaseGenerator().generate_detailed(nodes=nodes, edges=[], workflow_name="Stable")
+
+    assert [case.test_case_id for case in first["test_cases"]] == [case.test_case_id for case in second["test_cases"]]
+    normal = next(case for case in first["test_cases"] if case.category == "normal")
+    assert normal.deterministic_verifiable is False
+    assert normal.expected_outcome == "UNVERIFIABLE_SEMANTIC"
+    invalid = next(case for case in first["test_cases"] if case.category == "invalid")
+    assert invalid.expected_outcome == "SAFE_REJECTION"
+    assert invalid.typed_assertions[0].assertion_type == "safe_rejection"
 
 
 def test_structured_requirements_ingestion_traceability_and_typed_assertions():

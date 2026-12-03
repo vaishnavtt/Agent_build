@@ -1,4 +1,5 @@
 from collections import defaultdict, deque
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.schemas.validation import (
@@ -60,6 +61,22 @@ def _extract_node_label(node: Dict[str, Any]) -> str:
     return str(node.get("id", "unknown"))
 
 
+@dataclass(frozen=True)
+class ResolvedHostApprovalPolicy:
+    """Approval policy supplied by a server-side host boundary.
+
+    This is deliberately an in-process value, not a request schema or a
+    serialised shared contract.  A JSON object (including one containing a
+    ``trusted`` key) can never become this type.  Until the owning host exposes
+    an authenticated policy resolver, endpoints pass no instance and report
+    policy verification as unavailable rather than claiming authority.
+    """
+
+    require_approval_for_node_ids: frozenset[str] = field(default_factory=frozenset)
+    require_approval_for_node_types: frozenset[str] = field(default_factory=frozenset)
+    require_approval_for_tools: frozenset[str] = field(default_factory=frozenset)
+
+
 class WorkflowValidator:
     """Comprehensive, deterministic validator for AgentForge AI workflow graphs."""
 
@@ -77,7 +94,7 @@ class WorkflowValidator:
         nodes: List[Dict[str, Any]],
         edges: List[Dict[str, Any]],
         workflow_id: Optional[str] = None,
-        approval_policy: Optional[Dict[str, Any]] = None,
+        approval_policy: Optional[ResolvedHostApprovalPolicy] = None,
     ) -> FullWorkflowValidationResponse:
         errors: List[ValidationIssueDetail] = []
         warnings: List[ValidationIssueDetail] = []
@@ -1060,7 +1077,7 @@ class WorkflowValidator:
         node_id: str,
         node: Dict[str, Any],
         comp_type: Optional[str],
-        approval_policy: Optional[Dict[str, Any]],
+        approval_policy: Optional[ResolvedHostApprovalPolicy],
     ) -> bool:
         """Return True only when explicit node metadata or an authoritative approval policy requires approval."""
         data = node.get("data") if isinstance(node.get("data"), dict) else {}
@@ -1071,17 +1088,14 @@ class WorkflowValidator:
                 if container.get(key) is True:
                     return True
 
-        if isinstance(approval_policy, dict):
-            req_ids = set(approval_policy.get("requireApprovalForNodeIds") or [])
-            req_types = set(approval_policy.get("requireApprovalForNodeTypes") or [])
-            req_tools = set(approval_policy.get("requireApprovalForTools") or [])
-            if node_id in req_ids:
+        if isinstance(approval_policy, ResolvedHostApprovalPolicy):
+            if node_id in approval_policy.require_approval_for_node_ids:
                 return True
-            if comp_type and comp_type in req_types:
+            if comp_type and comp_type in approval_policy.require_approval_for_node_types:
                 return True
             if comp_type == "Tool":
                 tool_name = config.get("toolName") or config.get("tool")
-                if tool_name and tool_name in req_tools:
+                if tool_name and tool_name in approval_policy.require_approval_for_tools:
                     return True
 
         return False
@@ -1093,10 +1107,13 @@ class WorkflowValidator:
         valid_edges: List[Dict[str, Any]],
         outgoing_valid: Dict[str, List[Dict[str, Any]]],
         input_node_ids: List[str],
-        approval_policy: Optional[Dict[str, Any]] = None,
+        approval_policy: Optional[ResolvedHostApprovalPolicy] = None,
     ) -> Tuple[List[ValidationIssueDetail], List[str], str, str, List[str]]:
         """Verify that every executable path to an approval-required node passes through a Human Approval gate."""
-        is_trusted_policy = isinstance(approval_policy, dict) and approval_policy.get("trusted") is True
+        # Trust is established only by a typed object injected by an internal
+        # host boundary.  In particular, a caller-controlled {"trusted": true}
+        # dictionary is not authoritative policy evidence.
+        is_trusted_policy = isinstance(approval_policy, ResolvedHostApprovalPolicy)
         sensitive_node_ids = [
             nid
             for nid, node in node_map.items()
@@ -1107,15 +1124,15 @@ class WorkflowValidator:
         if not sensitive_node_ids:
             if is_trusted_policy:
                 return [], [], "verified", "trusted_host_policy", []
-            policy_source = "caller_annotations_only" if isinstance(approval_policy, dict) else "none"
+            policy_source = "caller_annotations_only" if approval_policy is not None else "none"
             return (
                 [],
                 [],
                 "unverified_insufficient_metadata",
                 policy_source,
                 [
-                    "No trusted host approval policy or approval-annotated actions were provided; "
-                    "mandatory approval compliance for unannotated nodes could not be verified."
+                    "No policy resolved through a controlled host boundary was provided; "
+                    "caller annotations cannot establish mandatory approval compliance for unannotated nodes."
                 ],
             )
 
@@ -1252,7 +1269,7 @@ class WorkflowValidator:
             status_val = "unverified_insufficient_metadata"
             notices.append(
                 "Approval gate placement was checked against caller-supplied annotations only; "
-                "authoritative host approval policy verification is not yet bound."
+                "no policy resolved through a controlled host boundary is bound."
             )
 
         return errs, violation_ids, status_val, policy_source, notices

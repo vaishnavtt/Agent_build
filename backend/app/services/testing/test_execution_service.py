@@ -7,6 +7,7 @@ from app.schemas.testing import TestCaseSchema
 from app.schemas.testing_execution import GeneratedTestExecutionResult, GeneratedTestRunResponse
 from app.services.reliability.execution_adapter import FixtureExecutor, IWorkflowExecutor, Member4EngineAdapter
 from app.services.reliability.reliability_lab import ReliabilityLabService
+from app.services.testing import compute_test_definition_digest
 
 
 _CATEGORY_MAP = {
@@ -88,6 +89,7 @@ class GeneratedTestExecutionService:
         cases: List[TestCaseSchema],
         executor: IWorkflowExecutor,
         timeout_seconds: float,
+        expected_snapshot_id: Optional[str] = None,
     ) -> GeneratedTestRunResponse:
         results: List[GeneratedTestExecutionResult] = []
         for case in cases:
@@ -108,6 +110,8 @@ class GeneratedTestExecutionService:
             executed = await self._lab.execute_scenario(
                 scenario=self._scenario(case), workflow_id=workflow_id,
                 executor=executor, timeout_seconds=timeout_seconds,
+                expected_snapshot_id=expected_snapshot_id,
+                expected_definition_digest=compute_test_definition_digest(case),
             )
             results.append(self._result(case, executed))
 

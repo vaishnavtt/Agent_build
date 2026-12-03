@@ -36,11 +36,13 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.schemas.reliability import (
     AssertionEvaluationResult,
+    ReliabilityScenario,
     ReliabilityRunRequest,
     ScenarioResult,
 )
 from app.schemas.testing import TypedOutputAssertion
 from app.services.reliability import ReliabilityLabService
+from app.services.reliability.reliability_lab import compute_scenario_definition_digest
 from app.services.reliability.assertion_evaluator import AssertionEvaluator
 from app.services.reliability.execution_adapter import (
     ExecutionResult,
@@ -444,27 +446,31 @@ class TestRunScenarios:
     async def test_successful_execution_with_correct_output(self):
         lab = self._make_lab()
         wf_id = "wf-pass"
+        snapshot_id = "fixture-snapshot-pass"
+        scenario = ReliabilityScenario(
+            scenario_id="rel-fixture-pass", name="Typed fixture pass", description="Local only",
+            category="normal", stress_vector="FIXTURE", sample_input={"input": "safe"},
+            expected_handling="SUCCESS",
+            typed_assertions=[
+                TypedOutputAssertion(assertion_type="execution_status", expected_value="SUCCESS"),
+                TypedOutputAssertion(assertion_type="exact_value", target_field="result", expected_value="Analysis complete"),
+            ],
+        )
         fixed_result = ExecutionResult(
             status="COMPLETED",
             output_data={"result": "Analysis complete"},
+            execution_id="fixture-run-pass", snapshot_id=snapshot_id,
+            case_id=scenario.scenario_id, definition_digest=compute_scenario_definition_digest(scenario),
+            duration_ms=0.0,
             evidence_source="injected_fixture",
         )
         executor = FixtureExecutor({wf_id: fixed_result})
-        # Generate without typed assertions so heuristic evaluation is used
-        report = await lab.run_scenarios(
-            workflow_id=wf_id,
-            workflow_name="Pass WF",
-            nodes=_NODES,
-            edges=_EDGES,
-            executor=executor,
-            requirement="Process text input",
+        result = await lab.execute_scenario(
+            scenario=scenario, workflow_id=wf_id, executor=executor, timeout_seconds=1,
+            expected_snapshot_id=snapshot_id,
         )
-        assert report.execution_mode == "injected_fixture"
-        # At least one normal scenario should PASS (COMPLETED matches SUCCESS expectation)
-        passed = [r for r in report.scenario_results if r.status == "PASSED"]
-        assert len(passed) >= 1
-        for r in passed:
-            assert r.evidence_source == "injected_fixture"
+        assert result.status == "PASSED"
+        assert result.evidence_source == "injected_fixture"
 
     # Test 22 — Execution timeout → BLOCKED
     @pytest.mark.asyncio
@@ -472,27 +478,23 @@ class TestRunScenarios:
         import asyncio as _asyncio
 
         class SlowExecutor(IWorkflowExecutor):
-            async def execute(self, workflow_id, input_payload):
+            async def execute(self, workflow_id, input_payload, expectation=None):
                 await _asyncio.sleep(100)  # Way too long
                 return ExecutionResult(status="COMPLETED", evidence_source="injected_fixture")
 
         lab = self._make_lab()
-        report = await lab.run_scenarios(
-            workflow_id="wf-slow",
-            workflow_name="Slow WF",
-            nodes=_NODES,
-            edges=_EDGES,
-            executor=SlowExecutor(),
-            requirement="Slow test",
-            max_scenarios=2,
-            timeout_seconds=0.2,  # very short timeout
+        scenario = ReliabilityScenario(
+            scenario_id="rel-timeout", name="Timeout fixture", description="Local only",
+            category="normal", stress_vector="FIXTURE", sample_input={"input": "safe"},
+            expected_handling="SUCCESS",
+            typed_assertions=[TypedOutputAssertion(assertion_type="execution_status", expected_value="SUCCESS")],
         )
-        assert report.reliability_score is None
-        assert report.blocked_scenarios > 0
-        blocked = [r for r in report.scenario_results if r.status == "BLOCKED"]
-        assert len(blocked) >= 1
-        for r in blocked:
-            assert "timed out" in (r.blocked_reason or "").lower()
+        result = await lab.execute_scenario(
+            scenario=scenario, workflow_id="wf-slow", executor=SlowExecutor(), timeout_seconds=0.2,
+            expected_snapshot_id="fixture-timeout-snapshot",
+        )
+        assert result.status == "BLOCKED"
+        assert "timed out" in (result.blocked_reason or "").lower()
 
     # Test 23 — Provider failure not classified as safe rejection
     @pytest.mark.asyncio

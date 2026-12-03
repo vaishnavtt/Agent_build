@@ -74,7 +74,7 @@ export interface TestCase {
   inputSample: string;
   expectedOutput: string;
   actualOutput: string;
-  status: 'passed' | 'failed' | 'running' | 'pending' | 'blocked' | 'unavailable';
+  status: 'passed' | 'failed' | 'running' | 'pending' | 'blocked' | 'unavailable' | 'stale';
   duration: string;
   criterionId?: string;
   requirementId?: string;

@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from app.schemas.testing import StructuredRequirementsInput, TypedOutputAssertion
 
@@ -95,6 +95,10 @@ class ScenarioResult(BaseModel):
     assertion_results: List[AssertionEvaluationResult] = Field(default_factory=list)
     evidence_source: Literal["member4_engine", "injected_fixture", "none"] = "none"
     blocked_reason: Optional[str] = None
+    # Internal-only marker set after Stage 2 evidence validation succeeds.  It
+    # is deliberately a Pydantic private attribute so it is never accepted
+    # from API callers or exposed as an unapproved response contract.
+    _controlled_execution_evidence: bool = PrivateAttr(default=False)
 
 
 class ReliabilityRunRequest(BaseModel):

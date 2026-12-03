@@ -31,7 +31,19 @@ class ReliabilityScorer:
         "evidence; BLOCKED and NOT_RUN scenarios make the score incomplete and return None."
     )
 
-    def score(self, results: List[ScenarioResult]) -> ReliabilityScoreBreakdown:
+    def score(
+        self,
+        results: List[ScenarioResult],
+        *,
+        require_validated_evidence: bool = False,
+    ) -> ReliabilityScoreBreakdown:
+        """Score terminal results, optionally requiring the controlled-path marker.
+
+        The default keeps this small class usable as a deterministic formula
+        calculator.  Reliability reports always opt in to the marker check so
+        a caller-constructed ``ScenarioResult(status='PASSED')`` cannot turn
+        into functional reliability evidence.
+        """
         total_counts: Dict[ReliabilityCategory, int] = {"normal": 0, "robustness": 0, "edge": 0}
         completed_counts: Dict[ReliabilityCategory, int] = {"normal": 0, "robustness": 0, "edge": 0}
         passed_counts: Dict[ReliabilityCategory, int] = {"normal": 0, "robustness": 0, "edge": 0}
@@ -50,6 +62,11 @@ class ReliabilityScorer:
                 not_run_counts[cat] += 1
                 continue
             if res.status == "BLOCKED":
+                blocked_counts[cat] += 1
+                continue
+            if require_validated_evidence and not getattr(res, "_controlled_execution_evidence", False):
+                # A terminal-looking status without Stage 2 validation is an
+                # incomplete observation, not a completed execution.
                 blocked_counts[cat] += 1
                 continue
 

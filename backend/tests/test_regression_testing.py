@@ -69,7 +69,7 @@ def _create_persisted_workflow() -> str:
     return res.json()["id"]
 
 
-def test_fixed_and_stable_verified_success():
+def test_fixed_and_stable_legacy_diagnostic_never_claims_verified_success():
     svc = RegressionService()
     baseline = BaselineSnapshot(
         workflow_id="wf-1",
@@ -86,7 +86,8 @@ def test_fixed_and_stable_verified_success():
     ]
     report = svc.compare_and_report("wf-1", baseline, post, post_repair_version="1.0.1")
 
-    assert report.verdict == "VERIFIED_SUCCESS"
+    assert report.verdict == "PARTIAL_SUCCESS"
+    assert "not authoritative" in report.summary
     assert report.fixed_count == 1
     assert report.stable_count == 1
     assert report.unresolved_count == 0
@@ -388,6 +389,41 @@ def test_regression_compare_endpoint_without_client_evidence_is_unavailable():
     wf_id = _create_persisted_workflow()
     try:
         response = client.post(f"/api/v1/workflows/{wf_id}/regression/compare")
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "REGRESSION_EVIDENCE_UNAVAILABLE"
+    finally:
+        client.delete(f"/api/v1/workflows/{wf_id}")
+
+
+def test_regression_endpoint_fixture_success_and_caller_claims_cannot_open_production_gate():
+    wf_id = _create_persisted_workflow()
+    try:
+        payload = {
+            "verification_id": "caller-forged-verification-id",
+            "trusted": True,
+            "reliability_score": 100,
+            "baseline": {
+                "workflow_id": wf_id,
+                "workflow_version": "fixture-baseline-revision",
+                "tested_at": datetime.now(timezone.utc).isoformat(),
+                "baseline_results": [{
+                    "scenario_id": "fixture-failed",
+                    "category": "normal",
+                    "sample_input": {"input": "redacted"},
+                    "expected_handling": "SUCCESS",
+                    "status": "FAILED",
+                }],
+            },
+            "post_repair_results": [{
+                "scenario_id": "fixture-failed",
+                "category": "normal",
+                "stress_vector": "BASELINE_VALID_INPUT",
+                "expected_handling": "SUCCESS",
+                "status": "PASSED",
+            }],
+            "post_repair_version": "fixture-candidate-revision",
+        }
+        response = client.post(f"/api/v1/workflows/{wf_id}/regression/compare", json=payload)
         assert response.status_code == 503
         assert response.json()["detail"]["code"] == "REGRESSION_EVIDENCE_UNAVAILABLE"
     finally:

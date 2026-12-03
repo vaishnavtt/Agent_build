@@ -260,7 +260,8 @@ def test_report_generation_and_failure_diagnostic_payload():
     assert empty_report.reliability_score is None
     assert empty_report.failure_diagnostics == []
 
-    # Report with unit-test simulated results (1 passed normal, 1 failed robustness crash)
+    # Caller-constructed terminal-looking outcomes are not controlled execution
+    # observations, so the report blocks them rather than counting them.
     norm_s = grouped["normal"][0]
     rob_s = grouped["robustness"][0]
     supplied = [
@@ -289,21 +290,12 @@ def test_report_generation_and_failure_diagnostic_payload():
         ),
     ]
     report = lab.build_report("wf-1", "QA Agent", all_scenarios, supplied_results=supplied)
-    assert report.executed_scenarios == 2
-    assert report.passed_scenarios == 1
-    assert report.failed_scenarios == 1
-    # The historical formula would be 25, but seven scenarios remain NOT_RUN.
-    # Partial evidence must never publish a misleading reliability score.
+    assert report.executed_scenarios == 0
+    assert report.passed_scenarios == 0
+    assert report.failed_scenarios == 0
+    assert report.blocked_scenarios == 2
     assert report.reliability_score is None
     assert report.score_withheld_reason is not None
     assert report.score_breakdown.execution_coverage < 1.0
     assert report.score_breakdown.is_complete is False
-    assert len(report.failure_diagnostics) == 1
-
-    diag = report.failure_diagnostics[0]
-    assert diag.workflow_id == "wf-1"
-    assert diag.scenario_id == rob_s.scenario_id
-    assert diag.failure_type == "UNCAUGHT_EXCEPTION"
-    assert diag.failing_node_id == "input-1"
-    assert diag.input_payload == rob_s.sample_input
-    assert diag.error_message == "Unhandled ValueError in input-1"
+    assert report.failure_diagnostics == []

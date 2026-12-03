@@ -232,3 +232,254 @@ credentials, `.env` files, databases, environments, logs, build outputs, or
 unrelated teammate artifacts. Member 6's repair simulation and Member 3's
 generation implementation remain unchanged; the editor/generation handle
 coordination note above remains their integration dependency.
+
+## BRIEF-5-03 Stage 1 local evidence (pending review)
+
+- **Task ID:** BRIEF-5-03 — Consume requirements and expand policy validation.
+- **Base SHA:** `45168467f10dea533f9ce2aa7796be539ab1ffe3` on `member-5`.
+- **Publication SHA:** pending publication; no commit, push, merge, pull, rebase, reset, or branch switch was performed.
+- **Independent reviewer acceptance:** pending.
+- **Evidence class:** bounded local fixture and isolated disposable-SQLite evidence only. It is not trusted M1 persistence, immutable M2 source evidence, M3 policy authority, a paid-provider call, or integrated acceptance.
+
+### Independently completed local subcriteria
+
+1. **Approval-policy provenance cannot be caller-forged.**
+   - Changed `backend/app/services/validation/workflow_validator.py::ResolvedHostApprovalPolicy`, `WorkflowValidator.validate`, `_node_requires_approval`, and `_validate_approval_policies`.
+   - A mapping with `{"trusted": true}` is now caller metadata only; it cannot produce `trusted_host_policy` or `verified` policy status. Only an in-process `ResolvedHostApprovalPolicy` supplied through a server-side host boundary is eligible for that provenance. No endpoint accepts this type and no registry was introduced.
+   - When no host-resolved policy is available, the response reports `unverified_insufficient_metadata` and an explicit controlled-host-boundary limitation. Existing node annotations still drive missing-gate, bypass, misplaced-gate, and rejected-branch validation.
+   - Evidence: `backend/tests/test_validation_full.py::test_forged_trusted_metadata_never_establishes_host_policy_authority` plus the existing mandatory approval, bypass, misplaced, and rejected-path fixture cases.
+   - Redacted fixture: an Input → Human Approval → `http_request` Tool → Output graph, with the literal documentation-only endpoint `https://api.example.com/pay`; no request is made.
+   - Expected/observed: forged metadata remains `caller_annotations_only` / `unverified_insufficient_metadata`; a typed local host-boundary fixture preserves legitimate approval path checking.
+
+2. **Local deterministic test-definition integrity digest.**
+   - Added `backend/app/services/testing/definition_digest.py::{definition_projection,compute_test_definition_digest,DefinitionDigestError}` and exported the helpers only for internal service/test use from `backend/app/services/testing/__init__.py`.
+   - Canonical SHA-256 covers case, requirement, criterion, source-scenario, category, input, expected behavior/outcome, typed assertions, deterministic-verification status, limitation, and generation source. It excludes runtime observations and timestamps. Canonicalization sorts dictionary keys, preserves JSON scalar types (including `true` versus `1`), and rejects non-string keys, sets/other unsupported values, NaN, and infinity.
+   - No API response, database model, or shared contract gained a digest field. This is local definition integrity only, not immutable M1/M2 evidence.
+   - Evidence: `backend/tests/test_definition_digest.py` verifies repeatability, key-order stability, changed inputs/assertions/expected behavior/status, observation independence, typed-value distinction, and safe refusal.
+   - Redacted fixture: `REQ-1` / `AC-1`, a small JSON input with a boolean or integer value, and typed local `SUCCESS` / exact-value assertions.
+
+3. **Conservative deterministic generation coverage.**
+   - Changed `backend/app/services/testing/test_case_generator.py::{generate_detailed,_constrain_heuristic_case,_generate_boundary_cases,_generate_conditional_cases,_generate_approval_cases}`.
+   - Heuristic generation now covers normal, invalid, edge, boundary, applicable conditional, and applicable approval definitions with stable fixed case IDs. All remain `NOT_RUN`.
+   - Typed assertions are emitted only when the graph supplies enough information: required-input invalid cases use safe rejection; an unambiguous JSON equality condition yields status/branch assertions; a Human Approval node yields an approval-paused assertion. Other heuristic prose is explicitly `UNVERIFIABLE_SEMANTIC`, not execution proof.
+   - Existing structured-requirement generation retains stable requirement/criterion/scenario references, duplicate-ID rejection, ambiguous/orphan reference diagnostics, and semantic-only limitations.
+   - Evidence: `backend/tests/test_automated_testing.py::{test_heuristic_generation_covers_boundary_conditional_and_approval_without_inventing_outputs,test_heuristic_generation_is_stable_and_does_not_treat_prose_as_proof}` plus existing structured ingestion, duplicate/malformed ID, ambiguous-reference, and typed-assertion tests.
+   - Redacted fixture: a local JSON condition `score == 7` followed by a Human Approval node; no engine is invoked.
+
+4. **Advanced structural validation retained and rechecked.**
+   - No validation was weakened. Existing evidence in `backend/tests/test_validation_full.py` covers invalid named source/target handles, dangling endpoints, disconnected/unreachable nodes, cycles including disconnected cycles, missing required configuration/I/O, port incompatibility/spoofing, mandatory approval omissions/bypasses, and rejected approval paths. Endpoint preflight tests retain HTTP 400 for invalid graphs before generated test execution.
+
+### Verification record
+
+- Working directory: `C:\Users\dell\OneDrive\Desktop\New folder\backend`.
+- Command: `$auditDb = Join-Path $env:TEMP ('agentforge-member5-stage1-full-' + [guid]::NewGuid().ToString() + '.db'); $env:DATABASE_URL = 'sqlite:///' + ($auditDb -replace '\\','/'); .\.venv\Scripts\python.exe -m pytest -q`
+  - Observed: **105 passed, 0 failed, 0 skipped** in 4.35 seconds; one existing Starlette/httpx deprecation warning. The temporary SQLite file was removed after the run.
+- Frontend TypeScript/build working directory: `C:\Users\dell\OneDrive\Desktop\New folder\frontend`.
+  - `npx tsc --noEmit` — passed.
+  - `npm run build` — passed; only pre-existing non-blocking large-chunk and React compiler module-directive warnings were emitted.
+- `git diff --check` — passed. The repository emitted only LF-to-CRLF advisory messages, not whitespace errors.
+
+### Remaining external dependencies and next integrated checks
+
+- **M1:** immutable workflow-revision and definition-digest storage, trusted execution receipts, and a durable report lifecycle. Missing artifact: the authoritative revision/record repository and its approved retrieval interface.
+- **M2:** immutable requirement/criterion source records and authoritative source digest. Missing artifact: server-bound acceptance-criterion baseline, rather than caller-supplied structured input.
+- **M3:** approved generated-graph and host-policy resolver boundary. Missing artifact: a server-side resolver that can construct `ResolvedHostApprovalPolicy` from approved policy data; caller JSON must remain non-authoritative.
+- Next integrated check: load real M2 requirements and an M3-generated graph through M1 persistence, inject only the approved M3/M1 host policy boundary, verify matching definition digest/revision, and retain `NOT_RUN` until genuine M4 execution evidence is recorded.
+
+## BRIEF-5-01 Stage 2 local evidence (pending review)
+
+- **Task ID:** BRIEF-5-01 — Execute instead of accepting asserted outcomes.
+- **Base SHA:** `45168467f10dea533f9ce2aa7796be539ab1ffe3` on `member-5`; publication SHA pending; independent reviewer acceptance pending.
+- **Evidence class:** bounded injected-fixture evidence only. Fixture run IDs, snapshot IDs, durations, outputs, and definition bindings are test inputs and are never persisted, promoted, or treated as M1/M4 authority.
+
+### Independently completed local subcriteria
+
+1. **Shared execution-evidence gate.**
+   - Changed `backend/app/services/reliability/execution_adapter.py::{ExecutionResult,ExecutionEvidenceExpectation,validate_execution_evidence,Member4EngineAdapter}` and `backend/app/services/reliability/reliability_lab.py::{compute_scenario_definition_digest,_execute_one,execute_scenario}`.
+   - Any candidate `PASSED` result now requires a non-empty execution ID, exact expected snapshot identity, finite non-negative measured duration (zero is valid), selected case ID, matching local definition digest, controlled evidence source, terminal status, and the actual output/error evidence appropriate to the result. Missing, malformed, mismatched, or incomplete evidence is `BLOCKED` before assertions run.
+   - The gate explicitly says this is local boundary integrity, not proof that a run ID or snapshot exists in authoritative M1 storage.
+
+2. **Definition/input/assertion binding across both paths.**
+   - Changed `backend/app/services/testing/test_execution_service.py::GeneratedTestExecutionService.run` to bind generated cases with the Stage 1 `compute_test_definition_digest` helper; Reliability Lab binds its equivalent scenario projection through the same canonical digest utility.
+   - Generated definitions stay separate from observations. No request can submit status/output evidence, no expected value is copied into actual output, and untyped/semantic cases remain blocked rather than passing from execution status alone.
+
+3. **Fail-closed incomplete and infrastructure outcomes.**
+   - Returned `TIMEOUT`, raised `asyncio.TimeoutError`, unavailable engine, provider/credential failure, engine-invocation failure, interrupted/non-terminal codes, missing immutable snapshot identity, and human approval pauses all remain `BLOCKED` and cannot satisfy safe rejection or functional assertions.
+   - Genuine workflow `FAILED` or `SAFE_REJECTION` results still reach assertion evaluation when complete local evidence and actual error/output evidence are present. A safe rejection with no actual error/output is blocked.
+   - `Member4EngineAdapter` still requires `supports_safe_candidate_execution`, keeps `candidate_mode=True`, never synthesizes a snapshot/revision ID from a local hash, and remains unavailable until the approved M4 contract supplies the required evidence.
+
+4. **Regression coverage.**
+   - Added `backend/tests/test_execution_evidence.py` for execution ID, snapshot, case/digest, duration, output/error, timeout, provider/invocation/interruption, approval, safe-rejection, and zero-duration fixtures.
+   - Updated `backend/tests/test_generated_test_execution.py` and `backend/tests/test_stage3b_execution.py` to provide explicit local fixture evidence where a pass/fail assertion is expected. Existing assertion tests retain wrong-output, output-type, required-field, numeric/length, conditional-branch, and approval-evidence coverage. Existing graph-validation tests retain invalid-source-handle HTTP 400 and invalid-graph preflight behavior.
+   - Redacted fixture inputs: small local `{ "input": "redacted" }` payloads, fixed non-authoritative `fixture-*` identifiers, and no provider/tool calls.
+
+### Verification record
+
+- Targeted working directory: `C:\Users\dell\OneDrive\Desktop\New folder\backend`.
+- Targeted command: `$auditDb = Join-Path $env:TEMP ('agentforge-member5-stage2-target-' + [guid]::NewGuid().ToString() + '.db'); $env:DATABASE_URL = 'sqlite:///' + ($auditDb -replace '\\','/'); .\.venv\Scripts\python.exe -m pytest -q tests/test_execution_evidence.py tests/test_generated_test_execution.py tests/test_stage3b_execution.py tests/test_validation_full.py`
+  - Expected/observed: **80 passed, 0 failed, 0 skipped** in 3.18 seconds; one existing Starlette/httpx deprecation warning. Temporary SQLite was removed after the run.
+- Full-suite command: `$auditDb = Join-Path $env:TEMP ('agentforge-member5-stage2-full-' + [guid]::NewGuid().ToString() + '.db'); $env:DATABASE_URL = 'sqlite:///' + ($auditDb -replace '\\','/'); .\.venv\Scripts\python.exe -m pytest -q`
+  - Observed: **122 passed, 0 failed, 0 skipped** in 3.86 seconds; one existing Starlette/httpx deprecation warning. Temporary SQLite was removed after the run.
+- Frontend working directory: `C:\Users\dell\OneDrive\Desktop\New folder\frontend`.
+  - `npx tsc --noEmit` — passed.
+  - `npm run build` — passed; only non-blocking large-chunk and React compiler module-directive warnings were emitted.
+- `git diff --check` — passed. Only repository LF-to-CRLF advisory messages were emitted.
+
+### Remaining external dependencies and next integrated checks
+
+- **M1:** immutable workflow revision IDs, durable run records, persistence/ownership verification, and stored case-definition receipts. Missing artifact: approved execution-record and revision retrieval interface.
+- **M3:** an approved immutable candidate snapshot/graph identity for the exact selected workflow. Missing artifact: authoritative revision binding supplied at preflight rather than a local calculated hash.
+- **M4:** side-effect-safe candidate executor that emits terminal status, measured duration, exact revision ID, run ID, selected-case association, definition digest, output/error/trace, and provider classification. Missing artifact: approved report contract carrying these fields.
+- Next integrated check: execute an M1-persisted M3 revision through the approved M4 candidate mode, require its server-issued run/revision/case receipts to match the frozen definition digest, and preserve `BLOCKED` for every missing field. Regression HTTP 503 remains unchanged.
+
+## BRIEF-5-04 Stage 3 local evidence (pending review)
+
+- **Task ID:** BRIEF-5-04 — Honest reliability scoring, execution coverage, and UI evidence visibility.
+- **Base SHA:** `45168467f10dea533f9ce2aa7796be539ab1ffe3` on `member-5`.
+- **Publication SHA:** pending publication. No commit, push, merge, pull, rebase, reset, or branch switch was performed.
+- **Independent reviewer acceptance:** pending.
+- **Evidence class:** bounded local injected-fixture and disposable-SQLite evidence only. It demonstrates local control-flow/integrity behavior, not authoritative M1 persistence, M4 production execution, or promotion proof.
+
+### Independently completed local subcriteria
+
+1. **Reliability assessment is gated on controlled execution observations.**
+   - Changed `backend/app/schemas/reliability.py::ScenarioResult` to retain an internal-only private evidence marker. It is neither request input nor a serialized/public API field.
+   - Changed `backend/app/services/reliability/reliability_scorer.py::ReliabilityScorer.score` to support the internal controlled-evidence requirement used by reports. Its standalone formula behavior remains deterministic for formula unit tests.
+   - Changed `backend/app/services/reliability/reliability_lab.py::{_has_validated_execution_observation,_mark_validated_execution_observation,run_scenarios,_execute_one,build_report}`. Only a result that passed the Stage 2 execution-evidence gate can be counted as executed/passed/failed in a reliability assessment. A caller-constructed `ScenarioResult(PASSED)` is blocked rather than trusted.
+   - The score formula itself is unchanged. `NOT_RUN`, `BLOCKED`, missing/invalid observations, unavailable execution, duplicates, and unexpected observations withhold the functional reliability score. Structural readiness remains a separate validation response/value.
+
+2. **Required four-case completeness fixture.**
+   - Added `backend/tests/test_reliability_scoring_integrity.py::test_four_required_three_valid_passed_one_not_run_withholds_score`.
+   - Redacted fixture input: four local `{ "input": "redacted" }` scenarios with a typed exact-value assertion and an injected test-only executor. The first three carry matching local case/digest/snapshot/duration/output evidence; the fourth is deliberately absent.
+   - Expected/observed: total required **4**, executed **3**, passed **3**, failed **0**, `NOT_RUN` **1**, blocked **0**, coverage **0.75 / 75%**, score **null/WITHHELD**, and incomplete assessment. The fixture creates no provider request, persistence record, verification ID, or promotion state.
+   - The same file covers generated-only, all-blocked, mixed valid pass/fail/blocked, complete passing, complete failing, duplicate, unexpected, and caller-fabricated observations. Existing Stage 2 tests cover invalid evidence and stale/wrong snapshot identity before a result reaches scoring.
+
+3. **Honest Reliability Lab UI lifecycle and coverage.**
+   - Changed authorized consumers `frontend/src/context/WorkflowContext.tsx`, `frontend/src/components/validation/WorkflowValidationPage.tsx`, `frontend/src/components/editor/EditorBottomPanel.tsx`, and `frontend/src/types/index.ts`.
+   - Reliability generation (`POST /reliability/scenarios`) is now a distinct explicit UI request from execution (`POST /reliability/run`). Generation creates a visible `NOT_RUN` definition state; it never invokes execution. Execution requires current generated definitions and is represented locally as `RUNNING` only while the browser request is actually in flight.
+   - The Reliability Lab displays required, generated, executed, passed, failed, blocked/unavailable, `NOT_RUN`, execution coverage, lifecycle, and either functional reliability or explicit `WITHHELD`. Incomplete results use an amber withheld state, never a green success state. The display explicitly distinguishes structural readiness, execution coverage/pass counts, functional reliability, and promotion evidence.
+   - Test and reliability responses are bound to the current local workflow snapshot key. An edit marks previous definitions/results `STALE`; a late request response for an older snapshot is ignored; an execution request error maps current rows/results to `UNAVAILABLE` rather than retaining a prior success as current evidence. These are client presentation safeguards only, not persisted historical states.
+
+4. **Safeguards retained.**
+   - The regression comparator and its HTTP 503 guard were not changed.
+   - No promotion behavior, candidate verification ID, persistence contract, or Member 6 module was modified. Aggregate fixture scoring cannot enable promotion.
+   - Invalid graph preflight and the Stage 2 controlled Member 4 adapter/capability restrictions remain unchanged. The live M4 engine is still unavailable on this branch, so normal endpoint execution remains blocked rather than fabricated.
+
+### Verification record
+
+- Targeted backend working directory: `C:\Users\dell\OneDrive\Desktop\New folder\backend`.
+  - Command: `$auditDb = Join-Path $env:TEMP ('agentforge-member5-stage3-target-' + [guid]::NewGuid().ToString() + '.db'); $env:DATABASE_URL = 'sqlite:///' + $auditDb.Replace('\','/'); .\.venv\Scripts\python.exe -m pytest -q tests/test_reliability_lab.py tests/test_reliability_scoring_integrity.py tests/test_execution_evidence.py tests/test_generated_test_execution.py tests/test_stage3b_execution.py tests/test_validation_full.py; $testExit = $LASTEXITCODE; if (Test-Path -LiteralPath $auditDb) { Remove-Item -LiteralPath $auditDb -Force }; exit $testExit`
+  - Expected/observed: **93 passed, 0 failed, 0 skipped** in 4.64 seconds; one existing Starlette/httpx deprecation warning. The exact temporary SQLite file was removed after the run.
+- Full backend working directory: `C:\Users\dell\OneDrive\Desktop\New folder\backend`.
+  - Command: `$auditDb = Join-Path $env:TEMP ('agentforge-member5-stage3-full-' + [guid]::NewGuid().ToString() + '.db'); $env:DATABASE_URL = 'sqlite:///' + $auditDb.Replace('\','/'); .\.venv\Scripts\python.exe -m pytest -q; $testExit = $LASTEXITCODE; if (Test-Path -LiteralPath $auditDb) { Remove-Item -LiteralPath $auditDb -Force }; exit $testExit`
+  - Expected/observed: **128 passed, 0 failed, 0 skipped** in 5.90 seconds; one existing Starlette/httpx deprecation warning. The exact temporary SQLite file was removed after the run.
+- Frontend working directory: `C:\Users\dell\OneDrive\Desktop\New folder\frontend`.
+  - `npx tsc --noEmit` — passed.
+  - `npm run build` — passed. Vite emitted only its non-blocking large-chunk and React compiler module-directive warnings.
+- No frontend test framework is configured in `frontend/package.json`; no new framework was added solely for this stage.
+- Browser verification: not claimed. No local browser/network acceptance was performed in this stage; static/build checks and bounded backend fixtures are not browser evidence.
+
+### Manual browser verification for a later integrated check
+
+With the local backend and frontend running as described above, open **Check My Agent → Reliability Lab** and verify the following without provider credentials:
+
+1. Select **Generate Scenarios**. Confirm exactly one request to `POST /api/v1/workflows/{id}/reliability/scenarios`, all counts are `NOT_RUN`, coverage is 0%, and the score is **WITHHELD**.
+2. Select **Run Generated Scenarios**. Confirm a separate request to `POST /api/v1/workflows/{id}/reliability/run`; on this branch expect blocked/unavailable execution and no green reliability state.
+3. Edit the workflow while a generation or execution request is in flight, then complete it. Confirm old responses do not overwrite the edited workflow’s evidence and the card reads `STALE` until regenerated.
+4. Simulate an HTTP failure locally. Confirm `UNAVAILABLE`/withheld presentation and that no previous PASS/reliability score remains current.
+5. Confirm **Check Regression Evidence** still reports its fail-closed unavailable protection. Do not treat local fixtures, coverage, or any displayed aggregate as a promotion signal.
+
+### Remaining external dependencies and integrated checks
+
+- **M1:** authoritative immutable workflow revision, durable execution observations, ownership validation, and server-issued case/revision receipts. Missing artifacts: approved revision/run persistence and retrieval contracts.
+- **M4:** approved safe candidate runner/report that emits exact immutable snapshot identity, execution ID, duration, case/digest association, terminal outcome, output/error, and provider classification. Missing artifacts: the integrated engine contract and a real controlled execution environment.
+- **M6:** promotion/self-repair integration that consumes only validated, persisted evidence. Missing artifacts: approved promotion eligibility inputs and verification/persistence contracts. Member 5 deliberately does not infer or enable them.
+- **Next integrated check:** execute a persisted M1/M3 candidate through the approved M4 boundary, retain immutable receipts, reload the report, and then let the M6 owner determine promotion from authorized evidence. Keep the score withheld whenever any required observation or receipt is absent.
+
+## BRIEF-5-02 Stage 4 local evidence (pending review)
+
+- **Task ID:** BRIEF-5-02 — Strict regression verification and fail-closed candidate comparison.
+- **Base SHA:** `45168467f10dea533f9ce2aa7796be539ab1ffe3` on `member-5`.
+- **Publication SHA:** pending publication. No commit, push, merge, pull, rebase, reset, or branch switch was performed.
+- **Independent reviewer acceptance:** pending.
+- **Evidence class:** controlled bounded fixture evidence only. Fixture workflow/revision/run IDs and definition digests demonstrate local integrity behavior. They are explicitly not authoritative M1 revisions, M2 criterion digests, M4 execution records, or M6 promotion proof.
+
+### Independently completed local subcriteria
+
+1. **Audit and legacy containment.**
+   - Audited `backend/app/schemas/regression.py::{BaselineSnapshot,ScenarioTransition,RegressionCompareRequest}`, `backend/app/services/regression/{result_comparator.py,regression_service.py}`, the endpoint, Stage 1 digest utility, Stage 2 evidence gate, Stage 3 score gate, and `backend/tests/test_regression_testing.py`.
+   - The public endpoint already fails closed. The legacy `RegressionService`/`ResultComparator` remains a compatibility diagnostic utility, but a clean caller-shaped comparison now returns `PARTIAL_SUCCESS`, never `VERIFIED_SUCCESS`; its summary states that it is not authoritative verification. It is not called by the production route.
+
+2. **Strict fixture-only comparator.**
+   - Added `backend/app/services/regression/strict_fixture_comparator.py::{FixtureScenarioDefinition,FixtureExecutionObservation,StrictFixtureComparisonContext,StrictFixtureRegressionComparator}` and internal exports in `backend/app/services/regression/__init__.py`.
+   - The comparator requires non-empty exact workflow/baseline/candidate IDs, a controlled expected candidate revision ID, distinct baseline/candidate revisions, complete identical scenario coverage, unique execution IDs, and correct run-to-revision association.
+   - It canonical-digests the local definition with the Stage 1 `compute_definition_digest` utility, then requires stable scenario/requirement/criterion/category identities, unchanged input, expected behavior, expected execution status, typed assertions, and original definition digest.
+   - Each observation passes Stage 2 `validate_execution_evidence` before assertions are evaluated. The comparison derives pass/fail from actual fixture output and typed assertions; it accepts no caller pass flag, trusted flag, verification ID, aggregate score, or `ScenarioResult` outcome as success evidence.
+   - A complete repaired fixture yields only `LOCAL_FIXTURE_SUCCESS` with `fixture_only=True`; it is deliberately not named verified success and cannot authorize promotion.
+
+3. **Strict transition coverage.**
+   - Added `backend/tests/test_strict_regression_fixture.py`.
+   - Redacted controlled fixture: workflow `fixture-workflow-stage4`, revisions `fixture-baseline-revision` and `fixture-candidate-revision`, per-scenario fixed `baseline-*`/`candidate-*` run IDs, local `{ "input": "redacted-*" }` input, and a typed exact-value assertion. No provider, tool, live server, or persistence call is made.
+   - Expected/observed transitions: original failed → passed is `FIXED`; failed → failed is `UNRESOLVED`; passed → passed is `STABLE`; passed → failed is `REGRESSION`. A fixed original failure plus a new passing-scenario failure yields `LOCAL_FIXTURE_REGRESSION`, so a repair never masks a new regression.
+   - Fixtures reject changed input/assertion/expected behavior/expected execution status, invalid digest, wrong workflow/revisions/stale candidate expectation, absent/reused run IDs, wrong snapshot association, timeout/incomplete evidence, missing/duplicate/unexpected scenarios, and fabricated pass claims. Identical complete fixture inputs yield equal deterministic comparison results.
+
+4. **Production gate retained.**
+   - `POST /api/v1/workflows/{workflow_id}/regression/compare` remains HTTP **503** with `REGRESSION_EVIDENCE_UNAVAILABLE` whenever the workflow exists. It does not invoke either comparator with request data.
+   - Extended `backend/tests/test_regression_testing.py` to prove that a caller-provided fixture-like pass, `trusted: true`, verification ID, and `reliability_score: 100` still receives 503. Missing or wrong candidate proof cannot open the gate. No promotion/self-repair module was changed.
+
+### Verification record
+
+- Targeted backend working directory: `C:\Users\dell\OneDrive\Desktop\New folder\backend`.
+  - Command: `$auditDb = Join-Path $env:TEMP ('agentforge-member5-stage4-target-' + [guid]::NewGuid().ToString() + '.db'); $env:DATABASE_URL = 'sqlite:///' + $auditDb.Replace([char]92, [char]47); .\.venv\Scripts\python.exe -m pytest -q tests/test_strict_regression_fixture.py tests/test_regression_testing.py tests/test_definition_digest.py tests/test_execution_evidence.py tests/test_reliability_scoring_integrity.py; $testExit = $LASTEXITCODE; if (Test-Path -LiteralPath $auditDb) { Remove-Item -LiteralPath $auditDb -Force }; exit $testExit`
+  - Expected/observed: **53 passed, 0 failed, 0 skipped** in 3.53 seconds; one existing Starlette/httpx deprecation warning. The exact temporary SQLite file was removed after the run.
+- Full backend working directory: `C:\Users\dell\OneDrive\Desktop\New folder\backend`.
+  - Command: `$auditDb = Join-Path $env:TEMP ('agentforge-member5-stage4-full-' + [guid]::NewGuid().ToString() + '.db'); $env:DATABASE_URL = 'sqlite:///' + $auditDb.Replace([char]92, [char]47); .\.venv\Scripts\python.exe -m pytest -q; $testExit = $LASTEXITCODE; if (Test-Path -LiteralPath $auditDb) { Remove-Item -LiteralPath $auditDb -Force }; exit $testExit`
+  - Observed: **142 passed, 0 failed, 0 skipped** in 6.07 seconds; one existing Starlette/httpx deprecation warning. The exact temporary SQLite file was removed after the run.
+- Frontend working directory: `C:\Users\dell\OneDrive\Desktop\New folder\frontend`.
+  - `npx tsc --noEmit` — passed.
+  - `npm run build` — passed; Vite emitted only its non-blocking large-chunk and React compiler module-directive warnings.
+- Repository root: `C:\Users\dell\OneDrive\Desktop\New folder`.
+  - `git diff --check` — passed. Git emitted only existing LF-to-CRLF advisory messages; no whitespace errors were reported.
+
+### Remaining external dependencies and required integrated checks
+
+- **M1:** authorized immutable workflow revisions, persisted baseline snapshots, server-owned execution records, ownership validation, and verification lifecycle. Missing artifacts: approved revision/run repository plus retrieval/authorization interface.
+- **M2:** immutable original requirements/acceptance criteria and an authoritative criterion digest. Missing artifacts: persisted criterion source and binding contract, rather than local fixture content.
+- **M4:** controlled baseline/candidate reruns that issue durable execution ID, exact revision ID, case/digest association, duration, output/error, trace, and provider classification. Missing artifacts: approved candidate/baseline runner/report contract.
+- **M6:** consumption of an authoritative regression-verification record for promotion gating. Missing artifacts: approved verification/promotion inputs and integration tests. Member 5 does not infer or enable promotion.
+- **Integrated acceptance check:** retrieve the M1/M2 baseline, bind it to its exact revision/criterion digest, run both original and candidate through M4's approved controlled mode, persist/reload receipts, then let the M6 owner consume only that authoritative record. Continue returning 503 until every artifact exists and is authorized.
+
+## Final pre-commit verification evidence (2026-12-03; pending review)
+
+This record separates manual browser observations, isolated API/automated-fixture checks, and actual integrated execution. None of the observations below constitutes official acceptance or proof of an integrated provider execution.
+
+### Manual browser/API observations
+
+- Workflow creation returned HTTP **201**.
+- Full validation returned HTTP **200** with **90%** readiness, **five** valid connections, **zero** errors, and **two** configuration warnings.
+- Automated test generation returned HTTP **200** with **11** generated definitions, all `NOT_RUN`; generation did not automatically execute them.
+- Automated test execution returned HTTP **200** with **11** `BLOCKED`, **zero** executed, and **zero** passed.
+- Reliability generation returned HTTP **200** with **13** generated definitions, all `NOT_RUN`, **zero** execution coverage, and score **WITHHELD**.
+- Reliability execution returned HTTP **200** with **13** `BLOCKED`, **zero** executed, **zero** passed, and score **WITHHELD**.
+- Regression comparison returned HTTP **503** with `REGRESSION_EVIDENCE_UNAVAILABLE`.
+- Automated-test stale protection was observed: changing Creativity Level from Balanced to Creative marked prior test results `STALE`.
+
+These blocked/withheld responses demonstrate fail-closed behavior only. They are not an actual integrated workflow execution or a provider-success claim.
+
+### Isolated API and automated-fixture evidence
+
+- Added `backend/tests/test_generated_test_execution.py::test_generated_test_run_endpoint_rejects_invalid_named_source_handle_before_execution`.
+- The test saves a disposable workflow whose `e1` edge uses the named source handle `invalid_output_port`, then calls `POST /api/v1/workflows/{workflow_id}/tests/run` with `{}`.
+- Expected and observed result: HTTP **400**, error code `INVALID_SOURCE_HANDLE`, and no execution. The test replaces the in-memory execution service with a fail-fast guard; pre-flight validation returns before that guard can be called.
+- The API response reports: `Connection 'e1' uses invalid sourceHandle 'invalid_output_port' on Input node 'input'. Allowed: ['output'].`
+
+### Additional observations and scope boundaries
+
+- Workflow generation returned **Resume Evaluation Agent** instead of the requested sentiment-analysis workflow. This is a generation-result observation, not a verified sentiment-workflow execution.
+- The validation response reported two configuration-mapping warnings involving `inputType` and `model`.
+- The editor Results panel visibly displays `Score: 8.5 / 10 (Recommended)` without verified execution evidence. Read-only source inspection found it is static JSX in `frontend/src/components/editor/EditorBottomPanel.tsx`, alongside hard-coded candidate details; blame attributes the score line to `vaishnavtt`'s original frontend work. This teammate-owned demo UI was not changed by Member 5.
+- Browser verification that reliability and regression views correctly enter/retain `STALE` after an edit remains **unconfirmed**.
+
+### Current conclusion
+
+Member 5's local fixtures, isolated API preflight check, and browser observations show fail-closed validation and withheld execution/scoring behavior. They do not establish official acceptance, durable M1 receipts, actual integrated M4 execution, provider success, or M6 promotion eligibility.

@@ -25,7 +25,12 @@ def compute_workflow_fingerprint(nodes: List[Dict[str, Any]], edges: List[Dict[s
 
 
 class RegressionService:
-    """Compares pre-repair baseline snapshots against post-repair results and builds RegressionReports."""
+    """Legacy diagnostic comparison only; never an authoritative verification boundary.
+
+    The public endpoint remains unavailable until M1/M2/M4 contracts exist.
+    Use ``StrictFixtureRegressionComparator`` only for bounded local fixtures;
+    neither path authorizes production promotion.
+    """
 
     def __init__(self) -> None:
         self._comparator = ResultComparator()
@@ -107,6 +112,7 @@ class RegressionService:
                     )
 
         summary = (
+            "Legacy diagnostic comparison only; not authoritative regression verification. "
             f"Regression verdict: {verdict}. "
             f"Fixed={diff.fixed_count}, Unresolved={diff.unresolved_count}, "
             f"Stable={diff.stable_count}, Regressions={diff.regression_count}, "
@@ -141,7 +147,11 @@ class RegressionService:
         if diff.incomplete_count > 0:
             return "INCOMPLETE"
         if diff.unresolved_count == 0:
-            return "VERIFIED_SUCCESS"
+            # Caller-shaped inputs can still use this legacy diagnostic helper
+            # in compatibility tests, but must never receive a verification
+            # label. Strict fixture comparison and the unavailable production
+            # endpoint remain the only explicitly classified paths.
+            return "PARTIAL_SUCCESS"
         if diff.fixed_count > 0:
             return "PARTIAL_SUCCESS"
         return "UNRESOLVED"
