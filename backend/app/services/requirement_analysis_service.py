@@ -143,9 +143,11 @@ def _extract_ordered_fields(text: str) -> List[str]:
         stop_words = {
             "json", "markdown", "text", "csv", "pdf", "and", "or", "with", "the", "fields",
             "keys", "properties", "attributes", "output", "format", "report", "summary_report",
-            "strictly", "only", "exact", "ordered", "rows", "records", "values", "from", "into",
+            "strictly", "only", "exact", "exactly", "ordered", "rows", "records", "values", "from", "into",
             "pasted", "uploaded", "document", "documents", "file", "files", "data", "using",
             "agent", "workflow", "return", "generate", "extract", "summarize", "create",
+            "raw_text", "json_object", "file_download", "web_search", "http_request",
+            "text_formatter", "json_parser", "human_approval", "one", "two", "three", "four", "five",
         }
         if low in stop_words:
             return
@@ -153,14 +155,26 @@ def _extract_ordered_fields(text: str) -> List[str]:
             seen.add(clean)
             ordered.append(clean)
 
-    # 1. Clause-based extraction after "with", "keys", "fields", "containing", "extract", "include"
+    # 1. Clause-based extraction after "fields:", "with ... fields:", "keys", "containing", "extract"
     clause_patterns = [
-        r"(?:with|containing|including)\s+(?:(?:the\s+)?(?:exact\s+|ordered\s+)?(?:keys?|fields?|attributes?|columns?|properties)\s*(?:of|:)?\s*)?([A-Za-z0-9_,\s&-]+?)(?:\.|$|\band\s+(?:then|route|send|save|notify|filter|exclude|require|output|format|export|return)\b)",
+        r"\b(?:keys?|fields?|attributes?|columns?|properties)\s*(?:of|:|=)\s*([A-Za-z0-9_,\s&-]+?)(?:\.|$|\band\s+(?:then|route|send|save|notify|filter|exclude|require|output|format|export|return|no|without)\b)",
+        r"(?:with|containing|including)\s+(?:(?:the|only|all)\s+)?(?:(?:exact|ordered|exactly)\s+)?(?:(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+)?(?:keys?|fields?|attributes?|columns?|properties)?\s*(?:of|:|=)?\s*([A-Za-z0-9_,\s&-]+?)(?:\.|$|\band\s+(?:then|route|send|save|notify|filter|exclude|require|output|format|export|return|no|without)\b)",
         r"(?:extract|capture|preserve|parse|return)\s+(?:precisely\s+|exact\s+)?([a-z0-9_]+(?:\s*,\s*(?:and\s+)?[a-z0-9_]+)+)",
     ]
     for pat in clause_patterns:
         for m in re.finditer(pat, text, flags=re.IGNORECASE):
-            fragment = re.sub(r"^(?:exact|ordered|keys?|fields?|attributes?|columns?)\s+", "", m.group(1).strip(), flags=re.IGNORECASE)
+            fragment = re.sub(
+                r"^(?:only|the|exact|exactly|ordered|one|two|three|four|five|\d+|keys?|fields?|attributes?|columns?|properties)\b[\s:]*",
+                "",
+                m.group(1).strip(),
+                flags=re.IGNORECASE,
+            )
+            fragment = re.sub(
+                r"^(?:exact|ordered|keys?|fields?|attributes?|columns?|properties)\b[\s:]*",
+                "",
+                fragment,
+                flags=re.IGNORECASE,
+            )
             # Split cleanly on ", and ", ",", or " and "
             parts = re.split(r"\s*,\s*(?:and\s+)?|\s+\band\b\s+", fragment)
             for p in parts:
@@ -187,7 +201,7 @@ def _extract_contract_or_numeric_refs(text: str) -> List[str]:
     """Preserves explicit contract numbers, clause IDs, or numeric quantities mentioned in source text."""
     refs: List[str] = []
     for m in re.finditer(
-        r"\b(?:contract|clause|policy|section|po|invoice|order|form)\s*(?:#|no\.?|number|id)?\s*[:#-]?\s*([A-Z0-9-]{2,})\b",
+        r"\b(?:contract|clause|policy|section|po|invoice|order|form)\b\s*(?:#|no\.?|number|id)?\s*[:#-]?\s*(?=[A-Za-z0-9-]*\d)([A-Z0-9-]{1,})\b",
         text,
         flags=re.IGNORECASE,
     ):
@@ -237,9 +251,9 @@ def _extract_numeric_thresholds(text: str) -> List[Dict[str, Any]]:
         _add(field, op, val, m.group(0), is_restriction=(field == "age"))
 
     # 2. Age restrictions in natural language
-    # Negative exclusion phrasing: "reject applicants under 18", "exclude users below 21", "disallow under 18"
+    # Negative exclusion phrasing: "reject applicants under 18", "reject applicants under age 18", "exclude users below 21"
     for m in re.finditer(
-        r"\b(?:reject|exclude|block|deny|disallow|filter out|must not be)\b[^.]{0,35}?\b(?:under|below|younger than|less than)\s+(\d+(?:\.\d+)?)\b",
+        r"\b(?:reject|exclude|block|deny|disallow|filter out|must not be)\b[^.]{0,35}?\b(?:under|below|younger than|less than)\s+(?:age\s+)?(\d+(?:\.\d+)?)\b",
         t_lower,
     ):
         val = float(m.group(1))
@@ -258,7 +272,7 @@ def _extract_numeric_thresholds(text: str) -> List[Dict[str, Any]]:
             val = float(m.group(1))
             _add("age", "greater_than_or_equal", val, m.group(0), is_restriction=True)
 
-    for m in re.finditer(r"\b(?:age\s+)?(?:under|below|younger\s+than)\s+(\d+(?:\.\d+)?)\b", t_lower):
+    for m in re.finditer(r"\b(?:age\s+)?(?:under|below|younger\s+than)\s+(?:age\s+)?(\d+(?:\.\d+)?)\b", t_lower):
         if not any(s[0] == "age" for s in seen_sigs):
             val = float(m.group(1))
             # Usually "under 18" restriction implies requiring age >= 18 to pass unless explicitly requesting minors
@@ -305,6 +319,59 @@ def _extract_numeric_thresholds(text: str) -> List[Dict[str, Any]]:
     return thresholds
 
 
+_NEGATION_SPAN_RE = re.compile(
+    r"\b(?:no|without|exclude|excluding|omit|omitting|forbid|forbidding|never(?:\s+use)?|do\s+not\s+use|don't\s+use|avoid|skip)\s+[^.;!?\n]+?(?=(?:,?\s+\b(?:and\s+(?:also\s+)?(?:use|require|call|read|include|summarize|run|must|enable|add|send|return)|but|however)\b|[.;!?\n]|$))",
+    re.IGNORECASE,
+)
+
+_SINGLE_NEGATION_RE = re.compile(
+    r"\b(?:no|without|exclude|excluding|omit|omitting|forbid|forbidding|never(?:\s+use)?|do\s+not\s+use|don't\s+use|avoid|skip)\s+(?:any\s+|an\s+|a\s+|the\s+)?(?:external\s+|human\s+)?(?:document\s+reader|documents?|pdfs?|csvs?|files?|llm|ai(?:\s+(?:model|reasoning|calls?|summarization))?|gemini|language\s+models?|human\s+approval|human\s+review|human\s+intervention|approvals?|sign-?offs?|external\s+effects?|external\s+side\s+effects?|external\s+tools?|external\s+apis?|side\s+effects?|tools?|web\s+search|http\s+requests?|network(?:\s+calls?)?|branching|conditions?)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_negated_clauses(text: str) -> str:
+    """Removes negated capability/format/component clauses so positive detectors do not misfire."""
+    if not text:
+        return ""
+    stripped = _SINGLE_NEGATION_RE.sub(" ", text)
+    # Also strip explicit "with no ..., no ..., and no ..." trailers up to sentence boundary
+    stripped = re.sub(
+        r"\bwith\s+(?:no|without)\b[^.;!?\n]+",
+        " ",
+        stripped,
+        flags=re.IGNORECASE,
+    )
+    return " ".join(stripped.split())
+
+
+def _detect_excluded_capabilities(text: str) -> Set[str]:
+    """Identifies components/capabilities explicitly forbidden by negative constraints."""
+    excluded: Set[str] = set()
+    t_lower = text.lower()
+    neg_matches = list(_SINGLE_NEGATION_RE.finditer(t_lower)) + list(_NEGATION_SPAN_RE.finditer(t_lower))
+    for m in neg_matches:
+        frag = m.group(0)
+        if re.search(r"\b(?:llm|ai|gemini|language\s+models?)\b", frag):
+            excluded.add("llm")
+        if re.search(r"\b(?:document\s+reader|documents?|pdfs?|csvs?|files?)\b", frag):
+            excluded.add("document_reader")
+        if re.search(r"\b(?:human\s+approval|human\s+review|human\s+intervention|approvals?|sign-?offs?|human)\b", frag):
+            excluded.add("human_approval")
+        if re.search(r"\b(?:external\s+effects?|external\s+side\s+effects?|side\s+effects?|external\s+tools?|external\s+apis?|tools?|web\s+search|http\s+requests?|network)\b", frag):
+            excluded.add("tools")
+        if re.search(r"\b(?:branching|conditions?)\b", frag):
+            excluded.add("condition")
+        if re.search(r"\b(?:summariz\w*|summary)\b", frag):
+            excluded.add("summarization")
+    if re.search(r"\b(?:offline\s+only|fully\s+automatic|no\s+external\s+effects?)\b", t_lower):
+        if "offline" in t_lower or "no external" in t_lower or "without external" in t_lower:
+            excluded.add("tools")
+        if "fully automatic" in t_lower:
+            excluded.add("human_approval")
+    return excluded
+
+
 def _detect_output_format(original_text: str, clarification_answers: Dict[str, str]) -> Tuple[Optional[str], List[str]]:
     """
     Detects requested output format and detects conflicting format instructions.
@@ -313,35 +380,50 @@ def _detect_output_format(original_text: str, clarification_answers: Dict[str, s
     orig_l = original_text.lower()
     ans_l = " ".join(str(v).lower() for v in clarification_answers.values() if v)
 
-    # Check format signals in original text
-    orig_wants_json = bool(re.search(r"\bjson\b|\bjson_object\b", orig_l))
-    orig_no_markdown = bool(re.search(r"\bno\s+markdown\b|\bnot\s+markdown\b|\bwithout\s+markdown\b", orig_l))
-    orig_stripped_no_md = re.sub(r"\b(?:no|not|without)\s+markdown\b", " ", orig_l)
-    orig_wants_markdown = bool(re.search(r"\bmarkdown\b", orig_stripped_no_md))
-    orig_wants_raw = bool(re.search(r"\bplain\s+text\b|\braw\s+text\b|\braw_text\b", orig_l))
-    orig_wants_file = bool(re.search(r"\bfile\s+download\b|\bexport\s+csv\b|\bdownloadable\s+csv\b", orig_l))
+    # Check negated format phrases before positive matching
+    orig_no_markdown = bool(re.search(r"\b(?:no|not|without|never)\s+markdown\b", orig_l))
+    orig_no_json = bool(re.search(r"\b(?:no|not|without|never)\s+json\b", orig_l))
+    orig_stripped = re.sub(r"\b(?:no|not|without|never)\s+(?:markdown|json|raw_text|raw\s+text|plain\s+text|csv)\b", " ", orig_l)
+
+    orig_wants_json = bool(re.search(r"\bjson\b|\bjson_object\b", orig_stripped))
+    orig_wants_markdown = bool(re.search(r"\bmarkdown\b", orig_stripped))
+    orig_wants_raw = bool(re.search(r"\bplain\s+text\b|\bplaintext\b|\braw\s+text\b|\braw_text\b", orig_stripped))
+    orig_wants_file = bool(re.search(r"\bfile\s+download\b|\bexport\s+csv\b|\bdownloadable\s+csv\b|\bfile_download\b", orig_stripped))
+    orig_wants_alt_fmt = bool(re.search(r"\bxml\b|\byaml\b|\bhtml\b", orig_stripped))
 
     conflicts: List[str] = []
 
-    # Format contradiction inside original text
-    if orig_wants_json and orig_wants_markdown:
+    # Format contradictions inside original text
+    fmt_count = sum([orig_wants_json, orig_wants_markdown, orig_wants_raw, orig_wants_file, orig_wants_alt_fmt])
+    if fmt_count >= 2:
+        chosen = []
+        if orig_wants_json:
+            chosen.append("'JSON'")
+        if orig_wants_markdown:
+            chosen.append("'Markdown'")
+        if orig_wants_raw:
+            chosen.append("'plain/raw text'")
+        if orig_wants_file:
+            chosen.append("'CSV/file_download'")
+        if orig_wants_alt_fmt:
+            chosen.append("'XML/YAML/HTML'")
         conflicts.append(
-            "Contradictory output format requirements in prompt: specifies both 'JSON' and 'Markdown'."
-        )
-    if orig_wants_json and orig_wants_raw:
-        conflicts.append(
-            "Contradictory output format requirements in prompt: specifies both structured 'JSON' and 'plain/raw text'."
+            f"Contradictory output format requirements in prompt: specifies conflicting formats {', '.join(chosen)}."
         )
     if orig_no_markdown and orig_wants_markdown:
         conflicts.append(
             "Contradictory output format requirements: requests 'no markdown' while also specifying markdown output."
+        )
+    if orig_no_json and orig_wants_json:
+        conflicts.append(
+            "Contradictory output format requirements: requests 'no JSON' while also specifying JSON output."
         )
 
     # Check clarification answer conflicting with original prompt
     if ans_l:
         ans_wants_json = bool(re.search(r"\bjson\b", ans_l))
         ans_wants_markdown = bool(re.search(r"\bmarkdown\b", ans_l))
-        ans_wants_raw = bool(re.search(r"\bplain\s+text\b|\braw\s+text\b", ans_l))
+        ans_wants_raw = bool(re.search(r"\bplain\s+text\b|\braw\s+text\b|\braw_text\b", ans_l))
         if orig_wants_json and (ans_wants_markdown or ans_wants_raw) and not ans_wants_json:
             conflicts.append(
                 "Clarification answer contradicts the original prompt's strict JSON output requirement."
@@ -358,7 +440,7 @@ def _detect_output_format(original_text: str, clarification_answers: Dict[str, s
         return "json", []
     if orig_wants_file or bool(re.search(r"\bcsv\s+export\b|\bfile_download\b", ans_l)):
         return "file_download", []
-    if orig_wants_raw or bool(re.search(r"\bplain\s+text\b|\braw\s+text\b", ans_l)):
+    if orig_wants_raw or bool(re.search(r"\bplain\s+text\b|\bplaintext\b|\braw\s+text\b|\braw_text\b", ans_l)):
         return "raw_text", []
     if orig_wants_markdown or bool(re.search(r"\bmarkdown\b", ans_l)):
         return "markdown", []
@@ -372,9 +454,9 @@ def _detect_tool_capabilities(
 ) -> Tuple[List[str], List[str]]:
     """
     Identifies requested tools and distinguishes registered M4 capabilities from unsupported capabilities.
-    Never converts unsupported tools into LLM silently.
+    Never converts unsupported tools into LLM silently. Ignores negated tool exclusions cleanly.
     """
-    t_lower = combined_text.lower()
+    t_lower = _strip_negated_clauses(combined_text).lower()
     reg_set = {t.lower() for t in registered_tools}
     matched_tools: List[str] = []
     unsupported: List[str] = []
@@ -389,7 +471,6 @@ def _detect_tool_capabilities(
 
     # Explicit tool requests
     if _has_keyword(t_lower, ["calculator", "calculate", "arithmetic", "math expression"]):
-        # Scientific / graphing / symbolic calculators are explicitly unsupported by M4 safe arithmetic evaluator
         if _has_keyword(t_lower, ["scientific calculator", "graphing calculator", "symbolic math", "calculus"]):
             unsupported.append("scientific_calculator")
         else:
@@ -435,9 +516,11 @@ def _detect_contradictions_and_unsupported(
     registered_tools: List[str],
     thresholds: List[Dict[str, Any]],
 ) -> Tuple[List[str], List[str]]:
-    """Detects logical contradictions and unsupported tool capabilities."""
+    """Detects logical, capability, approval, field, and numeric contradictions plus unsupported capabilities."""
     combined = f"{original_text} " + " ".join(str(v) for v in clarification_answers.values() if v)
     c_lower = combined.lower()
+    positive_l = _strip_negated_clauses(combined).lower()
+    excluded_caps = _detect_excluded_capabilities(combined)
 
     contradictions: List[str] = []
 
@@ -445,15 +528,51 @@ def _detect_contradictions_and_unsupported(
     _, fmt_conflicts = _detect_output_format(original_text, clarification_answers)
     contradictions.extend(fmt_conflicts)
 
-    # 2. Approval contradictions
-    wants_approval = bool(re.search(r"\b(?:require|requires|requiring|mandatory|must\s+have|with|enforce|needs?)\s+(?:human\s+)?(?:approval|sign-?off|review)\b", c_lower))
-    rejects_approval = bool(re.search(r"\b(?:no|without|skip|bypass|never)\s+(?:human\s+)?(?:approval|sign-?off|review|intervention)\b|\bfully\s+automatic\b", c_lower))
+    # 2. Approval contradictions (require vs forbid/fully automatic)
+    wants_approval = bool(re.search(r"\b(?:require|requires|requiring|mandatory|must\s+have|with|enforce|needs?|add)\s+(?:human\s+)?(?:approval|sign-?off|review)\b", positive_l))
+    rejects_approval = (
+        "human_approval" in excluded_caps
+        or bool(re.search(r"\b(?:no|without|skip|bypass|never)\s+(?:human\s+)?(?:approval|sign-?off|review|intervention)\b|\bfully\s+automatic\b", c_lower))
+    )
     if wants_approval and rejects_approval:
         contradictions.append(
             "Contradictory approval constraint: workflow both requires human approval and forbids human intervention."
         )
 
-    # 3. Numeric threshold contradictions on the same field (e.g., age >= 25 AND age < 18)
+    # 3. LLM exclusion vs positive AI/LLM reasoning or echo vs summarize conflict
+    wants_llm_action = bool(re.search(r"\b(?:use\s+llm|using\s+llm|with\s+llm|gemini|ai\s+reasoning|ai\s+model|summariz\w*|classif\w*|sentiment|predict\w*)\b", positive_l))
+    if "llm" in excluded_caps and wants_llm_action:
+        contradictions.append(
+            "Contradictory LLM constraint: prompt both excludes LLM/AI components and requests LLM summarization/reasoning."
+        )
+    if "summarization" in excluded_caps and _has_keyword(positive_l, ["summariz", "summary"]):
+        contradictions.append(
+            "Contradictory processing constraint: prompt both forbids summarization and requests summarizing."
+        )
+
+    # 4. Document Reader exclusion vs positive document/PDF/CSV reading
+    wants_doc_read = bool(re.search(r"\b(?:read|parse|analyze|upload\w*|extract\s+from|uploaded)\s+(?:a\s+|an\s+|the\s+)?(?:pdf|docx|csv|document|contract|invoice|resume|receipt|file)\b|\bdocument\s+reader\b", positive_l))
+    if "document_reader" in excluded_caps and wants_doc_read:
+        contradictions.append(
+            "Contradictory document constraint: prompt both excludes Document Reader/files and requests reading uploaded documents."
+        )
+
+    # 5. Tool / No-external-effects exclusion vs positive tool / webhook / network calls
+    pos_tools, unsupported = _detect_tool_capabilities(combined, registered_tools)
+    if "tools" in excluded_caps and (pos_tools or unsupported):
+        contradictions.append(
+            f"Contradictory external capability constraint: prompt forbids external tools/effects while requesting {', '.join(pos_tools + unsupported)}."
+        )
+
+    # 6. Explicit include X and exclude X on field names
+    included_tokens = set(re.findall(r"\b(?:include|extract|output|keep)\s+([a-z][a-z0-9_]{1,})\b", positive_l))
+    excluded_tokens = set(re.findall(r"\b(?:exclude|omit|drop|without)\s+([a-z][a-z0-9_]{1,})\b", c_lower))
+    for overlap in sorted(included_tokens & excluded_tokens):
+        contradictions.append(
+            f"Contradictory field constraint: '{overlap}' is both required and excluded."
+        )
+
+    # 7. Numeric threshold contradictions on the same field (e.g., age >= 25 AND age < 18)
     by_field: Dict[str, List[Dict[str, Any]]] = {}
     for th in thresholds:
         by_field.setdefault(th["field"], []).append(th)
@@ -461,6 +580,11 @@ def _detect_contradictions_and_unsupported(
     for fld, rules in by_field.items():
         lower_bounds = [r["value"] for r in rules if r["operator"] in ("greater_than", "greater_than_or_equal")]
         upper_bounds = [r["value"] for r in rules if r["operator"] in ("less_than", "less_than_or_equal")]
+        eq_vals = {r["value"] for r in rules if r["operator"] == "equals"}
+        if len(eq_vals) > 1:
+            contradictions.append(
+                f"Contradictory equality constraint on '{fld}': cannot equal multiple distinct values {sorted(eq_vals)}."
+            )
         if lower_bounds and upper_bounds:
             if max(lower_bounds) > min(upper_bounds):
                 contradictions.append(
@@ -472,9 +596,6 @@ def _detect_contradictions_and_unsupported(
                     contradictions.append(
                         f"Impossible numeric constraint on '{fld}': strict inequalities around {max(lower_bounds)} cannot be simultaneously satisfied."
                     )
-
-    # 4. Unsupported capabilities
-    _, unsupported = _detect_tool_capabilities(combined, registered_tools)
 
     return contradictions, unsupported
 
@@ -547,11 +668,13 @@ def _detect_missing_and_clarifications(
     mentions_source = any(w in p_lower for w in [
         "pdf", "resume", "cv", "invoice", "document", "doc", "file", "upload",
         "text", "pasted", "csv", "email", "url", "webhook", "receipt", "contract",
-        "orders", "manual", "form", "applicant", "temperature", "rows", "records", "calculate"
+        "orders", "manual", "form", "applicant", "temperature", "rows", "records", "calculate",
+        "echo", "passthrough", "pass-through", "pass through", "verbatim", "message", "payload", "input"
     ])
     mentions_outcome = any(w in p_lower for w in [
         "report", "score", "summary", "summarize", "decision", "notify", "output", "export",
-        "dashboard", "scorecard", "evaluation", "result", "audit", "answers", "json", "filter", "include"
+        "dashboard", "scorecard", "evaluation", "result", "audit", "answers", "json", "filter", "include",
+        "echo", "raw_text", "raw text", "plain text", "verbatim", "passthrough", "pass-through", "pass through"
     ])
 
     if len(words) < 5 or (not mentions_source and not mentions_outcome):
@@ -587,11 +710,13 @@ def _heuristic_requirement_analysis(
     """
     registered_tools = registered_tools or get_registered_tools()
     combined = f"{original_text.strip()} " + " ".join(str(v).strip() for v in clarification_answers.values() if str(v).strip())
-    p_lower = combined.lower()
+    positive_combined = _strip_negated_clauses(combined)
+    p_lower = positive_combined.lower()
+    excluded_caps = _detect_excluded_capabilities(combined)
     words = original_text.strip().split()
 
-    ordered_fields = _extract_ordered_fields(combined)
-    contract_refs = _extract_contract_or_numeric_refs(combined)
+    ordered_fields = _extract_ordered_fields(positive_combined)
+    contract_refs = _extract_contract_or_numeric_refs(positive_combined)
     thresholds = _extract_numeric_thresholds(combined)
     output_format, format_conflicts = _detect_output_format(original_text, clarification_answers)
     matched_tools, unsupported = _detect_tool_capabilities(combined, registered_tools)
@@ -599,14 +724,17 @@ def _heuristic_requirement_analysis(
         original_text, clarification_answers, registered_tools, thresholds
     )
 
-    mentions_source = any(w in p_lower for w in [
+    full_l = combined.lower()
+    mentions_source = any(w in full_l for w in [
         "pdf", "resume", "cv", "invoice", "document", "doc", "file", "upload",
         "text", "pasted", "csv", "email", "url", "webhook", "receipt", "contract",
-        "orders", "manual", "form", "applicant", "temperature", "rows", "records", "calculate"
+        "orders", "manual", "form", "applicant", "temperature", "rows", "records", "calculate",
+        "echo", "passthrough", "pass-through", "pass through", "verbatim", "message", "payload", "input"
     ])
-    mentions_outcome = any(w in p_lower for w in [
+    mentions_outcome = any(w in full_l for w in [
         "report", "score", "summary", "summarize", "decision", "notify", "output", "export",
-        "dashboard", "scorecard", "evaluation", "result", "audit", "answers", "json", "filter", "include"
+        "dashboard", "scorecard", "evaluation", "result", "audit", "answers", "json", "filter", "include",
+        "echo", "raw_text", "raw text", "plain text", "verbatim", "passthrough", "pass-through", "pass through"
     ])
 
     if (len(words) < 5 or (not mentions_source and not mentions_outcome)) and not clarification_answers:
@@ -627,18 +755,45 @@ def _heuristic_requirement_analysis(
             "output_format": output_format or "markdown",
             "contradictions": contradictions,
             "unsupported_capabilities": unsupported,
+            "excluded_capabilities": sorted(excluded_caps),
+            "is_echo": False,
+            "has_doc": False,
             "requires_approval": False,
         }
 
     is_weather = _has_keyword(p_lower, ["weather", "temperature", "humidity", "wind", "forecast", "climate"])
     is_resume = _has_keyword(p_lower, ["resume", "candidate", "recruiting", "cv"]) and not _has_keyword(p_lower, ["age"])
     is_invoice = _has_keyword(p_lower, ["invoice", "receipt", "bill", "vendor", "po", "purchase order", "audit"])
-    is_contract = _has_keyword(p_lower, ["contract", "agreement", "clause", "nda"])
-    is_csv = _has_keyword(p_lower, ["csv", "spreadsheet", "rows"])
+    is_contract = _has_keyword(p_lower, ["contract", "agreement", "clause", "nda"]) and "document_reader" not in excluded_caps
+    is_csv = _has_keyword(p_lower, ["csv", "spreadsheet", "rows"]) and "document_reader" not in excluded_caps
     is_support = _has_keyword(p_lower, ["ticket", "support", "customer service", "email triage", "inquiry"])
     is_qa = _has_keyword(p_lower, ["question", "answer", "q&a", "manual", "knowledge"])
-    is_summary = _has_keyword(p_lower, ["summar", "bullet", "digest", "brief"])
-    requires_approval = bool(re.search(r"\b(approval|human\s+review|human\s+in\s+the\s+loop|sign-?off|manager\s+review)\b", p_lower))
+    is_summary = _has_keyword(p_lower, ["summar", "bullet", "digest", "brief"]) and "summarization" not in excluded_caps
+    has_doc = (
+        _has_keyword(p_lower, ["pdf", "resume", "invoice", "doc", "document", "file", "cv", "receipt", "manual", "contract", "csv"])
+        and "document_reader" not in excluded_caps
+    )
+    requires_approval = (
+        bool(re.search(r"\b(approval|human\s+review|human\s+in\s+the\s+loop|sign-?off|manager\s+review)\b", p_lower))
+        and "human_approval" not in excluded_caps
+    )
+    is_echo = (
+        (
+            _has_keyword(p_lower, ["echo", "pass through", "pass-through", "passthrough", "verbatim", "pass straight", "directly to output"])
+            or "llm" in excluded_caps
+        )
+        and not is_weather
+        and not is_resume
+        and not is_invoice
+        and not is_contract
+        and not is_csv
+        and not is_summary
+        and not has_doc
+        and not matched_tools
+        and not thresholds
+        and not requires_approval
+        and not ordered_fields
+    )
 
     # 1. Inputs
     inputs: List[str] = []
@@ -709,15 +864,20 @@ def _heuristic_requirement_analysis(
             "Evaluate weather condition thresholds",
             "Synthesize weather prediction report",
         ]
+    elif is_echo:
+        processing = [
+            f"Ingest {', '.join(inputs)}",
+            f"Pass input directly to output without LLM or external side effects in '{output_format or 'raw_text'}' format",
+        ]
     else:
         processing.append(f"Ingest {', '.join(inputs)}")
-        if _has_keyword(p_lower, ["pdf", "document", "contract", "invoice", "resume", "csv", "file"]):
+        if has_doc:
             processing.append("Extract structured text, tables, and fields from uploaded file")
         if is_summary:
             processing.append("Summarize content while preserving key facts and ordered structure")
         elif ordered_fields:
             processing.append(f"Extract exact requested fields: {', '.join(ordered_fields)}")
-        else:
+        elif "llm" not in excluded_caps:
             processing.append("Process content with AI reasoning adhering to user constraints")
         for th in thresholds:
             processing.append(f"Evaluate filter/restriction rule: {th['field']} {th['operator']} {th['value']}")
@@ -877,6 +1037,15 @@ def _heuristic_requirement_analysis(
             val="APPROVED",
         )
 
+    for tl in matched_tools:
+        _add_req(
+            "tool",
+            f"Execute registered M4 tool '{tl}'",
+            tf="toolName",
+            op="equals",
+            val=tl,
+        )
+
     if contract_refs:
         _add_req(
             "constraint",
@@ -917,6 +1086,9 @@ def _heuristic_requirement_analysis(
         "output_format": output_format or "markdown",
         "contradictions": contradictions,
         "unsupported_capabilities": unsupported,
+        "excluded_capabilities": sorted(excluded_caps),
+        "is_echo": is_echo,
+        "has_doc": has_doc,
         "requires_approval": requires_approval,
     }
 
@@ -1365,11 +1537,43 @@ def _heuristic_assumptions(objective: str, requirements: Dict[str, Any]) -> List
 # Deterministic Task & Connection Decomposition (BRIEF-2-01, 03, 04)
 # ---------------------------------------------------------------------------
 def _build_connections_from_tasks(tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Builds explicit named WorkflowConnectionSpec items from dependencies and branches."""
+    """Builds explicit named WorkflowConnectionSpec items from dependencies and branch_conditions."""
     task_map = {str(t.get("task_id", "")).strip(): t for t in tasks if t.get("task_id")}
     connections: List[Dict[str, Any]] = []
     seen: Set[Tuple[str, str, Optional[str]]] = set()
 
+    # 1. Emit explicit branch edges first so both convergent branches (e.g. true/false -> Output) are preserved
+    covered_pairs: Set[Tuple[str, str]] = set()
+    for src_task in tasks:
+        src_id = str(src_task.get("task_id", "")).strip()
+        src_comp = str(src_task.get("component", "")).strip()
+        src_outputs = CANONICAL_PORTS.get(src_comp, {}).get("outputs", [])
+        branches = src_task.get("branch_conditions") or {}
+        if not src_id or not isinstance(branches, dict) or not branches:
+            continue
+        for b_key, b_target in branches.items():
+            tgt_id = str(b_target).strip()
+            if tgt_id not in task_map:
+                continue
+            tgt_comp = str(task_map[tgt_id].get("component", "")).strip()
+            tgt_inputs = CANONICAL_PORTS.get(tgt_comp, {}).get("inputs", [])
+            tgt_handle = tgt_inputs[0] if tgt_inputs else None
+            cond = str(b_key).strip()
+            src_handle = cond if cond in src_outputs else (src_outputs[0] if src_outputs else None)
+            sig = (src_id, tgt_id, cond)
+            if sig not in seen:
+                seen.add(sig)
+                covered_pairs.add((src_id, tgt_id))
+                connections.append({
+                    "id": f"conn_{src_id}_{tgt_id}_{cond}",
+                    "source": src_id,
+                    "target": tgt_id,
+                    "source_handle": src_handle,
+                    "target_handle": tgt_handle,
+                    "condition": cond,
+                })
+
+    # 2. Emit sequential/DAG edges from dependencies not already represented by branch_conditions
     for t in tasks:
         tgt_id = str(t.get("task_id", "")).strip()
         tgt_comp = str(t.get("component", "")).strip()
@@ -1378,39 +1582,29 @@ def _build_connections_from_tasks(tasks: List[Dict[str, Any]]) -> List[Dict[str,
 
         for dep in t.get("dependencies", []) or []:
             src_id = str(dep).strip()
-            if src_id not in task_map:
+            if src_id not in task_map or (src_id, tgt_id) in covered_pairs:
                 continue
             src_task = task_map[src_id]
             src_comp = str(src_task.get("component", "")).strip()
             src_outputs = CANONICAL_PORTS.get(src_comp, {}).get("outputs", [])
 
-            cond = None
-            branches = src_task.get("branch_conditions") or {}
-            if isinstance(branches, dict):
-                for b_key, b_target in branches.items():
-                    if str(b_target).strip() == tgt_id:
-                        cond = str(b_key)
-                        break
-
-            if cond and cond in src_outputs:
-                src_handle = cond
-            elif src_comp == "Condition":
-                src_handle = cond if cond in ("true", "false") else "true"
+            if src_comp == "Condition":
+                src_handle = "true"
             elif src_comp == "Human Approval":
-                src_handle = cond if cond in ("approved", "rejected") else "approved"
+                src_handle = "approved"
             else:
                 src_handle = src_outputs[0] if src_outputs else None
 
-            sig = (src_id, tgt_id, cond)
+            sig = (src_id, tgt_id, None)
             if sig not in seen:
                 seen.add(sig)
                 connections.append({
-                    "id": f"conn_{src_id}_{tgt_id}" + (f"_{cond}" if cond else ""),
+                    "id": f"conn_{src_id}_{tgt_id}",
                     "source": src_id,
                     "target": tgt_id,
                     "source_handle": src_handle,
                     "target_handle": tgt_handle,
-                    "condition": cond,
+                    "condition": None,
                 })
 
     return connections
@@ -1459,14 +1653,24 @@ def _heuristic_task_decomposition(
     Generates ordered executable tasks preserving exact requested formats, fields,
     thresholds, M4 registered tools, and human approval domination.
     """
-    p_lower = description.lower()
-    ordered_fields: List[str] = requirements.get("ordered_fields") or _extract_ordered_fields(description)
-    contract_refs: List[str] = requirements.get("contract_refs") or _extract_contract_or_numeric_refs(description)
-    thresholds: List[Dict[str, Any]] = requirements.get("thresholds") or _extract_numeric_thresholds(description)
+    positive_desc = _strip_negated_clauses(description)
+    p_lower = positive_desc.lower()
+    excluded_caps: Set[str] = set(requirements.get("excluded_capabilities") or []) | _detect_excluded_capabilities(description)
+    ordered_fields: List[str] = requirements.get("ordered_fields") if "ordered_fields" in requirements else _extract_ordered_fields(positive_desc)
+    contract_refs: List[str] = requirements.get("contract_refs") if "contract_refs" in requirements else _extract_contract_or_numeric_refs(positive_desc)
+    thresholds: List[Dict[str, Any]] = requirements.get("thresholds") if "thresholds" in requirements else _extract_numeric_thresholds(description)
     output_format: str = requirements.get("output_format") or "markdown"
     req_tools: List[str] = requirements.get("executable_tools") or requirements.get("tools") or []
-    requires_approval: bool = bool(requirements.get("requires_approval"))
+    requires_approval: bool = bool(requirements.get("requires_approval")) and "human_approval" not in excluded_caps
     req_records: List[Dict[str, Any]] = requirements.get("requirement_records", [])
+
+    def _reqs_for(category: str, target_field: Optional[str] = None) -> List[str]:
+        ids = []
+        for r in req_records:
+            if r.get("category") == category:
+                if target_field is None or r.get("target_field") == target_field:
+                    ids.append(r["requirement_id"])
+        return ids
 
     is_weather = _has_keyword(p_lower, ["weather", "temperature", "humidity", "wind", "forecast", "climate"])
     if is_weather:
@@ -1481,7 +1685,7 @@ def _heuristic_task_decomposition(
                 "dependencies": [],
                 "execution_order": 1,
                 "component_config_hints": {"inputType": "json", "required": True, "parameters": ["temperature", "humidity", "wind_speed"]},
-                "requirement_ids": [r["requirement_id"] for r in req_records if r["category"] == "input"],
+                "requirement_ids": _reqs_for("input"),
             },
             {
                 "task_id": "T2",
@@ -1498,6 +1702,7 @@ def _heuristic_task_decomposition(
                     "responseFormat": "json_object" if output_format == "json" else "text",
                     "systemPrompt": "Analyze temperature, humidity, and wind speed to predict weather conditions and storm risk.",
                 },
+                "requirement_ids": _reqs_for("processing"),
             },
             {
                 "task_id": "T3",
@@ -1516,6 +1721,7 @@ def _heuristic_task_decomposition(
                     "true_target": "T4",
                     "false_target": "T4",
                 },
+                "requirement_ids": _reqs_for("threshold"),
             },
             {
                 "task_id": "T4",
@@ -1527,13 +1733,64 @@ def _heuristic_task_decomposition(
                 "dependencies": ["T3"],
                 "execution_order": 4,
                 "component_config_hints": {"outputFormat": output_format, "includeExecutionMetrics": True},
+                "requirement_ids": _reqs_for("output"),
+            },
+        ]
+
+    # Direct no-LLM echo / pass-through pipeline (strictly Input -> Output, no Document Reader/LLM/Human Approval)
+    has_doc = (
+        bool(requirements.get("has_doc"))
+        if "has_doc" in requirements
+        else (
+            _has_keyword(p_lower, ["pdf", "resume", "invoice", "doc", "document", "file", "cv", "receipt", "manual", "contract", "csv"])
+            and "document_reader" not in excluded_caps
+        )
+    )
+    is_echo = bool(requirements.get("is_echo")) or (
+        (
+            _has_keyword(p_lower, ["echo", "pass through", "pass-through", "passthrough", "verbatim", "pass straight", "directly to output"])
+            or "llm" in excluded_caps
+        )
+        and not has_doc
+        and not req_tools
+        and not thresholds
+        and not requires_approval
+        and not ordered_fields
+    )
+    if is_echo:
+        is_text_echo = _has_keyword(p_lower, ["text", "pasted", "message", "verbatim", "raw_text", "raw text", "plain text"])
+        return [
+            {
+                "task_id": "T1",
+                "task_name": "Receive User Text" if is_text_echo else "Receive Input",
+                "description": "Ingest user input payload directly without transformation or external side effects.",
+                "component": "Input",
+                "input": ", ".join(requirements.get("inputs", ["User text input"])),
+                "expected_output": "Unmodified user input payload",
+                "dependencies": [],
+                "next_steps": ["T2"],
+                "execution_order": 1,
+                "component_config_hints": {"inputType": "text", "required": True},
+                "requirement_ids": _reqs_for("input"),
+            },
+            {
+                "task_id": "T2",
+                "task_name": "Emit Echo Output",
+                "description": f"Emit unmodified input directly in '{output_format}' format with no LLM or external effects.",
+                "component": "Output",
+                "input": "Direct payload from T1",
+                "expected_output": f"Direct echoed '{output_format}' output",
+                "dependencies": ["T1"],
+                "next_steps": [],
+                "execution_order": 2,
+                "component_config_hints": {"outputFormat": output_format, "includeExecutionMetrics": True},
+                "requirement_ids": _reqs_for("output"),
             },
         ]
 
     is_resume = _has_keyword(p_lower, ["resume", "candidate", "recruiting", "cv"]) and not ordered_fields and not thresholds
     is_invoice = _has_keyword(p_lower, ["invoice", "receipt", "bill", "vendor", "purchase order"])
-    is_csv = _has_keyword(p_lower, ["csv", "spreadsheet", "rows"])
-    has_doc = _has_keyword(p_lower, ["pdf", "resume", "invoice", "doc", "document", "file", "cv", "receipt", "manual", "contract", "csv"])
+    is_csv = _has_keyword(p_lower, ["csv", "spreadsheet", "rows"]) and "document_reader" not in excluded_caps
     is_text_only = ("pasted text" in p_lower or "plain text" in p_lower) and not has_doc
 
     tasks: List[Dict[str, Any]] = []
@@ -1552,11 +1809,12 @@ def _heuristic_task_decomposition(
         "dependencies": [],
         "execution_order": order,
         "component_config_hints": {"inputType": input_type, "required": True},
+        "requirement_ids": _reqs_for("input"),
     })
     prev_id = t1_id
     order += 1
 
-    # 2. Document Reader (only if files/documents/CSV involved)
+    # 2. Document Reader (only if files/documents/CSV involved and not excluded)
     if has_doc:
         t2_id = f"T{order}"
         exts = [".csv"] if is_csv else ([".pdf"] if "pdf" in p_lower else [".pdf", ".docx", ".txt"])
@@ -1575,6 +1833,7 @@ def _heuristic_task_decomposition(
                 "chunkOverlap": 200,
                 "extractTables": True,
             },
+            "requirement_ids": _reqs_for("input") or _reqs_for("processing"),
         })
         prev_id = t2_id
         order += 1
@@ -1595,44 +1854,47 @@ def _heuristic_task_decomposition(
             "dependencies": [prev_id],
             "execution_order": order,
             "component_config_hints": {"toolName": tl, "timeoutSeconds": 30},
+            "requirement_ids": _reqs_for("tool", "toolName") or _reqs_for("processing"),
         })
         prev_id = t_tool_id
         order += 1
 
-    # 4. LLM Reasoning / Extraction Task (unless purely deterministic calculator/CSV without LLM need - still include LLM for summarization/extraction/evaluation)
-    t_llm_id = f"T{order}"
-    llm_prompt = f"Process input for objective: {objective}."
-    if ordered_fields:
-        llm_prompt += f" Return exact ordered fields: {', '.join(ordered_fields)}."
-    if contract_refs:
-        llm_prompt += f" Preserve exact references: {', '.join(contract_refs)}."
+    # 4. LLM Reasoning / Extraction Task (skipped if LLM is explicitly excluded)
+    if "llm" not in excluded_caps:
+        t_llm_id = f"T{order}"
+        llm_prompt = f"Process input for objective: {objective}."
+        if ordered_fields:
+            llm_prompt += f" Return exact ordered fields: {', '.join(ordered_fields)}."
+        if contract_refs:
+            llm_prompt += f" Preserve exact references: {', '.join(contract_refs)}."
 
-    llm_hints: Dict[str, Any] = {
-        "model": settings.GEMINI_DEFAULT_MODEL,
-        "temperature": 0.2 if (output_format == "json" or ordered_fields or is_invoice) else 0.3,
-        "maxOutputTokens": 2048,
-        "responseFormat": "json_object" if output_format == "json" else "text",
-        "systemPrompt": llm_prompt,
-        "instructions": llm_prompt,
-    }
-    if ordered_fields:
-        llm_hints["requiredFields"] = list(ordered_fields)
-    if contract_refs:
-        llm_hints["preservedReferences"] = list(contract_refs)
+        llm_hints: Dict[str, Any] = {
+            "model": settings.GEMINI_DEFAULT_MODEL,
+            "temperature": 0.2 if (output_format == "json" or ordered_fields or is_invoice) else 0.3,
+            "maxOutputTokens": 2048,
+            "responseFormat": "json_object" if output_format == "json" else "text",
+            "systemPrompt": llm_prompt,
+            "instructions": llm_prompt,
+        }
+        if ordered_fields:
+            llm_hints["requiredFields"] = list(ordered_fields)
+        if contract_refs:
+            llm_hints["preservedReferences"] = list(contract_refs)
 
-    tasks.append({
-        "task_id": t_llm_id,
-        "task_name": "Summarize & Structure JSON" if (output_format == "json" and ordered_fields) else ("Analyze and Compare Skills" if is_resume else "Analyze and Structure Data"),
-        "description": llm_prompt,
-        "component": "LLM",
-        "input": f"Data from {prev_id}",
-        "expected_output": f"Structured {', '.join(ordered_fields) if ordered_fields else 'analysis'} payload",
-        "dependencies": [prev_id],
-        "execution_order": order,
-        "component_config_hints": llm_hints,
-    })
-    prev_id = t_llm_id
-    order += 1
+        tasks.append({
+            "task_id": t_llm_id,
+            "task_name": "Summarize & Structure JSON" if (output_format == "json" and ordered_fields) else ("Analyze and Compare Skills" if is_resume else "Analyze and Structure Data"),
+            "description": llm_prompt,
+            "component": "LLM",
+            "input": f"Data from {prev_id}",
+            "expected_output": f"Structured {', '.join(ordered_fields) if ordered_fields else 'analysis'} payload",
+            "dependencies": [prev_id],
+            "execution_order": order,
+            "component_config_hints": llm_hints,
+            "requirement_ids": _reqs_for("processing") + _reqs_for("constraint"),
+        })
+        prev_id = t_llm_id
+        order += 1
 
     # 5. Condition Tasks (from exact extracted thresholds, OR resume score threshold)
     condition_indices: List[int] = []
@@ -1643,7 +1905,6 @@ def _heuristic_task_decomposition(
                 "operator": th["operator"],
                 "leftOperand": th["field"],
                 "rightOperand": th["value"],
-                # true_target / false_target populated once downstream task IDs are known
             }
             tasks.append({
                 "task_id": t_cond_id,
@@ -1655,11 +1916,12 @@ def _heuristic_task_decomposition(
                 "dependencies": [prev_id],
                 "execution_order": order,
                 "component_config_hints": cond_hints,
+                "requirement_ids": _reqs_for("threshold", th["field"]) or _reqs_for("threshold"),
             })
             condition_indices.append(len(tasks) - 1)
             prev_id = t_cond_id
             order += 1
-    elif is_resume or _has_keyword(p_lower, ["condition", "threshold", "if"]):
+    elif is_resume or _has_keyword(p_lower, ["condition", "threshold"]):
         t_cond_id = f"T{order}"
         tasks.append({
             "task_id": t_cond_id,
@@ -1675,13 +1937,14 @@ def _heuristic_task_decomposition(
                 "leftOperand": "fit_score",
                 "rightOperand": 7.0,
             },
+            "requirement_ids": _reqs_for("threshold") or _reqs_for("processing"),
         })
         condition_indices.append(len(tasks) - 1)
         prev_id = t_cond_id
         order += 1
 
-    # 6. Human Approval BEFORE any protected external tool operation AND before Output!
-    if requires_approval or is_resume:
+    # 6. Human Approval BEFORE any protected external tool operation AND before Output (never when excluded)
+    if (requires_approval or is_resume) and "human_approval" not in excluded_caps:
         t_app_id = f"T{order}"
         tasks.append({
             "task_id": t_app_id,
@@ -1697,6 +1960,7 @@ def _heuristic_task_decomposition(
                 "timeoutMinutes": 1440,
                 "defaultAction": "reject",
             },
+            "requirement_ids": _reqs_for("approval"),
         })
         prev_id = t_app_id
         order += 1
@@ -1714,6 +1978,7 @@ def _heuristic_task_decomposition(
             "dependencies": [prev_id],
             "execution_order": order,
             "component_config_hints": {"toolName": tl, "method": "POST", "timeoutSeconds": 30},
+            "requirement_ids": _reqs_for("tool", "toolName") or _reqs_for("processing"),
         })
         prev_id = t_tool_id
         order += 1
@@ -1737,6 +2002,7 @@ def _heuristic_task_decomposition(
         "dependencies": [prev_id],
         "execution_order": order,
         "component_config_hints": out_hints,
+        "requirement_ids": _reqs_for("output"),
     })
 
     # Populate explicit branch targets on Condition tasks pointing to downstream task
@@ -2029,11 +2295,11 @@ def validate_workflow_plan(
 
     # 7. Mandatory Human Approval Domination Across Output AND Protected External Operations
     constraints = requirements.get("constraints", []) if isinstance(requirements, dict) else []
-    constraints_text = " ".join(str(c).lower() for c in constraints)
+    constraints_positive = _strip_negated_clauses(" ".join(str(c) for c in constraints)).lower()
     explicit_approval_required = (
         context.get("require_human_approval") is True
         or bool(requirements.get("requires_approval"))
-        or any(w in constraints_text for w in ["approval", "human", "sign-off", "signoff", "manager", "review"])
+        or any(w in constraints_positive for w in ["approval", "human", "sign-off", "signoff", "manager", "review"])
         or any(str(t.get("component", "")).strip() == "Human Approval" for t in tasks)
     )
 
@@ -2271,6 +2537,9 @@ Respond ONLY in valid JSON with keys: project_objective, inputs, processing, out
             "contract_refs": det.get("contract_refs", []),
             "thresholds": det.get("thresholds", []),
             "output_format": det.get("output_format", "markdown"),
+            "excluded_capabilities": det.get("excluded_capabilities", []),
+            "is_echo": det.get("is_echo", False),
+            "has_doc": det.get("has_doc", False),
             "requires_approval": det.get("requires_approval", False),
         }
         ai_provider = provider_res.ai_provider
@@ -2294,6 +2563,9 @@ Respond ONLY in valid JSON with keys: project_objective, inputs, processing, out
             "contract_refs": det.get("contract_refs", []),
             "thresholds": det.get("thresholds", []),
             "output_format": det.get("output_format", "markdown"),
+            "excluded_capabilities": det.get("excluded_capabilities", []),
+            "is_echo": det.get("is_echo", False),
+            "has_doc": det.get("has_doc", False),
             "requires_approval": det.get("requires_approval", False),
         }
         ai_provider = "deterministic_engine"
@@ -2611,30 +2883,21 @@ def output_node(state: RequirementAnalysisState) -> RequirementAnalysisState:
         typed_constraints=req_dict.get("typed_constraints", []),
     )
 
-    # Clear executable steps on invalid or unclarified plans unless inspecting draft tasks?
-    # Note: Keep tasks populated on invalid/clarification ONLY cleanly or inspectable, while is_valid=False
-    # and status != "ready" guarantees Member 3 & Frontend refuse generation!
+    # Strictly clear executable tasks, connections, and components whenever status != "ready" or not is_valid
+    # so Member 3 never generates graphs from needs_clarification, contradictory, or invalid plans (Defect C/D).
     tasks_out: List[TaskDecompositionItem] = []
-    if status == "ready":
+    if status == "ready" and is_valid:
         for t in state.get("tasks", []):
             try:
                 tasks_out.append(TaskDecompositionItem(**t))
             except Exception as e:
                 logger.warning(f"Failed to validate task item {t}: {e}")
-    else:
-        # Preserve task component inspections safely while enforcing status != ready
-        for idx, t in enumerate(state.get("tasks", []), start=1):
-            try:
-                t_copy = dict(t)
-                t_copy.setdefault("execution_order", idx)
-                t_copy.setdefault("task_name", f"Task {t_copy.get('task_id', idx)}")
-                tasks_out.append(TaskDecompositionItem(**t_copy))
-            except Exception:
-                pass
 
-    connections_out = [
-        WorkflowConnectionSpec(**c) for c in state.get("connections", [])
-    ]
+    connections_out = (
+        [WorkflowConnectionSpec(**c) for c in state.get("connections", [])]
+        if (status == "ready" and is_valid)
+        else []
+    )
     issues_out = [
         ValidationIssueSpec(**iss) for iss in state.get("issues", [])
     ]
@@ -2648,7 +2911,16 @@ def output_node(state: RequirementAnalysisState) -> RequirementAnalysisState:
     test_scenarios_out = [TestScenario(**ts) for ts in state.get("test_scenarios", [])]
 
     selected_comps = state.get("selected_components", [])
-    valid_comps: List[str] = [c for c in selected_comps if c in SUPPORTED_COMPONENTS_LIST]
+    valid_comps: List[str] = (
+        [c for c in selected_comps if c in SUPPORTED_COMPONENTS_LIST]
+        if (status == "ready" and is_valid)
+        else []
+    )
+    required_approvals_out = (
+        list(state.get("required_approvals", []))
+        if (status == "ready" and is_valid)
+        else []
+    )
 
     # Always compute canonical baseline digests from serialized Pydantic models
     # so returned baseline_id/digest match RequirementBaselineService.save_immutable_baseline() bit-for-bit.
@@ -2688,7 +2960,7 @@ def output_node(state: RequirementAnalysisState) -> RequirementAnalysisState:
         issues=issues_out,
         contradictions=state.get("contradictions", []),
         unsupported_capabilities=state.get("unsupported_capabilities", []),
-        required_approvals=state.get("required_approvals", []),
+        required_approvals=required_approvals_out,
         requirements=requirements,
         tasks=tasks_out,
         steps=tasks_out,

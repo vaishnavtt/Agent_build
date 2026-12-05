@@ -390,3 +390,79 @@ def test_api_baseline_endpoints_and_catalog():
 
     missing_res = client.get("/api/v1/agents/baselines/unknown-wf/rev-1")
     assert missing_res.status_code == 404
+
+
+def test_exact_three_fields_colon_phrase_and_task_req_links(service):
+    """Verify 'exactly three fields: title, summary, action_items' preserves all 3 fields & REQ links."""
+    plan = service.analyze_requirements(
+        "Summarize pasted text as JSON only with exactly three fields: title, summary, action_items."
+    )
+    assert plan.status == "ready"
+    assert plan.is_valid is True
+    assert plan.schema_version == "1.1.0"
+    assert plan.contract_version == "1.1.0"
+    llm = next(t for t in plan.tasks if t.component == "LLM")
+    out = next(t for t in plan.tasks if t.component == "Output")
+    assert llm.config["requiredFields"] == ["title", "summary", "action_items"]
+    assert out.config["requiredFields"] == ["title", "summary", "action_items"]
+    assert out.config["outputFormat"] == "json"
+    for task in plan.tasks:
+        assert len(task.requirement_ids) >= 1
+
+
+def test_no_external_effects_echo_emits_exact_input_to_output(service):
+    """Defect B/F: Explicit no-external-effects echo emits only Input -> Output and one named edge."""
+    prompts = [
+        "Build an echo workflow for pasted text in raw_text format with no Document Reader, no LLM, no tools, no Human Approval, and no external effects.",
+        "Echo pasted user text directly in raw_text output with no external effects.",
+    ]
+    for prompt in prompts:
+        plan = service.analyze_requirements(prompt)
+        assert plan.status == "ready"
+        assert plan.plan_state == "ready"
+        assert plan.is_valid is True
+        assert [t.component for t in plan.tasks] == ["Input", "Output"]
+        assert plan.required_components == ["Input", "Output"]
+        assert plan.tasks[1].config["outputFormat"] == "raw_text"
+        assert len(plan.connections) == 1
+        conn = plan.connections[0]
+        assert conn.id == "conn_T1_T2"
+        assert conn.source == "T1" and conn.target == "T2"
+        assert conn.source_handle == "output" and conn.target_handle == "input"
+        assert all(len(t.requirement_ids) >= 1 for t in plan.tasks)
+
+
+def test_clarification_and_contradictions_emit_no_executable_tasks(service):
+    """Defect A/C/D: needs_clarification & contradictory prompts never return ready or executable tasks."""
+    non_ready_prompts = [
+        "Help",
+        "Make a bot",
+        "Summarize pasted text as JSON only and plain text only.",
+        "Echo user text without LLM and also use LLM to summarize it.",
+        "Read uploaded PDF contract without Document Reader.",
+        "Call external webhook with no external effects.",
+    ]
+    for prompt in non_ready_prompts:
+        plan = service.analyze_requirements(prompt)
+        assert plan.status == "needs_clarification", f"Expected non-ready for: {prompt}"
+        assert plan.plan_state == "needs_clarification"
+        assert plan.is_valid is False
+        assert plan.tasks == []
+        assert plan.steps == []
+        assert plan.execution_plan == []
+        assert plan.connections == []
+        assert len(plan.clarification_questions) >= 1
+
+
+def test_csv_amount_boundary_emits_both_branch_connections(service):
+    """Verify named CSV 'amount > 120' emits Condition and both 'true' and 'false' connection edges."""
+    plan = service.analyze_requirements("Filter uploaded CSV rows where amount > 120 and return the results.")
+    assert plan.status == "ready"
+    cond = next(t for t in plan.tasks if t.component == "Condition")
+    assert cond.config["leftOperand"] == "amount"
+    assert cond.config["operator"] == "greater_than"
+    assert cond.config["rightOperand"] == 120
+    assert cond.branch_conditions == {"true": "T5", "false": "T5"}
+    branch_conns = {c.condition: (c.source_handle, c.target_handle) for c in plan.connections if c.source == cond.task_id}
+    assert branch_conns == {"true": ("true", "input"), "false": ("false", "input")}
+
