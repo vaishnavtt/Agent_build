@@ -125,8 +125,23 @@ class WorkflowValidator:
                         ],
                         metrics=ValidationMetrics(error_count=1),
                     )
-        else:
+        elif isinstance(workflow, WorkflowBase):
             wf = workflow
+        else:
+            return ValidationResult(
+                is_valid=False,
+                errors=[
+                    ValidationIssue(
+                        id="schema_syntax_error",
+                        category=ValidationCategory.STRUCTURAL,
+                        severity=ValidationSeverity.ERROR,
+                        title="Invalid Workflow Schema",
+                        description=f"Expected a workflow object, received {type(workflow).__name__}.",
+                        suggested_fix="Provide a workflow dictionary or a WorkflowBase instance.",
+                    )
+                ],
+                metrics=ValidationMetrics(error_count=1),
+            )
 
         errors: List[ValidationIssue] = []
         warnings: List[ValidationIssue] = []
@@ -444,7 +459,7 @@ class WorkflowValidator:
                     )
 
         # -------------------------------------------------------------------
-        # 5. Cycle Detection (DFS)
+        # 5. Cycle Detection
         # -------------------------------------------------------------------
         has_cycles = self._detect_cycles(nodes, outgoing_edges)
         if has_cycles and wf.configuration.executionMode in ("dag", "sequential"):
@@ -489,30 +504,23 @@ class WorkflowValidator:
         nodes: List[WorkflowNodeSchema],
         outgoing: Dict[str, List[WorkflowEdgeSchema]],
     ) -> bool:
-        """DFS cycle detection across all connected components."""
-        visited: Set[str] = set()
-        rec_stack: Set[str] = set()
+        """Detect cycles by iteratively removing nodes with no incoming edges."""
+        incoming_counts = {node.id: 0 for node in nodes}
+        for edges in outgoing.values():
+            for edge in edges:
+                incoming_counts[edge.target] += 1
 
-        def dfs(node_id: str) -> bool:
-            visited.add(node_id)
-            rec_stack.add(node_id)
-
+        ready = [node_id for node_id, count in incoming_counts.items() if count == 0]
+        processed = 0
+        while ready:
+            node_id = ready.pop()
+            processed += 1
             for edge in outgoing.get(node_id, []):
-                neighbor = edge.target
-                if neighbor not in visited:
-                    if dfs(neighbor):
-                        return True
-                elif neighbor in rec_stack:
-                    return True
+                incoming_counts[edge.target] -= 1
+                if incoming_counts[edge.target] == 0:
+                    ready.append(edge.target)
 
-            rec_stack.remove(node_id)
-            return False
-
-        for node in nodes:
-            if node.id not in visited:
-                if dfs(node.id):
-                    return True
-        return False
+        return processed != len(incoming_counts)
 
 
 # Global singleton instance

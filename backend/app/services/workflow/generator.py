@@ -97,6 +97,8 @@ class WorkflowGenerator:
         edges: List[WorkflowEdgeSchema] = []
 
         step_to_node_id: Dict[str, str] = {}
+        explicit_references: Dict[str, str] = {}
+        generated_node_ids = set()
         node_type_counts: Dict[str, int] = {}
 
         # 1. First pass: Assign stable, unique node IDs and instantiate nodes
@@ -123,16 +125,15 @@ class WorkflowGenerator:
             else:
                 node_id = f"node_{node_slug}_{node_type_counts[matched_type]}"
 
-            # Map all possible step/task references to this unique node ID
-            step_to_node_id[node_id] = node_id
-            if step.id:
-                step_to_node_id[str(step.id)] = node_id
-            if step.step_id:
-                step_to_node_id[str(step.step_id)] = node_id
-            if step.task_id:
-                step_to_node_id[str(step.task_id)] = node_id
-            if raw_id:
-                step_to_node_id[str(raw_id)] = node_id
+            if node_id in generated_node_ids:
+                raise ValueError(f"Duplicate generated node ID '{node_id}' after normalization.")
+            generated_node_ids.add(node_id)
+
+            # Keep explicit references separate from legacy title and index aliases.
+            explicit_references[node_id] = node_id
+            for identifier in (step.id, step.step_id, step.task_id):
+                if identifier:
+                    explicit_references[identifier] = node_id
             step_to_node_id[step.title] = node_id
             step_to_node_id[str(idx)] = node_id
 
@@ -177,6 +178,8 @@ class WorkflowGenerator:
             )
             nodes.append(node)
 
+        step_to_node_id.update(explicit_references)
+
         # 2. Second pass: Validate step references and generate directed edges/connections
         edge_counter = 1
         seen_edges = set()
@@ -204,12 +207,9 @@ class WorkflowGenerator:
         has_plan_dependencies = any(s.dependencies for s in parsed_plan.steps)
 
         for idx, step in enumerate(parsed_plan.steps):
-            src_node_id = step_to_node_id.get(step.get_identifier()) or step_to_node_id.get(str(idx))
-            if not src_node_id:
-                continue
-
-            src_node = next((n for n in nodes if n.id == src_node_id), None)
-            src_outputs = src_node.outputHandles if src_node else []
+            src_node = nodes[idx]
+            src_node_id = src_node.id
+            src_outputs = src_node.outputHandles
 
             # 2a. Conditional branching from branches / branch_conditions
             if step.branch_conditions:
