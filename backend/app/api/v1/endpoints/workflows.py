@@ -292,7 +292,7 @@ def export_to_react_flow(workflow: WorkflowBase):
 def import_from_react_flow(payload: ReactFlowPayload):
     """Converts @xyflow/react canvas graph structures back into a validated WorkflowCreate."""
     try:
-        return workflow_generator.from_react_flow(payload.model_dump())
+        return workflow_generator.from_react_flow(payload.model_dump(exclude_unset=True))
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

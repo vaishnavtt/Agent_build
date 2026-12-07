@@ -435,10 +435,13 @@ class WorkflowGenerator:
         if isinstance(workflow, dict):
             wf_nodes = workflow.get("nodes", [])
             wf_edges = workflow.get("edges", [])
-            wf_name = workflow.get("name", "Workflow")
-            wf_description = workflow.get("description")
-            wf_version = workflow.get("version", "1.0.0")
-            wf_tags = list(workflow.get("tags", []) or [])
+            metadata = workflow.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = workflow
+            wf_name = metadata.get("name", "Workflow")
+            wf_description = metadata.get("description")
+            wf_version = metadata.get("version", "1.0.0")
+            wf_tags = list(metadata.get("tags", []) or [])
             raw_config = workflow.get("configuration")
             wf_config = (
                 raw_config.model_dump()
@@ -559,7 +562,7 @@ class WorkflowGenerator:
         wf_description = (
             description
             if description is not None
-            else payload.get("description") or "Created in React Flow visual editor"
+            else payload.get("description", "Created in React Flow visual editor")
         )
         wf_version = payload.get("version") or "1.0.0"
         wf_tags = list(payload.get("tags") or [])

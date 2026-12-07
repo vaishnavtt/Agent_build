@@ -169,6 +169,7 @@ def test_from_react_flow_minimal_legacy_payload_and_null_fields():
     assert data_min["version"] == "1.0.0"
     assert data_min["tags"] == []
     assert data_min["nodes"][0]["config"] == {}
+    assert data_min["description"] == "Created in React Flow visual editor"
 
     null_tags_payload = {**minimal_payload, "tags": None}
     resp_null_tags = client.post("/api/v1/workflows/from-react-flow", json=null_tags_payload)
@@ -178,3 +179,88 @@ def test_from_react_flow_minimal_legacy_payload_and_null_fields():
     reconstructed = workflow_generator.from_react_flow(null_tags_payload)
     assert reconstructed.tags == []
     assert reconstructed.nodes[0].config == {}
+
+
+@pytest.mark.parametrize("description, collect_metrics", [(None, False), ("", True)])
+def test_generated_seven_component_graph_preserves_semantics_through_canvas(description, collect_metrics):
+    workflow = workflow_generator.generate({
+        "name": "Seven component workflow",
+        "version": "2.1.3",
+        "tags": ["revision-audit"],
+        "configuration": {"collectMetrics": collect_metrics, "maxRetries": 4},
+        "steps": [
+            {"id": "start", "title": "Start", "component_type": "Input", "outputs": ["file"]},
+            {"id": "reader", "title": "Reader", "component_type": "Document Reader", "dependencies": ["start"]},
+            {"id": "model", "title": "Model", "component_type": "LLM", "dependencies": ["reader"],
+             "config": {"temperature": 0.2}},
+            {"id": "gate", "title": "Gate", "component_type": "Condition", "dependencies": ["model"],
+             "branch_conditions": {"true": "approval", "false": "tool"}},
+            {"id": "approval", "title": "Approval", "component_type": "Human Approval",
+             "branch_conditions": {"approved": "end", "rejected": "tool"}},
+            {"id": "tool", "title": "Tool", "component_type": "Tool", "next_steps": ["end"]},
+            {"id": "end", "title": "End", "component_type": "Output", "inputs": ["answer"]},
+        ],
+    })
+    workflow.description = description
+    exported = client.post("/api/v1/workflows/to-react-flow", json=workflow.model_dump())
+    assert exported.status_code == 200
+    canvas = exported.json()
+    imported = client.post("/api/v1/workflows/from-react-flow", json=canvas)
+    assert imported.status_code == 200
+    assert imported.json() == workflow.model_dump(mode="json")
+    assert {edge["condition"] for edge in canvas["edges"]} >= {"true", "false", "approved", "rejected"}
+
+    canvas["nodes"][0]["position"] = {"x": 12.0, "y": 34.0}
+    expected = workflow.model_dump()
+    expected["nodes"][0]["position"] = canvas["nodes"][0]["position"]
+    assert workflow_generator.from_react_flow(canvas).model_dump() == expected
+
+
+def test_canonical_dictionary_exports_editable_metadata_and_configuration():
+    workflow = create_simple_execution_workflow()
+    workflow.description = "Canonical workflow description"
+    workflow.version = "2.3.4"
+    workflow.tags = ["import"]
+    workflow.configuration.collectMetrics = False
+    definition = workflow_generator.to_workflow_definition(workflow)
+
+    canvas = workflow_generator.to_react_flow(definition)
+
+    assert workflow_generator.from_react_flow(canvas).model_dump() == workflow.model_dump()
+
+
+def test_targeted_edit_and_node_add_preserve_additional_config():
+    workflow = create_simple_execution_workflow()
+    input_node = workflow.nodes[0]
+    input_node.config["outputs"] = ["output"]
+    input_node.config["mapping"] = {"original": "payload"}
+    before = workflow.model_dump()
+
+    direct = workflow_modifier.update_node_config(workflow, input_node.id, {"required": False})
+    multi_field = workflow_modifier.update_node(workflow, input_node.id, config={"required": False})
+    for edited in (direct, multi_field):
+        assert edited.nodes[0].config["required"] is False
+        assert edited.nodes[0].config["outputs"] == ["output"]
+        assert edited.nodes[0].config["mapping"] == {"original": "payload"}
+
+    node = input_node.model_copy(update={"id": "second_input"}, deep=True)
+    added = workflow_modifier.add_node(workflow, node)
+    assert added.nodes[-1].config["mapping"] == {"original": "payload"}
+    assert workflow.model_dump() == before
+
+
+@pytest.mark.parametrize("handle", ["sourceHandle", "targetHandle"])
+def test_parallel_connections_with_distinct_ports_are_preserved(handle):
+    workflow = create_simple_execution_workflow()
+    edge = workflow.edges[0].model_copy(update={"id": "parallel", handle: "alternate"})
+    node = workflow.nodes[0] if handle == "sourceHandle" else workflow.nodes[1]
+    handles = node.outputHandles if handle == "sourceHandle" else node.inputHandles
+    handles.append("alternate")
+    before = workflow.model_dump()
+
+    edited, diff = workflow_modifier.apply_patch(workflow, {"add_edges": [edge]})
+
+    assert edited.edges == [workflow.edges[0], edge]
+    assert len(diff.added_edges) == 1
+    assert workflow.model_dump() == before
+    assert workflow_modifier.add_edge(edited, edge.model_copy(update={"id": "duplicate"})) == edited

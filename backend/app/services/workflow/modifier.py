@@ -78,7 +78,7 @@ class WorkflowModifier:
                 new_config.update(config_updates)
                 # Validate updated config against component library
                 validated = self.library.validate_node_config(node.type, new_config)
-                node.config = validated
+                node.config = {**new_config, **validated}
                 break
 
         if not node_found:
@@ -124,7 +124,8 @@ class WorkflowModifier:
         if config is not None:
             merged = dict(target_node.config or {})
             merged.update(config)
-            target_node.config = self.library.validate_node_config(target_node.type, merged)
+            validated = self.library.validate_node_config(target_node.type, merged)
+            target_node.config = {**merged, **validated}
 
         cloned.version = increment_version(cloned.version, bump=bump_version)
         self.validate_modification(cloned)
@@ -157,7 +158,8 @@ class WorkflowModifier:
             new_node.id = f"{new_node.id}_{uuid.uuid4().hex[:6]}"
 
         # Validate config
-        new_node.config = self.library.validate_node_config(new_node.type, new_node.config or {})
+        validated = self.library.validate_node_config(new_node.type, new_node.config or {})
+        new_node.config = {**new_node.config, **validated}
         cloned.nodes.append(new_node)
 
         # Connect after a specified node
@@ -259,7 +261,14 @@ class WorkflowModifier:
             raise ValueError(f"Target node '{new_edge.target}' does not exist.")
 
         # Prevent exact duplicate edges
-        if any(e.source == new_edge.source and e.target == new_edge.target and e.condition == new_edge.condition for e in cloned.edges):
+        if any(
+            e.source == new_edge.source
+            and e.target == new_edge.target
+            and e.sourceHandle == new_edge.sourceHandle
+            and e.targetHandle == new_edge.targetHandle
+            and e.condition == new_edge.condition
+            for e in cloned.edges
+        ):
             return cloned
 
         cloned.edges.append(new_edge)
