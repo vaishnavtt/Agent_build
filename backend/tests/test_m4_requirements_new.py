@@ -623,7 +623,7 @@ def test_failure_evidence_conforms_to_m6_contracts():
     }
     assert dc["workflow_revision_id"] == "rev-m6-fields-001"
     assert {n["node_id"] for n in dc["nodes"]} == {"n1", "n2", "n3"}
-    assert dc["configuration_evidence"]["node_id"] == "n2"
+    assert dc["configuration_evidence"] is None
 
     # Must not expose raw secret values in error_message (M4-17)
     if fi.get("error_message"):

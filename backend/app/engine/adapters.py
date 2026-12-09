@@ -106,102 +106,77 @@ class Member4RepairIntegrationAdapter:
         workflow_revision_id: str,
         execution_run_id: str,
     ) -> Optional[Dict[str, Any]]:
-        """Return trusted two-part evidence for a failed execution run.
-
-        M4-19: the return value contains two sub-dicts that map to M6's
-        published contracts (``extra="forbid"`` throughout):
-
-        ``failure_information`` — fields of ``FailureInformation``:
-            workflow_id, workflow_revision_id (required non-null by M6
-            RecoveryScope), execution_run_id, failed_node_id, error_code,
-            error_message, safe_diagnostic_evidence, failed_test_ids.
-
-        ``diagnosis_context`` — fields of ``DiagnosisContext``:
-            workflow_id, workflow_revision_id, execution_run_id,
-            nodes (node_id, node_type, configuration),
-            configuration_evidence, affected_connection_id.
-
-        Fail-closed rules:
-        - Only FAILED runs qualify.
-        - Workflow scope must match.
-        - ``workflow_revision_id`` must be non-null (M6 RecoveryScope requires
-          it; ad-hoc runs with NULL revision are excluded from repair —
-          confirmed pending M6 response to Phase 1A Q5).
-        - An immutable snapshot must exist (M4-04, no mutable fallback).
-        """
+        """Project failed-run facts from a scope already authorized by the host."""
         record = ExecutionService(db).get_execution(execution_run_id)
-        if not record:
-            return None
-        if record.status != ExecutionStatus.FAILED.value:
-            return None
-        if record.workflow_id != workflow_id:
-            return None
-        if workflow_revision_id and record.workflow_revision_id != workflow_revision_id:
-            return None
-        # Fail closed: M6 RecoveryScope requires non-null revision.
-        if not record.workflow_revision_id:
-            return None
-        snapshot = record.workflow_snapshot or {}
-        if not snapshot:
-            # M4-04: no mutable fallback.
+        if (
+            not record
+            or record.status != ExecutionStatus.FAILED.value
+            or record.workflow_id != workflow_id
+            or not record.workflow_revision_id
+            or record.workflow_revision_id != workflow_revision_id
+        ):
             return None
 
-        failed_log = next(
-            (l for l in (record.logs or []) if l.get("status") == ExecutionStatus.FAILED.value),
-            {},
-        )
-        err_code = (
-            failed_log.get("error_code")
-            or (record.metrics.get("error_code") if isinstance(record.metrics, dict) else None)
-            or ExecutionErrorCode.UNKNOWN_ERROR.value
-        )
+        snapshot = record.workflow_snapshot
+        if not isinstance(snapshot, dict) or not snapshot:
+            return None
+        nodes = snapshot.get("nodes")
+        if not isinstance(nodes, list):
+            return None
+        context_nodes = []
+        known_ids = set()
+        for node in nodes:
+            if not isinstance(node, dict):
+                return None
+            node_id = node.get("id")
+            node_type = node.get("type")
+            if not isinstance(node_id, str) or not (0 < len(node_id) <= 128) or node_id != node_id.strip():
+                return None
+            if node_id in known_ids:
+                return None
+            known_ids.add(node_id)
+            if node_type in ("Input", "Output", "LLM", "Document Reader", "Tool", "Condition", "Human Approval"):
+                context_nodes.append({"node_id": node_id, "node_type": node_type, "configuration": {}})
+        if record.failed_node_id is not None and not any(
+            node["node_id"] == record.failed_node_id for node in context_nodes
+        ):
+            return None
 
-        # Safe, bounded diagnostic observations (redacted).
-        safe_evidence = [
-            redact_text(str(l.get("message", "")))
-            for l in (record.logs or [])[:20]
-            if l.get("message")
+        # The first failure anywhere in the graph is not necessarily the selected failure.
+        failed_logs = [
+            log for log in (record.logs or [])
+            if isinstance(log, dict)
+            and log.get("status") == ExecutionStatus.FAILED.value
+            and record.failed_node_id is not None
+            and log.get("node_id") == record.failed_node_id
         ]
+        code = failed_logs[0].get("error_code") if len(failed_logs) == 1 else None
+        try:
+            stable_code = ExecutionErrorCode(code).value
+        except ValueError:
+            stable_code = ExecutionErrorCode.UNKNOWN_ERROR.value
 
-        # DiagnosticNode projections (node_id, node_type, configuration).
-        context_nodes = [
-            {
-                "node_id": n.get("id"),
-                "node_type": n.get("type"),
-                "configuration": redact_sensitive_data(dict(n.get("config") or {})),
-            }
-            for n in (snapshot.get("nodes") or [])
-        ]
-
-        configuration_evidence = None
-        if record.failed_node_id:
-            configuration_evidence = {
-                "node_id": record.failed_node_id,
-                "field_name": failed_log.get("config_field"),
-                "has_trusted_replacement": False,
-            }
-
-        failure_information = {
+        scope = {
             "workflow_id": record.workflow_id,
             "workflow_revision_id": record.workflow_revision_id,
             "execution_run_id": record.id,
-            "failed_node_id": record.failed_node_id,
-            "error_code": err_code,
-            "error_message": redact_text(record.error_message or ""),
-            "safe_diagnostic_evidence": safe_evidence,
-            "failed_test_ids": [],  # M2/M5 criterion binding not yet integrated (C-04 blocked)
-        }
-        diagnosis_context = {
-            "workflow_id": record.workflow_id,
-            "workflow_revision_id": record.workflow_revision_id,
-            "execution_run_id": record.id,
-            "nodes": context_nodes,
-            "configuration_evidence": configuration_evidence,
-            "affected_connection_id": failed_log.get("edge_id"),
         }
         return {
-            "failure_information": failure_information,
-            "diagnosis_context": diagnosis_context,
+            "failure_information": {
+                **scope,
+                "failed_node_id": record.failed_node_id,
+                "error_code": stable_code,
+                "error_message": "The recorded execution failed. Review the scoped execution record.",
+                "safe_diagnostic_evidence": [],
+                "failed_test_ids": [],
+            },
+            "diagnosis_context": {
+                **scope,
+                "nodes": context_nodes,
+                # The execution log does not attest a repairable field or a permitted edge.
+                "configuration_evidence": None,
+                "affected_connection_id": None,
+            },
         }
 
     @staticmethod

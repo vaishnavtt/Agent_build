@@ -365,7 +365,19 @@ async def test_member6_repair_integration_adapter():
         dc = evidence["diagnosis_context"]
         assert fi["error_code"]
         assert fi["failed_node_id"] == "n2"
-        assert "division by zero" in fi["error_message"].lower()
+        assert fi["error_message"] == "The recorded execution failed. Review the scoped execution record."
+        assert "division by zero" not in str(evidence).lower()
+        assert fi["workflow_id"] == "wf_repair_m6"
+        assert fi["workflow_revision_id"] == "rev-repair-m6-001"
+        assert fi["execution_run_id"] == exec_id
+        report = resp.json()
+        assert report["status"] == "FAILED"
+        assert fi["error_code"] == next(
+            log["error_code"] for log in report["node_logs"]
+            if log["node_id"] == fi["failed_node_id"] and log["status"] == "FAILED"
+        )
+        assert dc["configuration_evidence"] is None
+        assert dc["affected_connection_id"] is None
         assert fi["workflow_revision_id"] == "rev-repair-m6-001"
         assert {n["node_id"] for n in dc["nodes"]} == {"n1", "n2", "n3"}
 

@@ -386,11 +386,20 @@ def test_member6_failure_information_contract():
         )
         assert evidence is not None
         fi, dc = evidence["failure_information"], evidence["diagnosis_context"]
+        assert fi["failed_node_id"] == "calc1"
+        assert fi["error_message"] == "The recorded execution failed. Review the scoped execution record."
+        assert "division by zero" not in str(evidence).lower()
         assert fi["workflow_id"] == "wf_m6_evidence"
         assert fi["workflow_revision_id"] == "rev-m6-evidence-001"
         assert fi["execution_run_id"] == exec_id
-        assert fi["failed_node_id"] == "calc1"
-        assert "division by zero" in fi["error_message"].lower()
+        report = resp.json()
+        assert report["status"] == "FAILED"
+        assert fi["error_code"] == next(
+            log["error_code"] for log in report["node_logs"]
+            if log["node_id"] == fi["failed_node_id"] and log["status"] == "FAILED"
+        )
+        assert dc["configuration_evidence"] is None
+        assert dc["affected_connection_id"] is None
         assert isinstance(fi["safe_diagnostic_evidence"], list)
         assert fi["failed_test_ids"] == []
         assert set(fi.keys()) == {
@@ -398,7 +407,6 @@ def test_member6_failure_information_contract():
             "error_code", "error_message", "safe_diagnostic_evidence", "failed_test_ids",
         }
         assert {n["node_id"] for n in dc["nodes"]} == {"in1", "calc1", "out1"}
-        assert dc["configuration_evidence"]["node_id"] == "calc1"
 
         # Fail-closed: no authoritative revision → no evidence.
         no_rev_evidence = Member4RepairIntegrationAdapter.get_failure_evidence(
