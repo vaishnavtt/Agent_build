@@ -415,6 +415,7 @@ def test_no_external_effects_echo_emits_exact_input_to_output(service):
     prompts = [
         "Build an echo workflow for pasted text in raw_text format with no Document Reader, no LLM, no tools, no Human Approval, and no external effects.",
         "Echo pasted user text directly in raw_text output with no external effects.",
+        "Echo user input text verbatim to output.",
     ]
     for prompt in prompts:
         plan = service.analyze_requirements(prompt)
@@ -429,7 +430,10 @@ def test_no_external_effects_echo_emits_exact_input_to_output(service):
         assert conn.id == "conn_T1_T2"
         assert conn.source == "T1" and conn.target == "T2"
         assert conn.source_handle == "output" and conn.target_handle == "input"
-        assert all(len(t.requirement_ids) >= 1 for t in plan.tasks)
+        assert conn.condition is None
+        assert plan.tasks[0].requirement_ids == ["REQ-01"]
+        assert plan.tasks[1].requirement_ids == ["REQ-02"]
+        assert [r.requirement_id for r in plan.requirements.requirement_records] == ["REQ-01", "REQ-02"]
 
 
 def test_clarification_and_contradictions_emit_no_executable_tasks(service):

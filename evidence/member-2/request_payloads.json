@@ -1,0 +1,37 @@
+{
+  "api_endpoint": "POST /api/v1/agents/analyze",
+  "server_base_url_during_capture": "http://127.0.0.1:<ephemeral_port>",
+  "headers": {
+    "Content-Type": "application/json",
+    "Accept": "application/json"
+  },
+  "tests": {
+    "test_a_simple_echo": {
+      "method": "POST",
+      "path": "/api/v1/agents/analyze",
+      "request_body": {
+        "description": "Echo user input text verbatim to output."
+      },
+      "http_status": 200,
+      "saved_response_file": "corrected_ready_echo.json"
+    },
+    "test_b_contradictory": {
+      "method": "POST",
+      "path": "/api/v1/agents/analyze",
+      "request_body": {
+        "description": "Echo user text without LLM and also use LLM to summarize it."
+      },
+      "http_status": 200,
+      "saved_response_file": "contradictory_response.json"
+    },
+    "test_c_needs_clarification": {
+      "method": "POST",
+      "path": "/api/v1/agents/analyze",
+      "request_body": {
+        "description": "Make a bot"
+      },
+      "http_status": 200,
+      "saved_response_file": "needs_clarification_response.json"
+    }
+  }
+}

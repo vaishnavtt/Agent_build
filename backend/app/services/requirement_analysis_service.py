@@ -445,6 +445,9 @@ def _detect_output_format(original_text: str, clarification_answers: Dict[str, s
     if orig_wants_markdown or bool(re.search(r"\bmarkdown\b", ans_l)):
         return "markdown", []
 
+    if bool(re.search(r"\b(?:echo|verbatim|passthrough|pass-through|pass\s+through)\b", orig_stripped)):
+        return "raw_text", []
+
     return "markdown", []
 
 
@@ -992,7 +995,8 @@ def _heuristic_requirement_analysis(
         r_idx += 1
 
     _add_req("input", f"Ingest and validate source input: {', '.join(inputs)}")
-    _add_req("processing", f"Execute core processing pipeline for: {', '.join(processing[:2])}")
+    if not is_echo:
+        _add_req("processing", f"Execute core processing pipeline for: {', '.join(processing[:2])}")
     if is_weather:
         _add_req(
             "threshold",

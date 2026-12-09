@@ -3526,3 +3526,26 @@ The following alignment items should be reviewed and explicitly approved by both
 > - **Tasks & Config:** Read `plan["tasks"]` or `plan["steps"]` (identical synced `TaskDecompositionItem[]`). Every item provides `task_id`/`id`/`step_id`, `title`/`task_name`, canonical `component_type`/`component`, `inputs`/`outputs`, `dependencies`, `next_steps`, `branch_conditions`, and **`config`** (bi-directionally synced with `component_config_hints`). Note `Output.config.outputFormat` strictly uses `"markdown" | "json" | "raw_text" | "file_download"`.
 > - **Tools & Branches:** Registered tools match M4's 5 tools (`calculator`, `text_formatter`, `web_search`, `json_parser`, `http_request`). For `Condition` nodes, read `step["branch_conditions"]` (`{"true": tid, "false": tid}`) directly rather than relying solely on `connections`, because convergent branches share a target in `connections`.
 > - **Proposed Agreement Needed:** Before modifying `shared/execution_plan.schema.json` or `shared/node_definitions.json`, please review Section 20 of `docs/MEMBER_2_EXECUTION_PLAN_CONTRACT_HANDOFF.md` and confirm: (1) adding the `status == "ready" && is_valid` gate in `/workflows/generate`, (2) `schema_version: "1.1.0"` enforcement, and (3) syncing `shared/node_definitions.json` to M4's 5 tools and Gemini 2.5 models.
+
+---
+
+## 21. Addendum — Planner Corrections & Member 3 Integration Verification (`2026-12-09`)
+
+- **Base Commit Audited:** `ed7d205c804e6d8ae0cef02599618453b27c0c3b` (`member-2`)
+- **Verified Member 3 Consumer:** `origin/feat/member-3-workflow-generation` @ `16ef5d09b3f442c57387f40a0e835bcc89346c91`
+- **Evidence Artifacts:** [`evidence/member-2/`](../evidence/member-2/) (`corrected_ready_echo.json`, `contradictory_response.json`, `needs_clarification_response.json`, `request_payloads.json`, `verification_results.md`, `published_commit.txt`)
+
+### Summary of Producer Fixes Verified
+
+1. **Simple / Verbatim Echo (`corrected_ready_echo.json`):**
+   - Natural prompt `"Echo user input text verbatim to output."` returns HTTP `200`, `schema_version = "1.1.0"`, `status = plan_state = "ready"`, `is_valid = true`, strictly `2` tasks (`T1` `Input` `["REQ-01"]`, `T2` `Output` with `outputFormat: "raw_text"` `["REQ-02"]`), and `1` named connection (`id: "conn_T1_T2"`, `source: "T1"`, `target: "T2"`, `source_handle: "output"`, `target_handle: "input"`, `condition: null`). Zero `LLM`, `Document Reader`, `Human Approval`, or external `Tool` nodes.
+2. **Contradictory & Ambiguous Gating (`contradictory_response.json`, `needs_clarification_response.json`):**
+   - Contradictory requirements (e.g., `"Echo user text without LLM and also use LLM to summarize it."`) and underspecified requests (`"Make a bot"`) both return HTTP `200`, `schema_version = "1.1.0"`, `status = plan_state = "needs_clarification"`, `is_valid = false`, empty `tasks`/`steps`/`execution_plan`/`connections` (`[]`), and actionable `contradictions`/`validation_errors`/`corrective_actions`/`clarification_questions`.
+3. **Contract `1.1.0` & Regression Verification:**
+   - All three raw HTTP captures validate cleanly against `shared/execution_plan.schema.json` via `jsonschema` with zero missing contract fields.
+   - Backend suite: `python -B -m pytest backend/tests -v -p no:cacheprovider` -> **`73 passed in 6.48s`**.
+   - Frontend handoff suite: `node --experimental-strip-types --test tests/handoff.test.mjs` -> **`5/5 passed`**.
+4. **Member 3 Generator Integration (`16ef5d0`):**
+   - `member2_ingress.validate_official_plan` + `read_official_connections` accepts Test A (`output -> input`) and rejects Test B & Test C (`ValueError: Member 2 plan is not ready under contract 1.1.0.`).
+   - Public `POST /api/v1/workflows/generate` returns HTTP `201` on Echo (2 nodes: `node_T1`, `node_T2` with `outputFormat: "raw_text"`; 1 edge: `edge_1_node_T1_node_T2` preserving `sourceHandle="output"`, `targetHandle="input"`, `condition=None`; `WorkflowValidator.validate` -> `(True, [])`) and HTTP `422` on both Contradictory and Needs-Clarification with zero database rows written.
+   - **Remaining Cross-Team Blockers:** (a) Member 3's `member2_ingress.validate_official_plan` is standalone on `16ef5d0` and awaits binding directly inside `POST /api/v1/workflows/generate`; (b) `WorkflowGenerator` mints `edge_1_node_T1_node_T2` rather than `conn_T1_T2`; (c) Live Gemini API calls remain unexecuted without `GEMINI_API_KEY`.
