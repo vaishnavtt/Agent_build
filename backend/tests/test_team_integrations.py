@@ -1,5 +1,6 @@
 import copy
 import io
+import json
 import os
 import pypdf
 import pytest
@@ -30,6 +31,123 @@ def _create_minimal_pdf(content: str = "AgentForge Candidate Resume: 5 years Pyt
 # =============================================================================
 
 AUTH_HEADER = {"Authorization": "Bearer user:test-user-01"}
+
+
+def _configure_upload_cleanup(monkeypatch, upload_dir, metadata_contents=None):
+    from app.api.v1.endpoints import documents
+
+    monkeypatch.setattr(documents, "_get_upload_dir", lambda: upload_dir)
+    if metadata_contents is not None:
+        (upload_dir / ".doc_metadata.json").write_text(metadata_contents, encoding="utf-8")
+    return documents
+
+
+def test_upload_cleanup_deletes_old_unregistered_orphan(monkeypatch, tmp_path):
+    documents = _configure_upload_cleanup(monkeypatch, tmp_path, "{}")
+    orphan = tmp_path / "doc_old_orphan.pdf"
+    orphan.write_bytes(b"orphan")
+    os.utime(orphan, (1, 1))
+
+    assert documents._cleanup_orphaned_uploads(max_age_hours=24) == 1
+    assert not orphan.exists()
+
+
+def test_upload_cleanup_preserves_recent_unregistered_orphan(monkeypatch, tmp_path):
+    documents = _configure_upload_cleanup(monkeypatch, tmp_path, "{}")
+    orphan = tmp_path / "doc_recent_orphan.pdf"
+    orphan.write_bytes(b"recent orphan")
+
+    assert documents._cleanup_orphaned_uploads(max_age_hours=24) == 0
+    assert orphan.exists()
+
+
+def test_upload_cleanup_preserves_old_registered_document(monkeypatch, tmp_path):
+    filename = "doc_registered_document.pdf"
+    metadata = json.dumps({
+        "doc_registered": {
+            "document_id": "doc_registered",
+            "filename": "registered.pdf",
+            "stored_filename": filename,
+            "file_size": 10,
+            "content_type": "application/pdf",
+            "owner_id": "test-user-01",
+            "created_at": "2026-01-01T00:00:00+00:00",
+        }
+    })
+    documents = _configure_upload_cleanup(monkeypatch, tmp_path, metadata)
+    registered_file = tmp_path / filename
+    registered_file.write_bytes(b"registered")
+    os.utime(registered_file, (1, 1))
+
+    assert documents._cleanup_orphaned_uploads(max_age_hours=0) == 0
+    assert registered_file.exists()
+
+
+def test_upload_cleanup_fails_safely_on_corrupt_metadata(monkeypatch, tmp_path):
+    documents = _configure_upload_cleanup(monkeypatch, tmp_path, "{invalid json")
+    old_file = tmp_path / "doc_old_upload.pdf"
+    old_file.write_bytes(b"preserve")
+    os.utime(old_file, (1, 1))
+
+    with pytest.raises(RuntimeError, match="metadata"):
+        documents._cleanup_orphaned_uploads(max_age_hours=0)
+
+    assert old_file.exists()
+
+
+def test_upload_cleanup_fails_safely_on_missing_metadata(monkeypatch, tmp_path):
+    documents = _configure_upload_cleanup(monkeypatch, tmp_path)
+    old_file = tmp_path / "doc_old_upload.pdf"
+    old_file.write_bytes(b"preserve")
+    os.utime(old_file, (1, 1))
+
+    with pytest.raises(RuntimeError, match="metadata"):
+        documents._cleanup_orphaned_uploads(max_age_hours=0)
+
+    assert old_file.exists()
+
+
+def test_upload_cleanup_fails_safely_on_unreadable_metadata(monkeypatch, tmp_path):
+    documents = _configure_upload_cleanup(monkeypatch, tmp_path)
+    (tmp_path / ".doc_metadata.json").mkdir()
+    old_file = tmp_path / "doc_old_upload.pdf"
+    old_file.write_bytes(b"preserve")
+    os.utime(old_file, (1, 1))
+
+    with pytest.raises(RuntimeError, match="metadata"):
+        documents._cleanup_orphaned_uploads(max_age_hours=0)
+
+    assert old_file.exists()
+
+
+@pytest.mark.parametrize("metadata_contents", ["[]", '{"doc_invalid": []}', '{"doc_invalid": {}}'])
+def test_upload_cleanup_fails_safely_on_unexpected_metadata_structure(
+    monkeypatch, tmp_path, metadata_contents
+):
+    documents = _configure_upload_cleanup(monkeypatch, tmp_path, metadata_contents)
+    old_file = tmp_path / "doc_old_upload.pdf"
+    old_file.write_bytes(b"preserve")
+    os.utime(old_file, (1, 1))
+
+    with pytest.raises(RuntimeError, match="metadata"):
+        documents._cleanup_orphaned_uploads(max_age_hours=0)
+
+    assert old_file.exists()
+
+
+@pytest.mark.parametrize("max_age_hours", [-1, 1.5, "1", None, True, 10**100])
+def test_upload_cleanup_rejects_invalid_age_without_deleting_files(
+    monkeypatch, tmp_path, max_age_hours
+):
+    documents = _configure_upload_cleanup(monkeypatch, tmp_path, "{}")
+    old_file = tmp_path / "doc_old_upload.pdf"
+    old_file.write_bytes(b"preserve")
+    os.utime(old_file, (1, 1))
+
+    with pytest.raises(ValueError, match="max_age_hours"):
+        documents._cleanup_orphaned_uploads(max_age_hours=max_age_hours)
+
+    assert old_file.exists()
 
 
 def test_document_upload_valid_pdf_and_retrieval():
@@ -390,7 +508,8 @@ def test_member6_failure_information_contract():
         assert fi["workflow_revision_id"] == "rev-m6-evidence-001"
         assert fi["execution_run_id"] == exec_id
         assert fi["failed_node_id"] == "calc1"
-        assert "division by zero" in fi["error_message"].lower()
+        assert "calc1" in fi["error_message"]
+        assert fi["error_code"] in fi["error_message"]
         assert isinstance(fi["safe_diagnostic_evidence"], list)
         assert fi["failed_test_ids"] == []
         assert set(fi.keys()) == {
@@ -398,7 +517,7 @@ def test_member6_failure_information_contract():
             "error_code", "error_message", "safe_diagnostic_evidence", "failed_test_ids",
         }
         assert {n["node_id"] for n in dc["nodes"]} == {"in1", "calc1", "out1"}
-        assert dc["configuration_evidence"]["node_id"] == "calc1"
+        assert dc["configuration_evidence"] is None
 
         # Fail-closed: no authoritative revision → no evidence.
         no_rev_evidence = Member4RepairIntegrationAdapter.get_failure_evidence(
@@ -559,6 +678,16 @@ def _write_allowed_root_file(name: str, content: str) -> str:
     return str(target)
 
 
+def _write_allowed_root_bytes(name: str, raw: bytes) -> str:
+    """Writes raw bytes into backend/uploads for binary/invalid-UTF-8 reader tests."""
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parents[1] / "uploads"
+    root.mkdir(exist_ok=True)
+    target = root / name
+    target.write_bytes(raw)
+    return str(target)
+
+
 @pytest.mark.asyncio
 async def test_document_reader_txt_extraction():
     """M4-09: supported .txt format is read and returned as content."""
@@ -605,6 +734,40 @@ async def test_document_reader_md_and_json_extraction():
     )
     assert r2.status == ExecutionStatus.SUCCESS, r2.error_message
     assert json_marker in str(r2.result)
+
+
+@pytest.mark.asyncio
+async def test_document_reader_valid_utf8_multibyte_preserved():
+    """M4-09: valid UTF-8 multibyte text is preserved without replacement characters."""
+    text = "UTF8_VALID_caf\u00e9_\u2713"
+    path = _write_allowed_root_file("m4test_valid_utf8.txt", text)
+    report = await execution_engine.execute(
+        {"id": "wf_valid_utf8", "nodes": _READER_WF_NODES, "edges": _READER_WF_EDGES},
+        {"n_in": {"filePath": path}},
+    )
+    assert report.status == ExecutionStatus.SUCCESS, report.error_message
+    assert text in str(report.result)
+    assert "\ufffd" not in str(report.result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ext", [".txt", ".md", ".csv"])
+async def test_document_reader_invalid_utf8_uses_replacement_without_crashing(ext):
+    """M4-09: text-based formats decode invalid UTF-8 bytes with errors='replace'
+    (emitting U+FFFD) rather than crashing extraction."""
+    raw = b"PREFIX_OK \xff\xfe SUFFIX_OK"
+    path = _write_allowed_root_bytes(f"m4test_bad_utf8{ext}", raw)
+    report = await execution_engine.execute(
+        {"id": f"wf_bad_utf8_{ext[1:]}", "nodes": _READER_WF_NODES, "edges": _READER_WF_EDGES},
+        {"n_in": {"filePath": path}},
+    )
+    assert report.status == ExecutionStatus.SUCCESS, report.error_message
+    reader_log = next(l for l in report.node_logs if l.node_id == "n_reader")
+    assert reader_log.status == ExecutionStatus.SUCCESS
+    extracted = str(report.result)
+    assert "PREFIX_OK" in extracted
+    assert "SUFFIX_OK" in extracted
+    assert "\ufffd" in extracted
 
 
 @pytest.mark.asyncio

@@ -492,3 +492,182 @@ async def test_input_to_output_end_to_end_preserves_false_and_zero():
     assert rep_zero.status == ExecutionStatus.SUCCESS
     assert rep_zero.result["result"] == 0
     assert type(rep_zero.result["result"]) is int
+
+
+# ===========================================================================
+# M3 Compatibility — Condition regex_match, Named Handles, Duplicate Edge IDs
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operator,input_val,pattern,expected_branch",
+    [
+        ("regex_match", "ticket-9042", r"ticket-\d+", "true"),
+        ("regex_match", "order-abc", r"ticket-\d+", "false"),
+        ("regex", "ticket-9042", r"ticket-\d+", "true"),
+    ],
+)
+async def test_condition_regex_match_and_legacy_regex(operator, input_val, pattern, expected_branch):
+    """Canonical M3 'regex_match' and legacy 'regex' both evaluate matches and non-matches."""
+    from app.engine.handlers.condition_node import ConditionNodeHandler
+    handler = ConditionNodeHandler()
+    node = {
+        "id": "n_cond",
+        "name": "Cond",
+        "config": {"operator": operator, "field": "val", "value": pattern},
+    }
+    res = await handler.execute(node, {"val": input_val}, _ctx())
+    assert res["branch"] == expected_branch
+
+
+@pytest.mark.asyncio
+async def test_condition_regex_match_invalid_pattern_rejected():
+    """Invalid regular expression under 'regex_match' raises NodeExecutionError."""
+    from app.engine.handlers.condition_node import ConditionNodeHandler
+    from app.engine.types import NodeExecutionError
+    handler = ConditionNodeHandler()
+    node = {
+        "id": "n_cond",
+        "name": "Cond",
+        "config": {"operator": "regex_match", "field": "val", "value": "[unclosed"},
+    }
+    with pytest.raises(NodeExecutionError, match="Invalid regex pattern"):
+        await handler.execute(node, {"val": "abc"}, _ctx())
+
+
+def test_graph_rejects_unknown_declared_source_and_target_handles():
+    """Explicit unknown sourceHandle or targetHandle is rejected when the node declares handles."""
+    from app.engine.graph import WorkflowGraph
+    from app.engine.types import WorkflowValidationError
+
+    nodes = [
+        {"id": "n1", "type": "Input", "outputHandles": ["output"], "config": {}},
+        {"id": "n2", "type": "Output", "inputHandles": ["input"], "config": {}},
+    ]
+
+    with pytest.raises(WorkflowValidationError, match="unknown sourceHandle"):
+        WorkflowGraph(
+            nodes,
+            [{"id": "e1", "source": "n1", "target": "n2", "sourceHandle": "bogus_out"}],
+        )
+
+    with pytest.raises(WorkflowValidationError, match="unknown targetHandle"):
+        WorkflowGraph(
+            nodes,
+            [{"id": "e1", "source": "n1", "target": "n2", "targetHandle": "bogus_in"}],
+        )
+
+
+def test_graph_preserves_valid_and_omitted_handles():
+    """Declared valid handles and legacy omitted handles both pass graph validation."""
+    from app.engine.graph import WorkflowGraph
+
+    nodes_declared = [
+        {"id": "n1", "type": "Input", "outputHandles": ["output"], "config": {}},
+        {"id": "n2", "type": "Output", "inputHandles": ["input"], "config": {}},
+    ]
+    g1 = WorkflowGraph(
+        nodes_declared,
+        [{"id": "e1", "source": "n1", "target": "n2", "sourceHandle": "output", "targetHandle": "input"}],
+    )
+    assert g1.get_topological_order() == ["n1", "n2"]
+
+    nodes_legacy = [
+        {"id": "n1", "type": "Input", "config": {}},
+        {"id": "n2", "type": "Output", "config": {}},
+    ]
+    g2 = WorkflowGraph(nodes_legacy, [{"id": "e1", "source": "n1", "target": "n2"}])
+    assert g2.get_topological_order() == ["n1", "n2"]
+
+
+def test_graph_rejects_duplicate_nonempty_edge_ids():
+    """Duplicate non-empty edge IDs must be rejected during WorkflowGraph validation."""
+    from app.engine.graph import WorkflowGraph
+    from app.engine.types import WorkflowValidationError
+
+    nodes = [
+        {"id": "n1", "type": "Input", "config": {}},
+        {"id": "n2", "type": "Tool", "config": {}},
+        {"id": "n3", "type": "Output", "config": {}},
+    ]
+    edges = [
+        {"id": "dup-edge", "source": "n1", "target": "n2"},
+        {"id": "dup-edge", "source": "n2", "target": "n3"},
+    ]
+    with pytest.raises(WorkflowValidationError, match="Duplicate edge id 'dup-edge'"):
+        WorkflowGraph(nodes, edges)
+
+
+@pytest.mark.asyncio
+async def test_graph_allows_parallel_edges_with_distinct_ids_in_diamond():
+    """Parallel edges with distinct IDs and conditional diamond joins continue to work."""
+    wf = {
+        "id": "wf_parallel_diamond",
+        "nodes": [
+            {"id": "n_in", "type": "Input", "outputHandles": ["output"], "config": {"inputType": "text"}},
+            {
+                "id": "n_cond",
+                "type": "Condition",
+                "inputHandles": ["input"],
+                "outputHandles": ["true", "false"],
+                "config": {"operator": "regex_match", "field": "output", "value": r"^ok-\d+$"},
+            },
+            {"id": "n_true", "type": "Tool", "config": {"toolName": "text_formatter", "operation": "uppercase"}},
+            {"id": "n_false", "type": "Tool", "config": {"toolName": "text_formatter", "operation": "lowercase"}},
+            {"id": "n_out", "type": "Output", "inputHandles": ["input"], "config": {"outputFormat": "json"}},
+        ],
+        "edges": [
+            {"id": "e_in_cond", "source": "n_in", "target": "n_cond", "sourceHandle": "output", "targetHandle": "input"},
+            {"id": "e_cond_true", "source": "n_cond", "target": "n_true", "sourceHandle": "true"},
+            {"id": "e_cond_false", "source": "n_cond", "target": "n_false", "sourceHandle": "false"},
+            {"id": "e_true_out_1", "source": "n_true", "target": "n_out", "targetHandle": "input"},
+            {"id": "e_true_out_2", "source": "n_true", "target": "n_out", "sourceHandle": "result"},
+            {"id": "e_false_out", "source": "n_false", "target": "n_out", "targetHandle": "input"},
+        ],
+    }
+    report = await execution_engine.execute(wf, {"n_in": "ok-42"})
+    assert report.status == ExecutionStatus.SUCCESS, report.error_message
+    states = {log.node_id: log.status for log in report.node_logs}
+    assert states["n_true"] == ExecutionStatus.SUCCESS
+    assert states["n_false"] == ExecutionStatus.SKIPPED
+    assert states["n_out"] == ExecutionStatus.SUCCESS
+
+
+def test_graph_rejects_isolated_node_in_multinode_workflow():
+    """M3 topology rule: a completely isolated node (0 incoming, 0 outgoing)
+    in a multi-node workflow must be rejected with WorkflowValidationError."""
+    from app.engine.graph import WorkflowGraph
+    from app.engine.types import WorkflowValidationError
+
+    nodes = [
+        {"id": "n_in", "type": "Input", "config": {}},
+        {"id": "n_out", "type": "Output", "config": {}},
+        {"id": "n_orphan", "type": "Tool", "config": {}},
+    ]
+    edges = [{"id": "e1", "source": "n_in", "target": "n_out"}]
+    with pytest.raises(WorkflowValidationError, match="orphaned node 'n_orphan'"):
+        WorkflowGraph(nodes, edges)
+
+
+def test_graph_preserves_single_node_and_connected_workflows():
+    """Single-node workflows and connected multi-node workflows (including
+    non-Input entry nodes with outgoing edges) must remain valid."""
+    from app.engine.graph import WorkflowGraph
+
+    g_single = WorkflowGraph([{"id": "n_only", "type": "Input", "config": {}}], [])
+    assert g_single.get_topological_order() == ["n_only"]
+
+    # Non-Input node with out_count > 0 (M3 warning only, not an isolated-node error)
+    g_connected = WorkflowGraph(
+        [
+            {"id": "n_in", "type": "Input", "config": {}},
+            {"id": "n_tool", "type": "Tool", "config": {}},
+            {"id": "n_out", "type": "Output", "config": {}},
+        ],
+        [
+            {"id": "e1", "source": "n_in", "target": "n_out"},
+            {"id": "e2", "source": "n_tool", "target": "n_out"},
+        ],
+    )
+    assert set(g_connected.get_topological_order()) == {"n_in", "n_tool", "n_out"}

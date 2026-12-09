@@ -5,8 +5,14 @@ Concurrency tests use independent threads, each with its own DB session and
 TestClient, to exercise the database-level compare-and-set claims rather than
 sequential duplicates.
 """
+import json
+import os
+import subprocess
+import sys
+import textwrap
 import threading
 import uuid
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -254,6 +260,196 @@ def test_edit_after_pause_does_not_change_resumed_graph():
         "original immutable snapshot (text)."
     )
     assert "stable value" in result_str or "COMPLETED" in result_str
+
+
+def test_paused_execution_resumes_after_process_restart(tmp_path):
+    """A new Python process resumes the persisted context without repeating an upstream side effect."""
+    database_path = (tmp_path / "restart.db").resolve()
+    side_effect_path = tmp_path / "upstream-side-effects.txt"
+    phase_result_path = tmp_path / "phase-result.json"
+    workflow = {
+        "id": "wf_process_restart",
+        "revision_id": "rev-process-restart-001",
+        "nodes": [
+            {"id": "n_input", "type": "Input", "config": {"required": False}},
+            {"id": "n_gate", "type": "Human Approval", "config": {}},
+            {"id": "n_output", "type": "Output", "config": {"outputFormat": "text"}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "n_input", "target": "n_gate"},
+            {"id": "e2", "source": "n_gate", "target": "n_output"},
+        ],
+    }
+
+    child_script = textwrap.dedent(
+        """
+        import json
+        import os
+        from pathlib import Path
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from app.database.session import SessionLocal
+        from app.engine.handlers.input_node import InputNodeHandler
+        from app.engine.runner import execution_engine
+        from app.main import app
+        from app.services.execution_service import ExecutionService
+
+        workflow = json.loads(os.environ["M4_RESTART_WORKFLOW"])
+        revision_id = workflow["revision_id"]
+        phase = os.environ["M4_RESTART_PHASE"]
+        execution_id = os.environ.get("M4_RESTART_EXECUTION_ID")
+        original_execute = InputNodeHandler.execute
+
+        async def record_upstream_side_effect(self, node, incoming_data, context):
+            with open(os.environ["M4_RESTART_SIDE_EFFECT"], "a", encoding="utf-8") as stream:
+                stream.write(node["id"] + "\\n")
+            return await original_execute(self, node, incoming_data, context)
+
+        def persist_result(value):
+            Path(os.environ["M4_RESTART_RESULT"]).write_text(
+                json.dumps(value), encoding="utf-8"
+            )
+
+        if phase == "start":
+            with patch.object(InputNodeHandler, "execute", record_upstream_side_effect):
+                with TestClient(app) as client:
+                    response = client.post(
+                        "/api/v1/executions/run",
+                        json={
+                            "workflow": workflow,
+                            "inputs": {"n_input": "persisted-upstream-value"},
+                        },
+                        headers={"Authorization": "Bearer user:test-lifecycle"},
+                    )
+            assert response.status_code == 200, response.text
+            report = response.json()
+            assert report["status"] == "WAITING_FOR_APPROVAL", report
+            execution_id = report["execution_id"]
+
+            db = SessionLocal()
+            try:
+                record = ExecutionService(db).get_execution(execution_id)
+                assert record is not None
+                assert record.workflow_revision_id == revision_id
+                assert record.workflow_snapshot == workflow
+                assert record.status == "WAITING_FOR_APPROVAL"
+                assert record.execution_context is not None
+                assert record.execution_context["waiting_node_id"] == "n_gate"
+                assert "n_input" in record.execution_context["completed_nodes"]
+                assert (
+                    record.execution_context["node_outputs"]["n_input"]["output"]
+                    == "persisted-upstream-value"
+                )
+                persist_result(
+                    {
+                        "execution_id": execution_id,
+                        "report": report,
+                        "workflow_revision_id": record.workflow_revision_id,
+                        "workflow_snapshot": record.workflow_snapshot,
+                    }
+                )
+            finally:
+                db.close()
+        elif phase == "resume":
+            assert execution_id
+            assert execution_engine.get_context(execution_id) is None
+
+            db = SessionLocal()
+            try:
+                record = ExecutionService(db).get_execution(execution_id)
+                assert record is not None
+                assert record.status == "WAITING_FOR_APPROVAL"
+                assert record.workflow_revision_id == revision_id
+                assert record.workflow_snapshot == workflow
+                assert record.execution_context["execution_id"] == execution_id
+                assert "n_input" in record.execution_context["completed_nodes"]
+            finally:
+                db.close()
+
+            with patch.object(InputNodeHandler, "execute", record_upstream_side_effect):
+                with TestClient(app) as client:
+                    response = client.post(
+                        f"/api/v1/executions/{execution_id}/approve",
+                        json={"comment": "resume after process restart"},
+                        headers={"Authorization": "Bearer user:test-lifecycle"},
+                    )
+            assert response.status_code == 200, response.text
+            report = response.json()
+            assert report["status"] == "SUCCESS", report
+            assert report["execution_id"] == execution_id
+
+            db = SessionLocal()
+            try:
+                record = ExecutionService(db).get_execution(execution_id)
+                assert record is not None
+                persist_result(
+                    {
+                        "execution_id": report["execution_id"],
+                        "report": report,
+                        "status": record.status,
+                        "workflow_revision_id": record.workflow_revision_id,
+                        "workflow_snapshot": record.workflow_snapshot,
+                        "execution_context": record.execution_context,
+                    }
+                )
+            finally:
+                db.close()
+        else:
+            raise AssertionError(f"Unknown restart test phase: {phase}")
+        """
+    )
+
+    def run_application_process(phase, execution_id=None):
+        env = os.environ.copy()
+        env.update(
+            {
+                "DATABASE_URL": f"sqlite:///{database_path.as_posix()}",
+                "DEBUG": "false",
+                "M4_RESTART_PHASE": phase,
+                "M4_RESTART_WORKFLOW": json.dumps(workflow),
+                "M4_RESTART_SIDE_EFFECT": str(side_effect_path),
+                "M4_RESTART_RESULT": str(phase_result_path),
+            }
+        )
+        if execution_id is not None:
+            env["M4_RESTART_EXECUTION_ID"] = execution_id
+
+        result = subprocess.run(
+            [sys.executable, "-c", child_script],
+            cwd=Path(__file__).resolve().parents[1],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode == 0, (
+            f"{phase} application process failed with exit code {result.returncode}.\n"
+            f"stdout:\n{result.stdout[-4000:]}\n"
+            f"stderr:\n{result.stderr[-4000:]}"
+        )
+        return json.loads(phase_result_path.read_text(encoding="utf-8"))
+
+    paused = run_application_process("start")
+    execution_id = paused["execution_id"]
+    assert paused["report"]["status"] == "WAITING_FOR_APPROVAL"
+    assert paused["workflow_revision_id"] == workflow["revision_id"]
+    assert paused["workflow_snapshot"] == workflow
+
+    resumed = run_application_process("resume", execution_id)
+    assert resumed["execution_id"] == execution_id
+    assert resumed["report"]["status"] == "SUCCESS"
+    assert resumed["status"] == "SUCCESS"
+    assert resumed["workflow_revision_id"] == workflow["revision_id"]
+    assert resumed["workflow_snapshot"] == workflow
+    assert "n_input" in resumed["execution_context"]["completed_nodes"]
+    assert (
+        resumed["execution_context"]["node_outputs"]["n_input"]["output"]
+        == "persisted-upstream-value"
+    )
+    assert [line for line in side_effect_path.read_text(encoding="utf-8").splitlines() if line] == [
+        "n_input"
+    ], "M4-06: completed upstream side effect must not repeat after process restart"
 
 
 # ---------------------------------------------------------------------------

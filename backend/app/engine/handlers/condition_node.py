@@ -113,7 +113,7 @@ class ConditionNodeHandler(BaseNodeHandler):
                     "<=", "less_than_or_equal", "lte")
         if actual is None or expected is None:
             if operator in _ORDERED or operator in ("contains", "in", "not_contains", "not_in",
-                                                     "starts_with", "ends_with", "regex"):
+                                                     "starts_with", "ends_with", "regex", "regex_match"):
                 return False
         elif operator in _ORDERED and isinstance(actual_cmp, str) and isinstance(expected_cmp, str):
             # Mixed incomparable string operands for an ordering operator: false branch.
@@ -143,7 +143,7 @@ class ConditionNodeHandler(BaseNodeHandler):
             return str(actual).startswith(str(expected))
         elif operator == "ends_with":
             return str(actual).endswith(str(expected))
-        elif operator == "regex":
+        elif operator in ("regex", "regex_match"):
             pattern = str(expected or "")
             if len(pattern) > 200:
                 raise NodeExecutionError(

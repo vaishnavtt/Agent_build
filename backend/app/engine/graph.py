@@ -28,6 +28,18 @@ def normalize_node(node: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _declared_handles(node: Dict[str, Any], key: str) -> Optional[List[str]]:
+    """Return non-empty declared handles from top-level node or React Flow data, or None."""
+    handles = node.get(key)
+    if not isinstance(handles, list) or not handles:
+        data = node.get("data")
+        if isinstance(data, dict):
+            handles = data.get(key)
+    if isinstance(handles, list) and len(handles) > 0:
+        return [str(h) for h in handles]
+    return None
+
+
 class WorkflowGraph:
     """Interprets workflow graph topology, detects cycles, and determines execution order."""
 
@@ -52,7 +64,18 @@ class WorkflowGraph:
                 raise WorkflowValidationError(f"Duplicate node id '{node_id}' found in workflow.")
             node_ids.add(node_id)
 
+        seen_edge_ids: Set[str] = set()
         for edge in edges:
+            edge_id = edge.get("id")
+            if edge_id is not None and str(edge_id).strip():
+                edge_id_str = str(edge_id)
+                if edge_id_str in seen_edge_ids:
+                    raise WorkflowValidationError(
+                        f"Duplicate edge id '{edge_id_str}' found in workflow.",
+                        edge_id=edge_id_str,
+                    )
+                seen_edge_ids.add(edge_id_str)
+
             source = edge.get("source")
             target = edge.get("target")
             if not source or not target:
@@ -65,6 +88,41 @@ class WorkflowGraph:
                 raise WorkflowValidationError(
                     f"Edge target '{target}' does not exist in workflow nodes."
                 )
+
+            source_handle = edge.get("sourceHandle")
+            if source_handle is not None and str(source_handle).strip():
+                declared_out = _declared_handles(self.nodes[source], "outputHandles")
+                if declared_out is not None and str(source_handle) not in declared_out:
+                    raise WorkflowValidationError(
+                        f"Edge '{edge.get('id', 'unknown')}' references unknown sourceHandle "
+                        f"'{source_handle}' on node '{source}'. Valid outputHandles: {declared_out}.",
+                        node_id=source,
+                        edge_id=str(edge_id) if edge_id is not None else None,
+                    )
+
+            target_handle = edge.get("targetHandle")
+            if target_handle is not None and str(target_handle).strip():
+                declared_in = _declared_handles(self.nodes[target], "inputHandles")
+                if declared_in is not None and str(target_handle) not in declared_in:
+                    raise WorkflowValidationError(
+                        f"Edge '{edge.get('id', 'unknown')}' references unknown targetHandle "
+                        f"'{target_handle}' on node '{target}'. Valid inputHandles: {declared_in}.",
+                        node_id=target,
+                        edge_id=str(edge_id) if edge_id is not None else None,
+                    )
+
+        if len(self.nodes) > 1:
+            connected_nodes: Set[str] = set()
+            for edge in edges:
+                connected_nodes.add(edge["source"])
+                connected_nodes.add(edge["target"])
+            for node_id in self.nodes:
+                if node_id not in connected_nodes:
+                    raise WorkflowValidationError(
+                        f"Disconnected / orphaned node '{node_id}' has no incoming or outgoing "
+                        "connections in multi-node workflow.",
+                        node_id=node_id,
+                    )
 
     def _build_adjacency(self) -> None:
         for edge in self.edges:

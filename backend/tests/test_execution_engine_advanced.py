@@ -10,6 +10,7 @@ from app.engine.runner import execution_engine
 from app.engine.security import validate_outbound_url, validate_document_path, redact_sensitive_data
 from app.engine.types import (
     ExecutionContext,
+    ExecutionErrorCode,
     ExecutionStatus,
     ToolExecutionError,
     NodeExecutionError,
@@ -363,9 +364,18 @@ async def test_member6_repair_integration_adapter():
         assert evidence is not None
         fi = evidence["failure_information"]
         dc = evidence["diagnosis_context"]
-        assert fi["error_code"]
+        assert fi["error_code"] in {code.value for code in ExecutionErrorCode}
         assert fi["failed_node_id"] == "n2"
-        assert "division by zero" in fi["error_message"].lower()
+        assert "n2" in fi["error_message"]
+        assert fi["error_code"] in fi["error_message"]
+        assert "division by zero" not in str(evidence).lower()
+        assert any(
+            "node=n2" in item
+            and "type=Tool" in item
+            and "status=FAILED" in item
+            and f"error_code={fi['error_code']}" in item
+            for item in fi["safe_diagnostic_evidence"]
+        )
         assert fi["workflow_revision_id"] == "rev-repair-m6-001"
         assert {n["node_id"] for n in dc["nodes"]} == {"n1", "n2", "n3"}
 

@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import uuid
@@ -10,6 +11,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from app.core.security import HostPrincipal, get_current_principal
 from app.engine.security import get_allowed_document_roots
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/documents", tags=["Documents"])
 
 _ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md", ".json", ".csv"}
@@ -43,6 +45,37 @@ def _save_metadata(meta: Dict[str, Any]) -> None:
     meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
 
+def _load_cleanup_metadata(upload_dir: Path) -> set[str]:
+    """Load registration data strictly before cleanup is allowed to delete files."""
+    meta_file = upload_dir / ".doc_metadata.json"
+    try:
+        metadata = json.loads(meta_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            "Upload cleanup aborted because document metadata is unavailable or invalid."
+        ) from exc
+
+    if not isinstance(metadata, dict):
+        raise RuntimeError("Upload cleanup aborted because document metadata has an invalid structure.")
+
+    known_stored_names = set()
+    for document_id, entry in metadata.items():
+        if not isinstance(document_id, str) or not document_id or not isinstance(entry, dict):
+            raise RuntimeError("Upload cleanup aborted because document metadata has an invalid structure.")
+
+        stored_filename = entry.get("stored_filename")
+        if (
+            not isinstance(stored_filename, str)
+            or not stored_filename
+            or Path(stored_filename).name != stored_filename
+            or not stored_filename.startswith("doc_")
+        ):
+            raise RuntimeError("Upload cleanup aborted because document metadata has an invalid structure.")
+        known_stored_names.add(stored_filename)
+
+    return known_stored_names
+
+
 def _cleanup_orphaned_uploads(max_age_hours: int = 24) -> int:
     """Removes upload files whose metadata entry is absent (orphaned by failed uploads).
 
@@ -57,12 +90,16 @@ def _cleanup_orphaned_uploads(max_age_hours: int = 24) -> int:
     Returns:
         Number of orphaned files removed.
     """
-    upload_dir = _get_upload_dir()
-    metadata = _load_metadata()
-    # Build set of stored_filenames that have valid metadata entries
-    known_stored_names = {v.get("stored_filename") for v in metadata.values() if v.get("stored_filename")}
+    if isinstance(max_age_hours, bool) or not isinstance(max_age_hours, int) or max_age_hours < 0:
+        raise ValueError("max_age_hours must be a non-negative integer.")
 
-    cutoff_time = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+    try:
+        cutoff_time = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+    except OverflowError as exc:
+        raise ValueError("max_age_hours is outside the supported range.") from exc
+
+    upload_dir = _get_upload_dir()
+    known_stored_names = _load_cleanup_metadata(upload_dir)
     removed = 0
 
     for file_path in upload_dir.iterdir():
@@ -84,8 +121,17 @@ def _cleanup_orphaned_uploads(max_age_hours: int = 24) -> int:
             try:
                 file_path.unlink()
                 removed += 1
-            except OSError:
-                pass  # Best-effort: skip files that cannot be removed
+            except OSError as exc:
+                logger.warning(
+                    "Failed to remove orphaned upload file",
+                    extra={"filename": file_path.name, "error": str(exc)},
+                )
+
+    if removed > 0:
+        logger.info(
+            "Orphaned upload cleanup completed",
+            extra={"removed_count": removed, "max_age_hours": max_age_hours},
+        )
 
     return removed
 

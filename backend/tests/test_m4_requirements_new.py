@@ -623,11 +623,294 @@ def test_failure_evidence_conforms_to_m6_contracts():
     }
     assert dc["workflow_revision_id"] == "rev-m6-fields-001"
     assert {n["node_id"] for n in dc["nodes"]} == {"n1", "n2", "n3"}
-    assert dc["configuration_evidence"]["node_id"] == "n2"
+    # Task 1: When config_field is unknown, configuration_evidence must be None (never field_name=None).
+    assert dc["configuration_evidence"] is None
 
     # Must not expose raw secret values in error_message (M4-17)
     if fi.get("error_message"):
         assert "api_key" not in str(fi["error_message"]).lower()
+
+
+def test_diagnosis_context_configuration_evidence_null_and_trusted_cases():
+    """Task 1: Unknown config_field yields configuration_evidence=None; trusted non-empty
+    config_field yields a complete M6-conformant ConfigurationEvidence object."""
+    import json as _json
+    from app.database.session import SessionLocal
+    from app.models.workflow import WorkflowExecutionModel
+
+    db = SessionLocal()
+    try:
+        # 1. Unknown/empty config_field -> configuration_evidence must be None
+        exec_unknown = f"exec-cfg-none-{uuid.uuid4().hex[:8]}"
+        rec_none = WorkflowExecutionModel(
+            id=exec_unknown,
+            workflow_id="wf_cfg_test",
+            workflow_revision_id="rev-cfg-001",
+            owner_id="test-m4-new",
+            status="FAILED",
+            failed_node_id="n_llm",
+            error_message="raw error",
+            logs=[{"node_id": "n_llm", "node_type": "LLM", "status": "FAILED", "error_code": "CONFIG_ERROR", "config_field": None}],
+            metrics={"error_code": "CONFIG_ERROR"},
+            workflow_snapshot={
+                "id": "wf_cfg_test",
+                "nodes": [{"id": "n_llm", "type": "LLM", "config": {"model": "gemini-1.5-pro"}}],
+                "edges": [],
+            },
+        )
+        db.add(rec_none)
+
+        # 2. Known trusted config_field -> complete ConfigurationEvidence object
+        exec_known = f"exec-cfg-known-{uuid.uuid4().hex[:8]}"
+        rec_known = WorkflowExecutionModel(
+            id=exec_known,
+            workflow_id="wf_cfg_test",
+            workflow_revision_id="rev-cfg-001",
+            owner_id="test-m4-new",
+            status="FAILED",
+            failed_node_id="n_llm",
+            error_message="raw error",
+            logs=[{"node_id": "n_llm", "node_type": "LLM", "status": "FAILED", "error_code": "CONFIG_ERROR", "config_field": "systemPrompt"}],
+            metrics={"error_code": "CONFIG_ERROR"},
+            workflow_snapshot={
+                "id": "wf_cfg_test",
+                "nodes": [{"id": "n_llm", "type": "LLM", "config": {"model": "gemini-1.5-pro", "systemPrompt": "trusted prompt"}}],
+                "edges": [],
+            },
+        )
+        db.add(rec_known)
+
+        # 3. Non-empty field identity absent from the failed node's config is untrusted.
+        exec_untrusted = f"exec-cfg-untrusted-{uuid.uuid4().hex[:8]}"
+        rec_untrusted = WorkflowExecutionModel(
+            id=exec_untrusted,
+            workflow_id="wf_cfg_test",
+            workflow_revision_id="rev-cfg-001",
+            owner_id="test-m4-new",
+            status="FAILED",
+            failed_node_id="n_llm",
+            error_message="raw error",
+            logs=[{"node_id": "n_llm", "node_type": "LLM", "status": "FAILED", "error_code": "CONFIG_ERROR", "config_field": "unknownField"}],
+            metrics={"error_code": "CONFIG_ERROR"},
+            workflow_snapshot={
+                "id": "wf_cfg_test",
+                "nodes": [{"id": "n_llm", "type": "LLM", "config": {"model": "gemini-1.5-pro"}}],
+                "edges": [],
+            },
+        )
+        db.add(rec_untrusted)
+        db.commit()
+    finally:
+        db.close()
+
+    r_none = client.get(f"/api/v1/executions/{exec_unknown}/failure-evidence", headers=AUTH_HEADER)
+    assert r_none.status_code == 200
+    dc_none = r_none.json()["diagnosis_context"]
+    assert dc_none["configuration_evidence"] is None
+
+    r_known = client.get(f"/api/v1/executions/{exec_known}/failure-evidence", headers=AUTH_HEADER)
+    assert r_known.status_code == 200
+    dc_known = r_known.json()["diagnosis_context"]
+    ce = dc_known["configuration_evidence"]
+    assert dc_known["nodes"][0]["configuration"]["model"] == "gemini-1.5-pro"
+    assert ce == {
+        "node_id": "n_llm",
+        "field_name": "systemPrompt",
+        "has_trusted_replacement": False,
+    }
+    assert isinstance(ce["node_id"], str) and ce["node_id"]
+    assert isinstance(ce["field_name"], str) and ce["field_name"]
+    assert isinstance(ce["has_trusted_replacement"], bool)
+    assert '"field_name": null' not in _json.dumps(dc_none)
+
+    r_untrusted = client.get(
+        f"/api/v1/executions/{exec_untrusted}/failure-evidence",
+        headers=AUTH_HEADER,
+    )
+    assert r_untrusted.status_code == 200
+    assert r_untrusted.json()["diagnosis_context"]["configuration_evidence"] is None
+
+
+def test_failure_evidence_allowlisted_projection_blocks_synthetic_secrets():
+    """Task 2: Endpoint-level allowlist projection must never leak synthetic secrets from
+    document content, provider response, credentials, private inputs, provider errors, or exceptions."""
+    import json as _json
+    from app.database.session import SessionLocal
+    from app.models.workflow import WorkflowExecutionModel
+
+    synthetics = [
+        "SYNTH_DOC_CONTENT_9101",
+        "SYNTH_PROVIDER_RESP_9102",
+        "SYNTH_CREDENTIAL_KEY_9103",
+        "SYNTH_PRIVATE_INPUT_9104",
+        "SYNTH_PROVIDER_ERR_9105",
+        "SYNTH_EXCEPTION_MSG_9106",
+        "SYNTH_NODE_ID_9107",
+        "SYNTH_NODE_TYPE_9108",
+        "SYNTH_ERROR_CODE_9109",
+        "SYNTH_MODEL_SECRET_9110",
+        "SYNTH_EDGE_ID_9111",
+        "SYNTH_FAILED_NODE_ID_9112",
+        "SYNTH_INVALID_DURATION_9113",
+        "SYNTH_INVALID_STATUS_9114",
+    ]
+    exec_id = f"exec-leak-guard-{uuid.uuid4().hex[:8]}"
+    db = SessionLocal()
+    try:
+        rec = WorkflowExecutionModel(
+            id=exec_id,
+            workflow_id="wf_leak_guard",
+            workflow_revision_id="rev-leak-001",
+            owner_id="test-m4-new",
+            status="FAILED",
+            failed_node_id="n_llm",
+            error_message=f"Provider failed: {synthetics[4]} | {synthetics[5]}",
+            input_payload={"documentText": synthetics[0], "userSecret": synthetics[3]},
+            output_result={"rawProviderBody": synthetics[1]},
+            logs=[
+                {
+                    "node_id": "n_doc",
+                    "node_type": "Document Reader",
+                    "status": "SUCCESS",
+                    "duration_ms": synthetics[12],
+                    "edge_id": "e1",
+                    "message": f"Read doc: {synthetics[0]}",
+                    "output_summary": {"content": synthetics[0]},
+                },
+                {
+                    "node_id": "n_llm",
+                    "node_type": "LLM",
+                    "status": "FAILED",
+                    "error_code": synthetics[8],
+                    "duration_ms": 12.5,
+                    "edge_id": synthetics[10],
+                    "message": f"Raw provider: {synthetics[1]} {synthetics[4]}",
+                    "error_message": synthetics[5],
+                    "input_summary": {"prompt": synthetics[3]},
+                },
+                {
+                    "node_id": synthetics[6],
+                    "node_type": "LLM",
+                    "status": "FAILED",
+                    "error_code": "PROVIDER_FAILURE",
+                },
+                {
+                    "node_id": "n_llm",
+                    "node_type": synthetics[7],
+                    "status": "FAILED",
+                    "error_code": "PROVIDER_FAILURE",
+                },
+                {
+                    "node_id": "n_doc",
+                    "node_type": "Document Reader",
+                    "status": synthetics[13],
+                    "error_code": "PROVIDER_FAILURE",
+                },
+                {
+                    "node_id": "n_doc",
+                    "node_type": "Document Reader",
+                    "status": "SUCCESS",
+                    "duration_ms": -1,
+                },
+                {
+                    "node_id": "n_doc",
+                    "node_type": "Document Reader",
+                    "status": "SUCCESS",
+                    "duration_ms": float("inf"),
+                },
+            ],
+            metrics={"error_code": "PROVIDER_FAILURE"},
+            workflow_snapshot={
+                "id": "wf_leak_guard",
+                "nodes": [
+                    {"id": "n_doc", "type": "Document Reader", "config": {"chunkSize": 500, "filePath": f"/secret/{synthetics[0]}"}},
+                    {
+                        "id": "n_llm",
+                        "type": "LLM",
+                        "config": {
+                            "model": f"gemini-{synthetics[9]}",
+                            "temperature": 0.2,
+                            "maxOutputTokens": 2048,
+                            "apiKey": synthetics[2],
+                            "systemPrompt": f"Secret prompt {synthetics[3]}",
+                        },
+                    },
+                ],
+                "edges": [{"id": "e1", "source": "n_doc", "target": "n_llm"}],
+            },
+        )
+        db.add(rec)
+
+        invalid_failed_node_exec_id = f"exec-invalid-failed-node-{uuid.uuid4().hex[:8]}"
+        db.add(WorkflowExecutionModel(
+            id=invalid_failed_node_exec_id,
+            workflow_id="wf_leak_guard",
+            workflow_revision_id="rev-leak-001",
+            owner_id="test-m4-new",
+            status="FAILED",
+            failed_node_id=synthetics[11],
+            logs=[{
+                "node_id": "n_llm",
+                "node_type": "LLM",
+                "status": "FAILED",
+                "error_code": "PROVIDER_FAILURE",
+                "duration_ms": 12.5,
+            }],
+            metrics={"error_code": "PROVIDER_FAILURE"},
+            workflow_snapshot={
+                "id": "wf_leak_guard",
+                "nodes": [
+                    {"id": "n_doc", "type": "Document Reader", "config": {"chunkSize": 500}},
+                    {"id": "n_llm", "type": "LLM", "config": {"model": "gemini-1.5-pro"}},
+                ],
+                "edges": [{"id": "e1", "source": "n_doc", "target": "n_llm"}],
+            },
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    resp = client.get(f"/api/v1/executions/{exec_id}/failure-evidence", headers=AUTH_HEADER)
+    assert resp.status_code == 200
+    body = resp.json()
+
+    invalid_failed_node_resp = client.get(
+        f"/api/v1/executions/{invalid_failed_node_exec_id}/failure-evidence",
+        headers=AUTH_HEADER,
+    )
+    assert invalid_failed_node_resp.status_code == 200
+    invalid_failed_node_body = invalid_failed_node_resp.json()
+    assert invalid_failed_node_body["failure_information"]["failed_node_id"] is None
+    serialized = _json.dumps({
+        "valid_failed_node": body,
+        "invalid_failed_node": invalid_failed_node_body,
+    })
+
+    for marker in synthetics:
+        assert marker not in serialized, f"Synthetic secret marker '{marker}' leaked into failure-evidence response!"
+
+    # Legitimate allowlisted diagnostic fields remain available
+    fi = body["failure_information"]
+    assert fi["error_code"] == "PROVIDER_FAILURE"
+    assert fi["failed_node_id"] == "n_llm"
+    assert "n_llm" in fi["error_message"]
+    assert any(
+        "node=n_llm" in item
+        and "type=LLM" in item
+        and "status=FAILED" in item
+        and "duration_ms=12.5" in item
+        for item in fi["safe_diagnostic_evidence"]
+    )
+    assert any("edge_id=e1" in item for item in fi["safe_diagnostic_evidence"])
+    assert all(
+        "duration_ms=-1" not in item and "duration_ms=inf" not in item
+        for item in fi["safe_diagnostic_evidence"]
+    )
+
+    dc = body["diagnosis_context"]
+    llm_node = next(n for n in dc["nodes"] if n["node_id"] == "n_llm")
+    assert llm_node["configuration"] == {"temperature": 0.2, "maxOutputTokens": 2048}
+    assert dc["configuration_evidence"] is None
 
 
 # =============================================================================

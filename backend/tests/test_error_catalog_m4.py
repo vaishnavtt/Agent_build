@@ -166,11 +166,13 @@ async def test_unknown_error_safe_fallback():
         report = await execution_engine.execute(workflow, {})
     assert report.status.value == "FAILED"
     failed_log = next((l for l in report.node_logs if l.status.value == "FAILED"), None)
-    # Must use a stable code, never leak raw exception text as the code value
-    if failed_log and failed_log.error_code:
-        assert failed_log.error_code in [e.value for e in ExecutionErrorCode], (
-            f"M4-18: error_code must be a stable enum value, got '{failed_log.error_code}'"
-        )
+    assert failed_log is not None, "M4-18: unexpected exception must produce a failed node log"
+    assert failed_log.error_code == ExecutionErrorCode.UNKNOWN_ERROR.value, (
+        f"M4-18: untyped exception must map to UNKNOWN_ERROR, got '{failed_log.error_code}'"
+    )
+    assert report.error_code == ExecutionErrorCode.UNKNOWN_ERROR.value, (
+        f"M4-18: execution report must expose UNKNOWN_ERROR, got '{report.error_code}'"
+    )
 
 
 # 10. OUTPUT_FORMAT_ERROR — bad format config

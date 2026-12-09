@@ -77,6 +77,8 @@ class DocumentReaderNodeHandler(BaseNodeHandler):
                     node_id=node_id,
                 )
             if safe_path.suffix.lower() in (".txt", ".md", ".json", ".csv"):
+                # Intentional replacement decoding: malformed UTF-8 sequences emit
+                # U+FFFD rather than crashing extraction on mixed-encoding text files.
                 plain_text = raw_bytes.decode("utf-8", errors="replace")
             else:
                 pdf_bytes = raw_bytes
