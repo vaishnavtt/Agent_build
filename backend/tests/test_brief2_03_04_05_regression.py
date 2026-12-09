@@ -434,6 +434,11 @@ def test_no_external_effects_echo_emits_exact_input_to_output(service):
         assert plan.tasks[0].requirement_ids == ["REQ-01"]
         assert plan.tasks[1].requirement_ids == ["REQ-02"]
         assert [r.requirement_id for r in plan.requirements.requirement_records] == ["REQ-01", "REQ-02"]
+    explicit_excl_plan = service.analyze_requirements(prompts[0])
+    excl_constraints = [c for c in explicit_excl_plan.requirements.typed_constraints if c.constraint_type == "restriction"]
+    assert len(excl_constraints) == 1
+    assert excl_constraints[0].target_field == "excluded_capabilities"
+    assert set(excl_constraints[0].values) >= {"document_reader", "llm", "tools", "human_approval"}
 
 
 def test_clarification_and_contradictions_emit_no_executable_tasks(service):

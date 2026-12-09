@@ -10,9 +10,17 @@
       "method": "POST",
       "path": "/api/v1/agents/analyze",
       "request_body": {
-        "description": "Echo user input text verbatim to output."
+        "description": "Build an echo workflow for pasted text in raw_text format with no Document Reader, no LLM, no tools, no Human Approval, and no external effects."
       },
       "http_status": 200,
+      "response_headers": {
+        "date": "Wed, 09 Dec 2026 10:31:45 GMT",
+        "server": "uvicorn",
+        "content-length": "11780",
+        "content-type": "application/json",
+        "vary": "Origin",
+        "connection": "close"
+      },
       "saved_response_file": "corrected_ready_echo.json"
     },
     "test_b_contradictory": {
@@ -22,6 +30,14 @@
         "description": "Echo user text without LLM and also use LLM to summarize it."
       },
       "http_status": 200,
+      "response_headers": {
+        "date": "Wed, 09 Dec 2026 10:31:45 GMT",
+        "server": "uvicorn",
+        "content-length": "4442",
+        "content-type": "application/json",
+        "vary": "Origin",
+        "connection": "close"
+      },
       "saved_response_file": "contradictory_response.json"
     },
     "test_c_needs_clarification": {
@@ -31,6 +47,14 @@
         "description": "Make a bot"
       },
       "http_status": 200,
+      "response_headers": {
+        "date": "Wed, 09 Dec 2026 10:31:45 GMT",
+        "server": "uvicorn",
+        "content-length": "2381",
+        "content-type": "application/json",
+        "vary": "Origin",
+        "connection": "close"
+      },
       "saved_response_file": "needs_clarification_response.json"
     }
   }

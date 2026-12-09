@@ -970,6 +970,22 @@ def _heuristic_requirement_analysis(
             "required": True,
         })
 
+    if excluded_caps:
+        sorted_excluded = sorted(excluded_caps)
+        c_id = f"CON-{c_idx:02d}"
+        c_idx += 1
+        constraints.append(f"Explicitly excluded components/capabilities: {', '.join(sorted_excluded)}")
+        typed_constraints.append({
+            "constraint_id": c_id,
+            "constraint_type": "restriction",
+            "description": f"Explicitly prohibited components/capabilities: {', '.join(sorted_excluded)}",
+            "target_field": "excluded_capabilities",
+            "operator": "excludes_all",
+            "value": sorted_excluded,
+            "values": sorted_excluded,
+            "required": True,
+        })
+
     if is_weather and not thresholds:
         constraints.append("Ensure humidity is in range [0, 100]% and wind speed >= 0")
 
@@ -2299,7 +2315,10 @@ def validate_workflow_plan(
 
     # 7. Mandatory Human Approval Domination Across Output AND Protected External Operations
     constraints = requirements.get("constraints", []) if isinstance(requirements, dict) else []
-    constraints_positive = _strip_negated_clauses(" ".join(str(c) for c in constraints)).lower()
+    non_excl_constraints = [
+        str(c) for c in constraints if not str(c).lower().startswith(("explicitly excluded", "explicitly prohibited"))
+    ]
+    constraints_positive = _strip_negated_clauses(" ".join(non_excl_constraints)).lower()
     explicit_approval_required = (
         context.get("require_human_approval") is True
         or bool(requirements.get("requires_approval"))
@@ -2398,7 +2417,16 @@ def validate_workflow_plan(
                     actions.append(f"Include exact fields {req_fields} in LLM/Output node configuration.")
             elif ctype in ("numeric_threshold", "restriction") and tc.get("target_field") and tc.get("operator") and tc.get("value") is not None:
                 tf = tc["target_field"]
-                if tf != "contract_references":
+                if tf == "excluded_capabilities":
+                    excl_vals = set(tc.get("values") or (tc.get("value") if isinstance(tc.get("value"), list) else []))
+                    cap_to_comp = {"llm": "LLM", "document_reader": "Document Reader", "human_approval": "Human Approval", "tools": "Tool"}
+                    for cap_key, comp_label in cap_to_comp.items():
+                        if cap_key in excl_vals and any(str(tk.get("component", "")).strip() == comp_label for tk in tasks):
+                            errors.append(
+                                f"Explicitly excluded capability '{comp_label}' cannot be included in the workflow plan."
+                            )
+                            actions.append(f"Remove forbidden '{comp_label}' task(s) from the execution plan.")
+                elif tf != "contract_references":
                     has_matching_cond = any(
                         str({**(ct.get("component_config_hints") or {}), **(ct.get("config") or {})}.get("leftOperand", "")).lower() == str(tf).lower()
                         and {**(ct.get("component_config_hints") or {}), **(ct.get("config") or {})}.get("rightOperand") == tc["value"]
