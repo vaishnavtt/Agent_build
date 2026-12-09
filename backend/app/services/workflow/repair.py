@@ -163,7 +163,7 @@ def _config_to_dict(cfg: Any) -> Dict[str, Any]:
 
 def _validate_protected_workflow_metadata(base_wf: Any, updated_wf: Any) -> None:
     """Reject unauthorized modifications to protected workflow-level metadata and configuration."""
-    for attr in ("name", "description", "id", "is_active", "created_at", "updated_at"):
+    for attr in ("name", "description", "id", "is_active", "created_at", "updated_at", "requirements_baseline"):
         if getattr(updated_wf, attr, None) != getattr(base_wf, attr, None):
             raise ValueError(f"Protected workflow field '{attr}' cannot be modified by repair.")
 

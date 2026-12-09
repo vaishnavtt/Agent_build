@@ -12,6 +12,7 @@ Runs full programmatic verification on:
 """
 
 import json
+from tests.test_member2_official_preflight import published_body
 from fastapi.testclient import TestClient
 from app.main import app
 from app.schemas.workflow import WorkflowBase, WorkflowCreate
@@ -149,9 +150,11 @@ def verify_all():
     print(f"[GET /api/v1/workflows/components] -> Status: {r1.status_code} | Total: {r1.json()['total_components']}")
 
     # Endpoint 2: POST /api/v1/workflows/generate
-    r2 = client.post("/api/v1/workflows/generate", json=plan.model_dump())
-    assert r2.status_code == 201
-    print(f"[POST /api/v1/workflows/generate] -> Status: {r2.status_code} | Created: {r2.json()['name']}")
+    r2 = client.post("/api/v1/workflows/generate", content=published_body("ready_summary_json"),
+                     headers={"Content-Type": "application/json"})
+    assert r2.status_code == 503
+    assert r2.json()['detail']['code'] == 'BASELINE_VERIFICATION_UNAVAILABLE'
+    print(f"[POST /api/v1/workflows/generate] -> Status: {r2.status_code} | Verification unavailable")
 
     # Endpoint 3: POST /api/v1/workflows/validate
     r3 = client.post("/api/v1/workflows/validate", json={"workflow": wf.model_dump()})

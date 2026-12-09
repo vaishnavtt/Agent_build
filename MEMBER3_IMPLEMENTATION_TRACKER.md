@@ -14,3 +14,29 @@ The extracted official handoff was inspected. Team-leader architectural approval
 | BRIEF-3-04 — Controlled revision-safe repair | Published `128dfe7a91d84cf732bb6bb47ac40e13d9430107`; `repair.py:apply_repair`; `/modify` remains generic. | `test_repair_policy.py` verifies explicit policy, immutable base, exact edge restoration and denied tampering. `test_member6_repair_interoperability.py` runs the published M6 bridge with M5 and checks accepted and rejected snapshots. | M1/M5/M6 approve authenticated permits, same-ID replacement, revision-scoped verification, atomic promotion and rollback. Test an entire recovery transaction with stale and invalid candidates. |
 
 Regression commands and observed counts are in [the acceptance report](MEMBER3_INDEPENDENT_ACCEPTANCE_REPORT.md). Remaining shared decisions and owners are in [the dependency register](MEMBER3_EXTERNAL_DEPENDENCIES.md).
+
+## Current IC-05/06/07 update
+
+The team leader authorized implementation and publication subject to verification. The local public route now requires the official schema and raw readiness predicate. The explicit connection list is authoritative; dependencies, next steps and branch declarations must agree with it. Local standalone execution and fixture tests keep the internal legacy path. The public endpoint has no legacy bypass. The latest published branch has no binding yet.
+
+The official ready and clarification bodies produced 201 and 422 respectively against the local endpoint. The generator ran once and zero times respectively. Each request retained the same active fixture and workflow row count (1 → 1). Public end-to-end acceptance remains open for requirements metadata, shared frontend migration, runtime and persistence integration.
+
+## Approved baseline architecture and checkpoint decision
+
+The team leader approved the immutable-reference architecture (Option B) in the latest authorization. The proposed carrier is `requirements_baseline` with `baseline_id` and `baseline_digest`. Field placement and the trusted revision service boundary require Member 1 and Member 2 confirmation. See the interface handoff and external dependency register.
+
+Keep the readiness gate and explicit connection mapping local. In the latest checkpoint replay, the untouched ready plan returned HTTP 201 and the response discarded the baseline reference. A null digest and a malformed digest string also returned 201. The focused preflight and public endpoint suites passed 43 tests. That evidence establishes readiness and connection behavior and shows why the checkpoint fails the mandatory metadata condition. BRIEF-3-01 acceptance remains open.
+
+## Implemented local baseline carrier
+
+The local Member 3 implementation now requires a valid Member 2 baseline ID and digest before generation. It preserves the exact pair through generation and detached graph transformations. The failed checkpoint results above are historical. The corrected local behavior and test counts are in the acceptance report.
+
+Publication and BRIEF-3-01 acceptance remain open for authoritative baseline verification, atomic revision binding and frontend fallback migration. No source or dependency changes were made to Member 1 or Member 2.
+
+## Authoritative integration status
+
+Independent Member 3 carrier implementation is complete. The public ready request still generates an unsaved graph after structural checks, without an authorized baseline lookup. Publication remains blocked by the missing composed authority boundary. GitHub DNS prevented live branch discovery. The cached Member 1 and Member 2 revisions and the fresh verification evidence are recorded in the acceptance report.
+
+## Fail-closed checkpoint
+
+The local public generation routes now stop when the authorized baseline resolver is unavailable. The official ready 201 recorded above is historical. The current ready request returns 503 before generation, and malformed or non-ready official plans keep their 422 responses. Detached graph generation and carrier transformations remain available. The isolated checkpoint passed its full suite. The complete working tree still has two older prompt integration expectations for HTTP 201 in the excluded Member 2 test file. Keep this checkpoint local pending coordination and remote access.

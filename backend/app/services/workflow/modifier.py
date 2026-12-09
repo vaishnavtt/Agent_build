@@ -311,6 +311,9 @@ class WorkflowModifier:
         }
         Returns (new_workflow, workflow_diff).
         """
+        if {"requirements_baseline", "baseline_id", "baseline_digest"}.intersection(patch):
+            raise ValueError("A graph patch cannot change the requirements baseline.")
+
         orig_version = workflow.version
         current = copy.deepcopy(workflow)
         bump = patch.get("bump_version") or "patch"

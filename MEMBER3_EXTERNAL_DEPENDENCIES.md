@@ -13,3 +13,44 @@ Status: blocked by external dependency unless stated otherwise. Independent revi
 | **M6 / BRIEF-3-04:** GraphPermit-to-patch and recovery lifecycle | `24c45aaa08e966d6f5b94f22200d0dcc905a4d18`, `backend/app/services/repair/{graph_policy,planning,recovery_contracts,recovery_graph,structural}.py`. Trusted scope and permit plus immutable snapshot → authorized proposal and candidate evidence. | M6 snapshot reader and M5 adapter verified. Full coordinator needs LangGraph and production bindings. Same-ID handle replacement returned `Duplicate edge ID` on M3, whose generic modifier adds before removing. Agree exact permit projection, digest/provenance, candidate response and same-ID semantics. | Replay trusted missing-edge and same-ID recovery, reject stale/tampered permit, prove denied request does not mutate/persist base, then pass M5 evidence into atomic M1 lifecycle. No M6 code change planned in M3. |
 
 Integration order: recover owner-approved M2 artifacts and bind ingress; align M4 graph execution semantics; authorize frontend/M1 revision wiring and browser acceptance; bind M6 permit translation to M5 evidence and M1 atomic lifecycle; obtain independent sign-off before accepting the composed release.
+
+## Implementation authorization and remaining gates
+
+The team leader authorized M3 to implement the public guard, explicit mapping and safe legacy migration. This replaces the earlier wait for implementation authorization. Integrated owner acceptance remains open.
+
+- **M1/frontend owner:** frontend/src/context/WorkflowContext.tsx posts a stub with steps to /workflows/generate after the prompt endpoint fails. The local public guard returns 422 for that request. Replace the client fallback with the authorized producer DTO flow and adapt display of FastAPI detail objects. Test a failed generation without replacing the graph, and an authorized save/reload and revision restore.
+- **M1/M2:** approve a requirements carrier in the WorkflowCreate response and downstream canonical/React Flow/revision representation, or an authoritative baseline reference and lookup contract. Current workflow and persistence DTOs lack that interface. Verify input criteria/requirement IDs and digest are preserved by generate/export/import/modify/rollback/repair, and reject unauthorized baseline edits. This required acceptance check is not satisfied.
+- **M3/M4/M5:** the public preflight checks the actual catalogue names. The wire schema has no port payload types or conversion table. Approve and test a payload-type compatibility contract without changing existing runtime behavior by assumption.
+- **M2:** provide corrected echo and contradiction response bodies. Both official supplied bodies already exercise the local public endpoint; corrected producer behavior remains untested.
+
+## Baseline interface confirmations
+
+Option B has team-leader architectural approval. The proposed field locations are in the interface handoff. Resolve the following before Member 3 wires the carrier into the public route.
+
+- **Member 1**: Confirm the typed save/read/snapshot fields and the trusted service signature for resolving a verified principal and a claimed baseline ID/digest. Confirm revision-scoped lookup, required digest equality, atomic revision plus binding, and inheritance for save, restore and promotion. Relevant paths at `6165c83` are `backend/app/schemas/workflow.py`, `backend/app/models/workflow.py`, and `backend/app/services/workflow_service.py`. Acceptance must prove restart readback, foreign owner and stale digest denial, and zero partial writes on failed binding.
+- **Member 2**: Confirm the ID and digest formats, non-null pair for every official ready plan, and that every ready pair resolves to a stored original baseline. Confirm authorized availability and stable requirement and criterion IDs in testing and recovery projections, including explicit new-baseline creation. Relevant paths at `ee3038d0` are `backend/app/schemas/requirement_analysis.py`, `backend/app/services/baseline_service.py`, and `backend/app/api/v1/endpoints/agents.py`. Demonstrate untouched ready lookup and stale digest denial. Supply the corrected echo and contradictory-input captures separately.
+- **Frontend owner**: Migrate the unversioned steps fallback and round-trip the approved carrier in the editor. Acceptance must show a save/reload using the same authorized revision baseline and preserve the last valid graph after failure.
+- **Members 5 and 6**: Confirm consumption of trusted revision-scoped testing and recovery inputs from the actual baseline lookup. Verify stable IDs, original criteria, and denial when binding or authority is unavailable.
+
+The required baseline pair disappears in the current ready HTTP 201 response. Local malformed and null digest replays also returned 201. Separate readiness publication remains blocked under the stated condition. Preserve the local implementation and exclude the pre-existing untracked `backend/tests/test_member2_integration.py` from automatic publication.
+
+## After carrier implementation
+
+Local structural validation and round trips now pass. The remaining backend dependency is an authorized Member 1 resolver for the claimed baseline pair, plus atomic binding to the actual workflow revision. The published Member 1 DTO and revision service have no such resolved binding contract. The published Member 2 revision-scoped lookup accepts an optional expected digest and requires an existing workflow/revision binding. It cannot, on its own, authorize a detached generation request or atomically bind a Member 1 revision. Member 2 must confirm that every official ready response resolves to the authoritative baseline and supplies the stable verification records. The frontend's unversioned steps fallback still requires migration.
+
+Publish only after the relevant integration gates are satisfied or a separately scoped publication is authorized. The local carrier and tests establish preservation, not authority, and do not confer BRIEF-3-01 final acceptance.
+
+## Outstanding authoritative acceptance
+
+- **Member 1:** Publish the authorized service taking the verified principal and claimed baseline ID/full digest and returning the authorized immutable record or denying access. Wire it before Member 3 generation. Prove that unknown, wrong-digest and wrong-owner requests call no generator and write nothing. Compose the typed save/read DTO and atomic revision/binding transaction; exercise failure rollback, restart readback, ordinary inheritance, candidate promotion and target-revision restore.
+- **Member 2:** Provide authorized readback evidence for the untouched ready capture's existing stored baseline. Compare original text, structured requirement records and IDs, typed criteria and IDs, baseline ID and full digest byte-for-byte where string identity applies and field-for-field for structured values. The local digest reproduction verifies the capture's content identity, while the disposable fixture verifies only standalone service behavior.
+- **Members 5 and 6:** Using the real composed revision lookup, retrieve the original stored requirements in Member 5 and deny replacement/removal in Member 6 recovery. Standalone Member 2 projections do not count as composed acceptance.
+- **Member 1/frontend:** Replace the unversioned steps fallback as described in the interface handoff and demonstrate ready, clarification and planner-unavailable behavior without losing the last valid graph.
+
+Do not publish the current public checkpoint under the existing condition. Its ready 201 response carries the pair but has no authoritative authorization gate.
+
+## Fail-closed checkpoint publication scope
+
+The intended checkpoint contains the four Member 3 handoff documents; `backend/app/api/v1/endpoints/workflows.py`; `backend/app/schemas/workflow.py`; the six workflow service files `generator.py`, `member2_ingress.py`, `member2_execution_plan.schema.json`, `modifier.py`, `repair.py` and `versioning.py`; `backend/requirements.txt`; `backend/verify_member3.py`; and the three test files `test_workflow_engine.py`, `test_member2_public_generation.py` and `test_member3_baseline_carrier.py`. Exclude the untracked Member 2 integration file and shared frontend and persistence changes.
+
+Ready generation remains unavailable until Member 1's authorized resolver and Member 2's authoritative baseline can be composed. The isolated checkpoint passes, but the complete tree retains two conflicting team prompt tests and GitHub DNS blocks live publication verification. The Member 2 test owner should retain the planner coverage at its independent boundary and update the public route expectations in coordination with Members 2 and 4. The frontend owner should eliminate the unversioned stub and preserve the current canvas on denial. BRIEF-3-01 final acceptance remains open.

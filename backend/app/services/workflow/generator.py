@@ -17,6 +17,7 @@ from app.schemas.workflow import (
     WorkflowConfigurationSchema,
     WorkflowBase,
     WorkflowCreate,
+    WorkflowBaselineCarrier,
 )
 from app.services.workflow.components import component_library
 
@@ -76,12 +77,20 @@ class WorkflowGenerator:
     def __init__(self):
         self.library = component_library
 
-    def generate(self, plan: Union[ExecutionPlan, Any, Dict[str, Any]]) -> WorkflowCreate:
+    def generate(
+        self, plan: Union[ExecutionPlan, Any, Dict[str, Any]], *,
+        explicit_connections: Optional[List[Dict[str, Any]]] = None,
+    ) -> WorkflowCreate:
         """
         Convert a Member 2 ExecutionPlan or ArchitectExecutionPlan into an executable WorkflowCreate object.
         Supports both Member 2's published response format (tasks, execution_plan) and direct execution plans (steps).
         Validates against duplicate step identifiers, unresolved references, unsupported task types, and validates the output workflow.
         """
+        baseline = WorkflowBaselineCarrier.model_validate(
+            {"requirements_baseline": plan["requirements_baseline"]}
+            if explicit_connections is not None and isinstance(plan, dict) and "requirements_baseline" in plan
+            else {}
+        )
         parsed_plan = self._adapt_execution_plan(plan)
 
         # 0. Reject duplicate step/task identifiers
@@ -180,6 +189,14 @@ class WorkflowGenerator:
 
         step_to_node_id.update(explicit_references)
 
+        if explicit_connections is not None:
+            task_nodes = {step.task_id: node.id for step, node in zip(parsed_plan.steps, nodes)}
+            for connection in explicit_connections:
+                edges.append(WorkflowEdgeSchema(
+                    **{**connection, "source": task_nodes[connection["source"]],
+                       "target": task_nodes[connection["target"]]}
+                ))
+
         # 2. Second pass: Validate step references and generate directed edges/connections
         edge_counter = 1
         seen_edges = set()
@@ -206,7 +223,8 @@ class WorkflowGenerator:
         # Check if the plan contains task dependencies
         has_plan_dependencies = any(s.dependencies for s in parsed_plan.steps)
 
-        for idx, step in enumerate(parsed_plan.steps):
+        legacy_steps = parsed_plan.steps if explicit_connections is None else []
+        for idx, step in enumerate(legacy_steps):
             src_node = nodes[idx]
             src_node_id = src_node.id
             src_outputs = src_node.outputHandles
@@ -371,6 +389,7 @@ class WorkflowGenerator:
             nodes=nodes,
             edges=edges,
             tags=tags,
+            **baseline.model_dump(),
         )
 
         # 5. Validate generated workflow before returning it
@@ -404,6 +423,7 @@ class WorkflowGenerator:
                 "author": author,
                 "createdAt": now_iso,
                 "updatedAt": now_iso,
+                **workflow.model_dump(include={"requirements_baseline"}),
             },
             "configuration": workflow.configuration.model_dump(),
             "nodes": [n.model_dump() for n in workflow.nodes],
@@ -415,6 +435,8 @@ class WorkflowGenerator:
         Convert a canonical shared/workflow.schema.json dictionary back into
         WorkflowCreate for persistence and execution.
         """
+        if "requirements_baseline" in definition:
+            raise ValueError("Canonical workflow baseline must appear only in metadata.")
         metadata = definition.get("metadata", {})
         config_dict = definition.get("configuration", {})
         return WorkflowCreate(
@@ -422,6 +444,7 @@ class WorkflowGenerator:
             description=metadata.get("description"),
             version=metadata.get("version", "1.0.0"),
             tags=metadata.get("tags", []),
+            **{key: metadata[key] for key in ("requirements_baseline",) if key in metadata},
             configuration=WorkflowConfigurationSchema(**config_dict),
             nodes=[WorkflowNodeSchema(**n) for n in definition.get("nodes", [])],
             edges=[WorkflowEdgeSchema(**e) for e in definition.get("edges", [])],
@@ -438,6 +461,9 @@ class WorkflowGenerator:
             metadata = workflow.get("metadata")
             if not isinstance(metadata, dict):
                 metadata = workflow
+            baseline = WorkflowBaselineCarrier.model_validate(metadata)
+            if metadata is not workflow and "requirements_baseline" in workflow:
+                raise ValueError("Canonical workflow baseline must appear only in metadata.")
             wf_name = metadata.get("name", "Workflow")
             wf_description = metadata.get("description")
             wf_version = metadata.get("version", "1.0.0")
@@ -453,6 +479,7 @@ class WorkflowGenerator:
         else:
             wf_nodes = [n.model_dump() for n in workflow.nodes]
             wf_edges = [e.model_dump() for e in workflow.edges]
+            baseline = workflow
             wf_name = workflow.name
             wf_description = workflow.description
             wf_version = workflow.version
@@ -498,6 +525,7 @@ class WorkflowGenerator:
             "version": wf_version,
             "tags": wf_tags,
             "configuration": wf_config,
+            **baseline.model_dump(include={"requirements_baseline"}),
             "nodes": rf_nodes,
             "edges": rf_edges,
         }
@@ -575,6 +603,7 @@ class WorkflowGenerator:
             nodes=nodes,
             edges=edges,
             tags=wf_tags,
+            **{key: payload[key] for key in ("requirements_baseline",) if key in payload},
         )
 
         from app.services.workflow.validator import workflow_validator

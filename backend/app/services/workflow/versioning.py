@@ -207,6 +207,11 @@ def compare_workflows(
 
     # Metadata changes
     metadata_changes: Dict[str, Dict[str, Any]] = {}
+    if v1.requirements_baseline != v2.requirements_baseline:
+        metadata_changes["requirements_baseline"] = {
+            "before": v1.requirements_baseline.model_dump() if v1.requirements_baseline else None,
+            "after": v2.requirements_baseline.model_dump() if v2.requirements_baseline else None,
+        }
     if v1.name != v2.name:
         metadata_changes["name"] = {"before": v1.name, "after": v2.name}
     if v1.description != v2.description:

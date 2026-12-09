@@ -6,9 +6,10 @@ validation, version comparison, and targeted workflow modification.
 
 from typing import List, Dict, Any, Optional, Literal
 from fastapi import APIRouter, HTTPException, Depends, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from app.schemas.workflow import WorkflowBase, WorkflowCreate, WorkflowConfigurationSchema
+from app.schemas.workflow import WorkflowBase, WorkflowBaselineCarrier, WorkflowCreate, WorkflowConfigurationSchema
+from app.services.workflow.member2_ingress import official_schema_errors, prepare_official_plan
 try:
     from app.services.ai import agent_architect, ArchitectExecutionPlan
     HAS_MEMBER_2 = True
@@ -102,7 +103,16 @@ class WorkflowRollbackResponse(BaseModel):
     diff: WorkflowDiff
 
 
-class ReactFlowPayload(BaseModel):
+class ReactFlowExportRequest(WorkflowBase):
+    @model_validator(mode="before")
+    @classmethod
+    def read_canonical_graph(cls, data):
+        if isinstance(data, dict) and isinstance(data.get("metadata"), dict):
+            return workflow_generator.from_workflow_definition(data).model_dump()
+        return data
+
+
+class ReactFlowPayload(WorkflowBaselineCarrier):
     name: Optional[str] = "Visual Studio Workflow"
     description: Optional[str] = None
     version: Optional[str] = "1.0.0"
@@ -145,6 +155,14 @@ def get_component_catalog():
     )
 
 
+def _require_authoritative_baseline_verification() -> None:
+    # This deployment has no authorized resolver. A syntactically valid pair grants no authority.
+    raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail={
+        "code": "BASELINE_VERIFICATION_UNAVAILABLE",
+        "message": "Authoritative requirements baseline verification is unavailable.",
+    })
+
+
 @router.post(
     "/generate",
     response_model=WorkflowCreate,
@@ -152,19 +170,41 @@ def get_component_catalog():
     summary="Generate executable workflow from Member 2 AI Execution Plan",
 )
 def generate_workflow(plan: Dict[str, Any]):
-    """
-    Transforms Member 2's structured AI execution plan into an executable
-    workflow JSON conforming to shared/workflow.schema.json.
-    Supports both Member 3 ExecutionPlan and Member 2 ArchitectExecutionPlan structures.
-    """
+    """Generate an unsaved workflow from a ready Member 2 plan."""
+    errors = official_schema_errors(plan)
+    if errors:
+        raise HTTPException(status_code=422, detail={
+            "code": "INVALID_EXECUTION_PLAN_SCHEMA",
+            "message": "Submit a valid Member 2 execution plan.",
+            "errors": errors,
+        })
     try:
-        workflow = workflow_generator.generate(plan)
-        return workflow
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Failed to generate workflow: {str(e)}",
-        )
+        prepared, connections = prepare_official_plan(plan)
+    except ValueError:
+        expected = {"schema_version": "1.1.0", "contract_version": "1.1.0",
+                    "status": "ready", "plan_state": "ready", "is_valid": True}
+        mismatches = [
+            {"loc": ["body", field], "type": "readiness_mismatch"}
+            for field, value in expected.items()
+            if (plan[field] is not True if field == "is_valid" else plan[field] != value)
+        ]
+        raise HTTPException(status_code=422, detail={
+            "code": "EXECUTION_PLAN_NOT_READY" if mismatches else "INVALID_EXECUTABLE_PLAN",
+            "message": ("The Member 2 plan is not ready for generation." if mismatches
+                        else "The plan contains an invalid baseline reference or invalid tasks or connections."),
+            "errors": mismatches,
+            "clarification_count": len(plan["clarification_questions"]),
+            "validation_error_count": len(plan.get("validation_errors", [])),
+        }) from None
+
+    _require_authoritative_baseline_verification()
+    try:
+        return workflow_generator.generate(prepared, explicit_connections=connections)
+    except ValueError:
+        raise HTTPException(status_code=422, detail={
+            "code": "INVALID_GENERATED_WORKFLOW",
+            "message": "The generated workflow failed structural validation.",
+        }) from None
 
 
 @router.post(
@@ -174,34 +214,13 @@ def generate_workflow(plan: Dict[str, Any]):
     summary="Complete end-to-end pipeline: Natural language prompt -> Member 2 Architect -> Member 3 Generator -> Validated Workflow",
 )
 def generate_from_prompt(req: GenerateFromPromptRequest):
-    """
-    End-to-end generation endpoint:
-    1. Member 2 Agent Architect analyzes natural language prompt and produces an ArchitectExecutionPlan.
-    2. Member 3 Workflow Generator converts plan into React Flow compatible Workflow JSON.
-    3. Member 3 Workflow Validator verifies topology, connections, handles, and configs.
-    """
+    """Keep prompt generation unavailable until it can supply an authorized official plan."""
     if not HAS_MEMBER_2 or agent_architect is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Member 2 (AI Requirement Analysis & Agent Architect) is unavailable in this environment. Please supply a structured execution plan directly to /api/v1/workflows/generate.",
+            detail="Member 2 (AI Requirement Analysis & Agent Architect) is unavailable in this environment.",
         )
-    try:
-        plan = agent_architect.analyze_requirement(req.prompt)
-        workflow = workflow_generator.generate(plan)
-        validation = workflow_validator.validate(workflow)
-        plan_dict = plan.model_dump() if hasattr(plan, "model_dump") else (plan if isinstance(plan, dict) else dict(plan))
-        if "plan_id" not in plan_dict and isinstance(plan_dict.get("execution_plan"), dict):
-            plan_dict["plan_id"] = plan_dict["execution_plan"].get("plan_id")
-        return GenerateFromPromptResponse(
-            workflow=workflow,
-            execution_plan=plan_dict,
-            validation=validation,
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Failed to process natural language prompt: {str(e)}",
-        )
+    _require_authoritative_baseline_verification()
 
 
 @router.post(
@@ -280,7 +299,7 @@ def rollback_workflow(req: WorkflowRollbackRequest):
     "/to-react-flow",
     summary="Transform canonical Workflow JSON into React Flow nodes and edges",
 )
-def export_to_react_flow(workflow: WorkflowBase):
+def export_to_react_flow(workflow: ReactFlowExportRequest):
     """Converts a canonical workflow into @xyflow/react canvas graph structures."""
     return workflow_generator.to_react_flow(workflow)
 

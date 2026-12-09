@@ -306,9 +306,9 @@ def test_6_unsupported_node_types():
     response_gen = client.post("/api/v1/workflows/generate", json=gen_payload)
     # 3 & 4. Verify system rejects with controlled validation error (HTTP 422, not HTTP 500)
     assert response_gen.status_code == 422
-    err_detail = response_gen.json().get("detail", "")
-    assert "Unsupported task/component type 'Quantum AI Engine'" in err_detail
-    assert "Supported types are" in err_detail
+    assert response_gen.json()["detail"]["code"] == "INVALID_EXECUTION_PLAN_SCHEMA"
+    with pytest.raises(ValueError, match="Unsupported task/component type .*Quantum AI Engine.*Supported types are"):
+        workflow_generator.generate(gen_payload)
 
     # 5. Verify direct WorkflowBase schema instance also validates cleanly without test setup crashes
     invalid_wf_model = WorkflowBase(
@@ -776,12 +776,9 @@ def test_api_component_catalog():
     assert "Human Approval" in types
 
 
-def test_api_workflow_generation(sample_valid_plan):
-    """Verify POST /api/v1/workflows/generate builds valid workflow JSON."""
-    payload = sample_valid_plan.model_dump()
-    response = client.post("/api/v1/workflows/generate", json=payload)
-    assert response.status_code == 201
-    wf_data = response.json()
+def test_legacy_fixture_workflow_generation(sample_valid_plan):
+    """Keep the six-node legacy fixture on the internal generator path."""
+    wf_data = workflow_generator.generate(sample_valid_plan.model_dump()).model_dump()
     assert wf_data["name"] == "Financial Analysis Pipeline"
     assert len(wf_data["nodes"]) == 6
 
@@ -1325,10 +1322,17 @@ def test_collect_metrics_round_trip_true_and_false():
     assert wf_false_dict.configuration.timeoutSeconds == 90
     assert wf_false_dict.configuration.maxRetries == 3
 
-    # Test through public REST API generation endpoint
-    resp_false = client.post("/api/v1/workflows/generate", json=plan_false_dict)
-    assert resp_false.status_code == 201
-    assert resp_false.json()["configuration"]["collectMetrics"] is False
+    # Use a real producer envelope with a synthetic workflow configuration edit.
+    from json import loads
+    from app.services.workflow.member2_ingress import prepare_official_plan
+    from tests.test_member2_official_preflight import published_body
+
+    published_plan = loads(published_body("ready_summary_json"))
+    prepared, connections = prepare_official_plan({
+        **published_plan, "configuration": plan_false_dict["configuration"],
+    })
+    official_graph = workflow_generator.generate(prepared, explicit_connections=connections)
+    assert official_graph.configuration.collectMetrics is False
 
     # 3. Test explicit collectMetrics=True
     plan_true = {
@@ -1343,9 +1347,11 @@ def test_collect_metrics_round_trip_true_and_false():
     assert wf_true.configuration.collectMetrics is True
     assert wf_true.configuration.timeoutSeconds == 240
 
-    resp_true = client.post("/api/v1/workflows/generate", json=plan_true)
-    assert resp_true.status_code == 201
-    assert resp_true.json()["configuration"]["collectMetrics"] is True
+    prepared, connections = prepare_official_plan({
+        **published_plan, "configuration": plan_true["configuration"],
+    })
+    official_graph = workflow_generator.generate(prepared, explicit_connections=connections)
+    assert official_graph.configuration.collectMetrics is True
 
 
 def test_invalid_node_configurations_rejected():
@@ -1509,7 +1515,9 @@ def test_invalid_condition_operators_rejected():
     }
     resp = client.post("/api/v1/workflows/generate", json=payload)
     assert resp.status_code == 422
-    assert "Unsupported condition operator" in resp.json()["detail"]
+    assert resp.json()["detail"]["code"] == "INVALID_EXECUTION_PLAN_SCHEMA"
+    with pytest.raises(ValueError, match="Unsupported condition operator"):
+        workflow_generator.generate(payload)
 
 
 def test_invalid_approval_configurations_rejected():
