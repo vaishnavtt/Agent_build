@@ -4,6 +4,12 @@ export interface RepairScope {
   execution_run_id: string;
 }
 
+export function isRepairScope(scope: RepairScope | null | undefined): scope is RepairScope {
+  return scope != null && [scope.workflow_id, scope.workflow_revision_id, scope.execution_run_id].every(
+    value => typeof value === 'string' && value.length > 0 && value.length <= 128 && value.trim() === value,
+  );
+}
+
 type VerificationStatus = 'not_run' | 'passed' | 'failed';
 type TestResult = { test_id: string; status: VerificationStatus };
 
@@ -65,9 +71,11 @@ export async function getRepairReadiness(signal?: AbortSignal): Promise<RepairRe
   return body;
 }
 
-export async function requestRepair(action: 'diagnose' | 'recover', scope: RepairScope): Promise<RepairOutcome> {
+export async function requestRepair(action: 'diagnose' | 'recover', scope: RepairScope, signal?: AbortSignal): Promise<RepairOutcome> {
+  if (!isRepairScope(scope)) throw new Error('A complete recorded failure identity is required.');
   const response = await fetch(`/api/v1/repair/${action}`, {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       workflow_id: scope.workflow_id,
@@ -79,6 +87,14 @@ export async function requestRepair(action: 'diagnose' | 'recover', scope: Repai
   if (typeof body?.status !== 'string' || typeof body.explanation !== 'string'
     || (body.attempts !== undefined && !Array.isArray(body.attempts))) {
     throw new Error('Invalid repair response.');
+  }
+  if (!response.ok) {
+    const errorStatuses = new Set([
+      'dependencies_unavailable', 'forbidden', 'invalid_request', 'failure_not_found',
+      'invalid_context', 'revision_conflict', 'duplicate_request', 'attempt_limit_reached', 'graph_error',
+    ]);
+    if (!errorStatuses.has(body.status)) throw new Error('Invalid repair error response.');
+    return { status: body.status, explanation: body.explanation };
   }
   return body;
 }
@@ -93,9 +109,11 @@ export function hasVerifiedCandidate(attempt: RepairAttempt | undefined): boolea
   const evidence = attempt?.verification;
   return !!evidence && attempt.status === 'verified' && attempt.verification_status === 'passed'
     && !!attempt.candidate?.revision_id && attempt.candidate.revision_id === evidence.candidate_revision_id
-    && !!evidence.execution?.run_id && evidence.structural_validation === 'passed' && evidence.execution?.status === 'passed'
+    && typeof evidence.execution?.run_id === 'string' && !!evidence.execution.run_id
+    && evidence.structural_validation === 'passed' && evidence.execution?.status === 'passed'
     && allTestsPassed(evidence.required_failed_test_ids, evidence.failed_test_reruns)
-    && allTestsPassed(evidence.required_regression_test_ids, evidence.regression_test_reruns);
+    && allTestsPassed(evidence.required_regression_test_ids, evidence.regression_test_reruns)
+    && !evidence.required_failed_test_ids.some(id => evidence.required_regression_test_ids.includes(id));
 }
 
 const titles: Record<string, string> = {

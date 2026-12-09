@@ -17,6 +17,8 @@ const fixturePort = await new Promise((resolve, reject) => {
 });
 assert(Number.isInteger(fixturePort) && fixturePort > 0);
 let reads = 0;
+const recovered = [];
+const diagnosed = [];
 const plugin = {
   name: 'fixture-history', configureServer(server) {
     server.middlewares.use(async (req, res, next) => {
@@ -25,6 +27,26 @@ const plugin = {
         res.setHeader('Set-Cookie', 'fixture_session=reader; HttpOnly; SameSite=Strict; Path=/');
         res.setHeader('Content-Type', 'text/html');
         return res.end(await server.transformIndexHtml('/fixture', '<div id="root"></div><script type="module" src="/@id/virtual:history-test"></script>'));
+      }
+      if (url.pathname === '/api/v1/repair/readiness') {
+        res.setHeader('Content-Type', 'application/json');
+        return res.end(JSON.stringify({ diagnosis_available: true, recovery_available: true, blockers: [], dependencies: {} }));
+      }
+      if (url.pathname === '/api/v1/repair/diagnose') {
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        diagnosed.push(JSON.parse(body));
+        await delay(450);
+        res.setHeader('Content-Type', 'application/json');
+        return res.end(JSON.stringify({ status: 'human_review', explanation: 'Delayed diagnosis for prior selection' }));
+      }
+      if (url.pathname === '/api/v1/repair/recover') {
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        recovered.push(JSON.parse(body));
+        await delay(450);
+        res.setHeader('Content-Type', 'application/json');
+        return res.end(JSON.stringify({ status: 'human_review', explanation: 'Delayed recovery for prior selection' }));
       }
       if (url.pathname !== '/api/v1/repair/history') return next();
       reads++;
@@ -40,9 +62,12 @@ const plugin = {
     if (id === 'virtual:history-test') return `
       import React from 'react';
       import {createRoot} from 'react-dom/client';
-      import {RepairHistory} from '/src/components/activity/RepairHistory.tsx';
+      import {RepairPanel} from '/src/components/activity/RepairPanel.tsx';
       const root=createRoot(document.querySelector('#root'));
-      window.selectRun=id=>root.render(React.createElement(RepairHistory,{scope:{workflow_id:id,workflow_revision_id:'demo-original',execution_run_id:'demo-run'}}));
+      window.selectRun=(id, active=id, run='demo-run')=>root.render(React.createElement(RepairPanel,{
+        failedExecution:{workflow_id:id,workflow_revision_id:'demo-original',execution_run_id:run},
+        activeRevision:{workflow_id:active,workflow_revision_id:'demo-original'},
+      }));
       window.selectRun('first');`;
   },
 };
@@ -84,13 +109,37 @@ try {
   await until(async()=>reads>before && await visible('recovery-first'),'server reload');
   await evaluate("window.selectRun('slow')");
   await until(()=>visible('Workflow slow'),'slow scope');
+  await until(()=>visible('Diagnose failure'),'diagnosis form');
+  assert.equal(await evaluate("document.querySelector('input').value"), 'slow');
+  assert.equal(await evaluate("document.querySelector('input').readOnly"), true);
+  await evaluate("[...document.querySelectorAll('button')].find(b=>b.textContent==='Diagnose failure').click()");
+  await until(()=>diagnosed.length===1,'request sent');
+  assert.deepEqual(diagnosed[0], {workflow_id:'slow', workflow_revision_id:'demo-original', execution_run_id:'demo-run'});
   await evaluate("window.selectRun('rollback')");
   await until(()=>visible('Rollback confirmed'),'rollback history');
   await delay(650);
   assert(await visible('Regression regression-shape · failed'));
   assert.equal(await visible('recovery-slow'),false);
+  assert.equal(await visible('Delayed diagnosis for prior selection'),false);
   assert.equal(await visible('Promotion confirmed'),false);
-  console.log('Chrome fixture passed: verified promotion, backend reload, scope switch, stale response, regression failure and rollback.');
+  await evaluate("window.selectRun('first')");
+  await until(()=>visible('Promotion confirmed'),'original workflow history');
+  await until(()=>visible('Plan and recover'),'recovery form');
+  await evaluate("[...document.querySelectorAll('button')].find(b=>b.textContent==='Plan and recover').click()");
+  await until(()=>recovered.length===1,'recovery request sent');
+  assert.deepEqual(recovered[0], {workflow_id:'first', workflow_revision_id:'demo-original', execution_run_id:'demo-run'});
+  await evaluate("window.selectRun('first', 'rollback')");
+  await until(()=>visible('Select an authorized failed run'),'mismatched selection state');
+  await delay(650);
+  assert.equal(await visible('Delayed recovery for prior selection'),false);
+  assert.equal(await visible('Plan and recover'),false);
+  assert.equal(await visible('Promotion confirmed'),false);
+  await evaluate("window.selectRun('rollback', 'rollback', '')");
+  assert.equal(await visible('Plan and recover'),false);
+  assert.equal(recovered.length,1);
+  await evaluate("window.selectRun('first')");
+  await until(()=>visible('Promotion confirmed'),'correctly scoped original history after switching back');
+  console.log('Chrome fixture passed: scoped diagnosis, recovery, history, stale responses, missing identity, and confirmed outcomes.');
 } finally {
   ws?.close(); chrome?.kill(); fixture.kill(); await server.close();
 }

@@ -55,3 +55,15 @@ test('network failures and malformed responses are rejected', async t => {
   mock.mock.mockImplementation(async () => ({ ok: true, json: async () => ({}) }));
   await assert.rejects(requestRepair('diagnose', scope), /Invalid repair response/);
 });
+
+test('incomplete identifiers cannot make a request and HTTP errors cannot report promotion', async t => {
+  const scope = { workflow_id: 'workflow', workflow_revision_id: 'revision', execution_run_id: 'run' };
+  const mock = t.mock.method(globalThis, 'fetch', async () => ({
+    ok: false, status: 503,
+    json: async () => ({ status: 'promoted', promotion: 'confirmed', explanation: 'Unexpected', attempts: [passed] }),
+  }));
+  await assert.rejects(requestRepair('recover', { ...scope, execution_run_id: '' }), /complete recorded failure/);
+  assert.equal(mock.mock.callCount(), 0);
+  await assert.rejects(requestRepair('recover', scope), /Invalid repair error response/);
+  assert.equal(mock.mock.callCount(), 1);
+});

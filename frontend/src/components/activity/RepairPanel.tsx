@@ -3,7 +3,7 @@ import { RepairHistory } from './RepairHistory';
 import { Wrench } from 'lucide-react';
 import { ElevatedButton } from '../common/ElevatedButton';
 import {
-  getRepairReadiness, hasVerifiedCandidate, outcomeTitle, requestRepair,
+  getRepairReadiness, hasVerifiedCandidate, isRepairScope, outcomeTitle, requestRepair,
   type RepairOutcome, type RepairReadiness, type RepairScope,
 } from './repairApi';
 
@@ -12,51 +12,83 @@ const fields = {
   workflow_revision_id: 'Workflow revision ID',
   execution_run_id: 'Execution run ID',
 } as const;
-const initialScope = { workflow_id: '', workflow_revision_id: '', execution_run_id: '' };
 const readable = (label: string) => label.replaceAll('_', ' ');
 
-export function RepairPanel({ failedExecution }: { failedExecution?: RepairScope } = {}) {
-  const [scope, setScope] = useState<RepairScope>(initialScope);
+type ActiveRevision = Pick<RepairScope, 'workflow_id' | 'workflow_revision_id'>;
+
+export function RepairPanel({ failedExecution, activeRevision }: {
+  failedExecution?: RepairScope;
+  activeRevision?: ActiveRevision | null;
+} = {}) {
+  const scope = isRepairScope(failedExecution)
+    && failedExecution.workflow_id === activeRevision?.workflow_id
+    && failedExecution.workflow_revision_id === activeRevision.workflow_revision_id
+    ? failedExecution : undefined;
+  const key = scope ? JSON.stringify([scope.workflow_id, scope.workflow_revision_id, scope.execution_run_id]) : 'unselected';
+  return <ScopedRepairPanel key={key} scope={scope} />;
+}
+
+function ScopedRepairPanel({ scope }: { scope?: RepairScope }) {
+  const activeRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => activeRequest.current?.abort(), []);
   const [ready, setReady] = useState<RepairReadiness | null>(null);
   const [outcome, setOutcome] = useState<RepairOutcome | null>(null);
   const [error, setError] = useState('');
   const [pending, setPending] = useState<'diagnose' | 'recover' | null>(null);
   const busy = useRef(false);
-  const scopeComplete = Object.values(scope).every(value => value.trim());
 
+  const readinessRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => readinessRequest.current?.abort(), []);
   useEffect(() => {
     const controller = new AbortController();
-    getRepairReadiness(controller.signal).then(setReady).catch(() => {
+    readinessRequest.current = controller;
+    getRepairReadiness(controller.signal).then(result => {
+      if (!controller.signal.aborted) setReady(result);
+    }).catch(() => {
       if (!controller.signal.aborted) setError('Could not reach the repair service. Try refreshing readiness.');
     });
     return () => controller.abort();
   }, []);
 
   async function refresh() {
+    readinessRequest.current?.abort();
+    const controller = new AbortController();
+    readinessRequest.current = controller;
+    setReady(null);
     setError('');
     try {
-      setReady(await getRepairReadiness());
+      const result = await getRepairReadiness(controller.signal);
+      if (!controller.signal.aborted) setReady(result);
     } catch {
-      setReady(null);
-      setError('Could not reach the repair service.');
+      if (!controller.signal.aborted) {
+        setReady(null);
+        setError('Could not reach the repair service.');
+      }
     }
   }
 
   async function submit(action: 'diagnose' | 'recover') {
-    if (busy.current || !scopeComplete) return;
+    if (busy.current || !scope || !ready?.diagnosis_available ||
+      (action === 'recover' && !ready.recovery_available)) return;
+    const controller = new AbortController();
+    activeRequest.current = controller;
     busy.current = true;
     setPending(action);
     setError('');
     setOutcome(null);
     try {
-      const result = await requestRepair(action, scope);
+      const result = await requestRepair(action, scope, controller.signal);
+      if (controller.signal.aborted) return;
       setOutcome(result);
       if (result.readiness) setReady(result.readiness);
+      if (result.status === 'dependencies_unavailable') {
+        setReady(previous => previous && { ...previous, diagnosis_available: false, recovery_available: false });
+      }
     } catch {
-      setError('The repair request could not be completed. Check the backend connection and try again.');
+      if (!controller.signal.aborted) setError('The repair request could not be completed. Check the backend connection and try again.');
     } finally {
       busy.current = false;
-      setPending(null);
+      if (!controller.signal.aborted) setPending(null);
     }
   }
 
@@ -83,28 +115,27 @@ export function RepairPanel({ failedExecution }: { failedExecution?: RepairScope
         ) : !error && <p>Checking repair readiness…</p>}
       </div>
 
-      <RepairHistory scope={failedExecution} />
+      <RepairHistory scope={scope} />
 
-      {ready?.diagnosis_available && (
+      {!scope && <p className="text-xs text-[#555555]">Select an authorized failed run for the active workflow revision.</p>}
+      {scope && ready?.diagnosis_available && (
         <form className="space-y-3" onSubmit={event => { event.preventDefault(); void submit('diagnose'); }}>
-          <p className="text-xs text-[#555555]">Enter the backend identifiers for a recorded failure.</p>
+          <p className="text-xs text-[#555555]">Selected failed execution</p>
           <div className="grid gap-3 sm:grid-cols-3">
             {(Object.keys(fields) as (keyof RepairScope)[]).map(key => (
               <label key={key} className="block text-xs font-semibold text-[#111111]">
                 {fields[key]}
-                <input value={scope[key]} disabled={!!pending} required maxLength={128}
-                  onChange={event => { setOutcome(null); setScope(previous => ({ ...previous, [key]: event.target.value })); }}
-                  className="mt-1 w-full rounded-lg border border-[#EAE8E5] bg-white p-2 font-normal"
+                <input value={scope[key]} readOnly className="mt-1 w-full rounded-lg border border-[#EAE8E5] bg-white p-2 font-normal"
                 />
               </label>
             ))}
           </div>
           <div className="flex flex-wrap gap-2">
-            <ElevatedButton type="submit" variant="secondary" size="sm" disabled={!!pending || !scopeComplete}>
+            <ElevatedButton type="submit" variant="secondary" size="sm" disabled={!!pending}>
               Diagnose failure
             </ElevatedButton>
             <ElevatedButton type="button" variant="primary" size="sm"
-              disabled={!!pending || !scopeComplete || !ready.recovery_available} onClick={() => void submit('recover')}>
+              disabled={!!pending || !ready.recovery_available} onClick={() => void submit('recover')}>
               Plan and recover
             </ElevatedButton>
           </div>
