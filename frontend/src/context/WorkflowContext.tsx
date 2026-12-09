@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react';
+import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import {
   Node,
   Edge,
@@ -34,8 +34,8 @@ import {
   SAMPLE_TEMPLATES,
   MOCK_TEST_CASES,
   MOCK_EXECUTION_HISTORY,
-  RECENT_AGENTS,
 } from '../data/mockData';
+import { isSimulatedRecord, resolveHistoryForLiveMode } from '../utils/executionHistoryMode';
 
 export interface ToastMessage {
   id: string;
@@ -88,8 +88,6 @@ interface WorkflowContextType {
   redo: () => void;
   resetWorkflow: () => void;
   saveWorkflow: () => void;
-  savedAgents: AgentSummary[];
-  fetchSavedWorkflows: () => Promise<void>;
   loadTemplate: (template: AgentTemplate) => void;
   loadAgent: (agent: AgentSummary) => void;
   generateAgentFromPrompt: (prompt: string) => Promise<void>;
@@ -106,8 +104,13 @@ interface WorkflowContextType {
   isValidating: boolean;
   executionHistory: ExecutionRecord[];
   currentExecution: ExecutionRecord | null;
+  executionError: string | null;
+  refreshExecutionHistory: () => Promise<void>;
+  reloadCurrentExecution: () => Promise<void>;
   runAgentExecution: () => Promise<void>;
   isExecuting: boolean;
+  approveCurrentExecution?: (comment?: string) => Promise<void>;
+  rejectCurrentExecution?: (comment?: string) => Promise<void>;
   repairState: AutoRepairState;
   repairReport: RepairReport | null;
   triggerFailureScenario: () => void;
@@ -123,6 +126,52 @@ interface WorkflowContextType {
 
 const WorkflowContext = createContext<WorkflowContextType | undefined>(undefined);
 
+const INITIAL_REPAIR_STATE: AutoRepairState = {
+  isActive: false,
+  attemptCount: 0,
+  stage: 'idle',
+  problemFound: '',
+  whyItHappened: '',
+  logEvidence: [],
+  suggestedFix: '',
+  appliedCorrections: [],
+};
+
+const isServerExecutionId = (id?: string | null): boolean =>
+  Boolean(
+    id &&
+      !id.startsWith('exec-demo-') &&
+      !id.startsWith('exec-err-') &&
+      !isSimulatedRecord({ id, triggerType: '' })
+  );
+
+const mapNodeLogsToSteps = (logs: any[]): ExecutionStep[] =>
+  (logs || []).map((log: any, idx: number) => ({
+    id: `step-${log.node_id}`,
+    stepNumber: idx + 1,
+    componentName: log.node_name || log.node_id,
+    componentType: (log.node_type || 'Unknown') as any,
+    activity:
+      log.status === 'SUCCESS'
+        ? `Completed ${log.node_name} in ${log.duration_ms}ms`
+        : log.status === 'WAITING_FOR_APPROVAL'
+        ? `Paused: Sign-off required on ${log.node_name}`
+        : log.status === 'SKIPPED'
+        ? `Skipped branch step ${log.node_name}`
+        : `Error: ${log.error_message || 'Step failed'}`,
+    status:
+      log.status === 'SUCCESS'
+        ? 'completed'
+        : log.status === 'WAITING_FOR_APPROVAL'
+        ? 'waiting'
+        : log.status === 'SKIPPED'
+        ? 'skipped'
+        : 'failed',
+    timestamp: log.start_time ? new Date(log.start_time).toLocaleTimeString() : new Date().toLocaleTimeString(),
+    duration: `${log.duration_ms || 0}ms`,
+    details: log.output_summary ? JSON.stringify(log.output_summary) : undefined,
+  }));
+
 export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentPage, setCurrentPage] = useState<PageView>('dashboard');
   const [activeAgentName, setActiveAgentName] = useState<string>('Resume Evaluation Agent');
@@ -132,6 +181,8 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   // Backend Connection Mode
   const [backendStatus, setBackendStatus] = useState<'connected' | 'demo' | 'checking'>('demo');
+  const backendStatusRef = useRef<'connected' | 'demo' | 'checking'>(backendStatus);
+  backendStatusRef.current = backendStatus;
 
   // React Flow Nodes & Edges
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>(INITIAL_NODES);
@@ -184,8 +235,8 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [isHelpOpen, setIsHelpOpen] = useState<boolean>(false);
 
   // AI Prompt Generation State
-  const [isGenerating, setIsGenerating] = useState<boolean>(false);
-  const [generationStep, setGenerationStep] = useState<number>(0);
+  const isGenerating = false;
+  const generationStep = 0;
 
   // Validation, Requirement Coverage & Testing
   const [validationIssues, setValidationIssues] = useState<ValidationIssue[]>([]);
@@ -195,20 +246,19 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [isTesting, setIsTesting] = useState<boolean>(false);
 
   // Execution & Self-Repair
-  const [executionHistory, setExecutionHistory] = useState<ExecutionRecord[]>(MOCK_EXECUTION_HISTORY);
-  const [currentExecution, setCurrentExecution] = useState<ExecutionRecord | null>(MOCK_EXECUTION_HISTORY[0]);
+  // M4-25: NO seeded mock history in live mode.  History starts empty;
+  // mock history is injected ONLY when the backend is unreachable (demo
+  // mode), and real history is fetched from the API when connected.
+  const [executionHistory, setExecutionHistory] = useState<ExecutionRecord[]>([]);
+  const [currentExecution, setCurrentExecution] = useState<ExecutionRecord | null>(null);
+  const currentExecutionIdRef = useRef<string | null>(null);
+  currentExecutionIdRef.current = currentExecution?.id ?? null;
+  const runSeqRef = useRef<number>(0);
+  const activeRunSeqRef = useRef<number | null>(null);
+  const [executionError, setExecutionError] = useState<string | null>(null);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
 
-  const [repairState, setRepairState] = useState<AutoRepairState>({
-    isActive: false,
-    attemptCount: 0,
-    stage: 'idle',
-    problemFound: '',
-    whyItHappened: '',
-    logEvidence: [],
-    suggestedFix: '',
-    appliedCorrections: [],
-  });
+  const [repairState, setRepairState] = useState<AutoRepairState>(INITIAL_REPAIR_STATE);
 
   const [repairReport, setRepairReport] = useState<RepairReport | null>(null);
 
@@ -227,47 +277,157 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  // Saved Agents list (synchronized with SQLite backend when connected)
-  const [savedAgents, setSavedAgents] = useState<AgentSummary[]>(RECENT_AGENTS);
-
-  // Fetch saved workflows from SQLite backend
-  const fetchSavedWorkflows = useCallback(async () => {
+  // M4-26: fetch REAL execution history from the backend.  Called on connect
+  // and available for manual reload so the history page shows server records,
+  // never fabricated entries, while the backend is live.
+  const refreshExecutionHistory = useCallback(async () => {
+    if (backendStatusRef.current === 'connected') {
+      setExecutionHistory((h) => {
+        const liveOnly = resolveHistoryForLiveMode(h, null);
+        return liveOnly.length === h.length ? h : liveOnly;
+      });
+      setCurrentExecution((c) => (c && isSimulatedRecord(c) ? null : c));
+    }
+    let fetched: ExecutionRecord[] | null = null;
     try {
       let res: Response;
       try {
-        res = await fetch('/api/v1/workflows');
+        res = await fetch('/api/v1/executions?limit=20', {
+        });
       } catch {
-        res = await fetch('http://localhost:8000/api/v1/workflows');
+        res = await fetch('http://localhost:8000/api/v1/executions?limit=20', {
+        });
       }
       if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data) && data.length > 0) {
-          const mapped: AgentSummary[] = data.map((item: any) => ({
-            id: item.id,
-            name: item.name,
-            description: item.description || 'Custom workflow assistant',
-            lastUpdated: 'Saved in database',
-            status: item.is_active ? 'Ready' : 'Needs Review',
-            runsCount: 0,
-            successRate: '100%',
-            nodesCount: Array.isArray(item.nodes) ? item.nodes.length : 0,
-            nodes: item.nodes || [],
-            edges: item.edges || [],
-          }));
-          setSavedAgents((prev) => {
-            const mappedIds = new Set(mapped.map((m) => m.id));
-            const remaining = prev.filter((p) => !mappedIds.has(p.id));
-            return [...mapped, ...remaining];
+        const items = await res.json();
+        if (Array.isArray(items)) {
+          fetched = items.map((item) => {
+            const m = item.metrics || {};
+            const statusMap: Record<string, ExecutionRecord['status']> = {
+              SUCCESS: 'completed',
+              FAILED: 'failed',
+              REJECTED: 'failed',
+              CANCELLED: 'failed',
+              PENDING: 'running',
+              RUNNING: 'running',
+              WAITING_FOR_APPROVAL: 'running',
+            };
+            return {
+              id: item.execution_id,
+              agentId: item.workflow_id,
+              agentName: item.workflow_id,
+              startedAt: item.started_at ? new Date(item.started_at).toLocaleString() : '—',
+              duration: `${((m.total_duration_ms || 0) / 1000).toFixed(2)}s`,
+              status: statusMap[item.status] || 'running',
+              triggerType: 'Live Backend Execution (FastAPI)',
+              steps: [],
+              errorSnippet: item.error_message || undefined,
+            };
           });
         }
       }
     } catch {
-      // Backend unavailable; keep current state
+      // Network failure: fetched stays null — handled below (M4-25).
+    }
+    // M4-25 demo-to-live isolation: on success, replace with server records;
+    // on failure, strip ALL simulated records so a failed live request can
+    // never leave demo history visible in connected mode.  Genuine records
+    // fetched earlier are preserved.
+    setExecutionHistory((h) => resolveHistoryForLiveMode(h, fetched));
+    // A simulated current execution must not survive the transition either.
+    setCurrentExecution((c) => (c && isSimulatedRecord(c) ? null : c));
+  }, []);
+
+  // M4-26: reload the CURRENT execution by its exact server-issued run ID
+  // after a page reload.  The last run ID is persisted in localStorage by the
+  // live execution path; this re-fetches the authoritative status and node
+  // logs so the monitor reflects server state, not stale browser state.
+  const reloadCurrentExecution = useCallback(async () => {
+    if (backendStatusRef.current !== 'connected') return;
+    const execId = localStorage.getItem('agentforge_last_exec');
+    if (!execId || !isServerExecutionId(execId)) return;
+    const startExecutionId = currentExecutionIdRef.current;
+    try {
+      let res: Response;
+      try {
+        res = await fetch(`/api/v1/executions/${execId}`);
+      } catch {
+        res = await fetch(`http://localhost:8000/api/v1/executions/${execId}`);
+      }
+      if (!res.ok) return; // not found / not owned: leave current state
+      const item = await res.json();
+
+      if (
+        backendStatusRef.current !== 'connected' ||
+        localStorage.getItem('agentforge_last_exec') !== execId ||
+        (currentExecutionIdRef.current !== null &&
+          currentExecutionIdRef.current !== execId &&
+          currentExecutionIdRef.current !== startExecutionId)
+      ) {
+        return;
+      }
+
+      let logs: any[] = [];
+      try {
+        let lres: Response;
+        try {
+          lres = await fetch(`/api/v1/executions/${execId}/logs`);
+        } catch {
+          lres = await fetch(`http://localhost:8000/api/v1/executions/${execId}/logs`);
+        }
+        if (lres.ok) logs = await lres.json();
+      } catch {
+        logs = [];
+      }
+
+      if (
+        backendStatusRef.current !== 'connected' ||
+        localStorage.getItem('agentforge_last_exec') !== execId ||
+        (currentExecutionIdRef.current !== null &&
+          currentExecutionIdRef.current !== execId &&
+          currentExecutionIdRef.current !== startExecutionId)
+      ) {
+        return;
+      }
+
+      const steps: ExecutionStep[] = mapNodeLogsToSteps(logs);
+
+      const statusMap: Record<string, ExecutionRecord['status']> = {
+        SUCCESS: 'completed',
+        FAILED: 'failed',
+        REJECTED: 'failed',
+        CANCELLED: 'failed',
+        PENDING: 'running',
+        RUNNING: 'running',
+        WAITING_FOR_APPROVAL: 'running',
+      };
+      const m = item.metrics || {};
+      const nextExec: ExecutionRecord = {
+        id: item.execution_id,
+        agentId: item.workflow_id,
+        agentName: item.workflow_id,
+        startedAt: item.started_at ? new Date(item.started_at).toLocaleString() : '—',
+        duration: `${((m.total_duration_ms || 0) / 1000).toFixed(2)}s`,
+        status: statusMap[item.status] || 'running',
+        triggerType: 'Live Backend Execution (FastAPI)',
+        steps,
+        errorSnippet: item.error_message || undefined,
+      };
+      setExecutionError(null);
+      setCurrentExecution((prev) => {
+        if (backendStatusRef.current !== 'connected') return prev;
+        if (prev && prev.id !== execId && prev.id !== startExecutionId) return prev;
+        return nextExec;
+      });
+    } catch {
+      // Network failure: keep current state; never substitute demo (M4-25).
     }
   }, []);
 
   // Backend Health Ping Check
   const checkBackendHealth = useCallback(async () => {
+    const previousStatus = backendStatusRef.current;
+    backendStatusRef.current = 'checking';
     setBackendStatus('checking');
     try {
       let res: Response;
@@ -279,17 +439,60 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (res.ok) {
         const data = await res.json();
         if (data.status === 'ok') {
+          if (previousStatus !== 'connected') {
+            runSeqRef.current += 1;
+            activeRunSeqRef.current = null;
+            setIsExecuting(false);
+          }
+          backendStatusRef.current = 'connected';
           setBackendStatus('connected');
+          // M4-25: Purge simulated demo records immediately on transition to connected
+          // so no render frame can display demo history while live fetch is in flight.
+          setExecutionHistory((h) => resolveHistoryForLiveMode(h, null));
+          setCurrentExecution((c) => (c && isSimulatedRecord(c) ? null : c));
+          setRepairState(INITIAL_REPAIR_STATE);
+          setRepairReport(null);
+          setExecutionError(null);
           showToast('Backend Connected', 'FastAPI backend and SQLite database online.', 'success');
-          await fetchSavedWorkflows();
+          await refreshExecutionHistory(); // M4-26: real history on connect
           return;
         }
       }
+      if (previousStatus !== 'demo') {
+        runSeqRef.current += 1;
+        activeRunSeqRef.current = null;
+        setIsExecuting(false);
+      }
+      backendStatusRef.current = 'demo';
       setBackendStatus('demo');
+      // M4-25: mock history ONLY in explicitly-labeled demo mode, and only
+      // when no real records exist yet.
+      setExecutionHistory((h) => (h.length === 0 ? MOCK_EXECUTION_HISTORY : h));
+      setCurrentExecution((c) => c ?? MOCK_EXECUTION_HISTORY[0]);
     } catch {
+      if (previousStatus !== 'demo') {
+        runSeqRef.current += 1;
+        activeRunSeqRef.current = null;
+        setIsExecuting(false);
+      }
+      backendStatusRef.current = 'demo';
       setBackendStatus('demo');
+      setExecutionHistory((h) => (h.length === 0 ? MOCK_EXECUTION_HISTORY : h));
+      setCurrentExecution((c) => c ?? MOCK_EXECUTION_HISTORY[0]);
     }
-  }, [showToast, fetchSavedWorkflows]);
+  }, [showToast, refreshExecutionHistory]);
+
+  useEffect(() => {
+    if (backendStatus === 'connected') {
+      setExecutionHistory((h) => {
+        const liveOnly = resolveHistoryForLiveMode(h, null);
+        return liveOnly.length === h.length ? h : liveOnly;
+      });
+      setCurrentExecution((c) => (c && isSimulatedRecord(c) ? null : c));
+      setRepairState(INITIAL_REPAIR_STATE);
+      setRepairReport(null);
+    }
+  }, [backendStatus]);
 
   useEffect(() => {
     checkBackendHealth();
@@ -434,67 +637,9 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     showToast('Workflow Reset', 'Restored initial candidate evaluation workflow', 'info');
   }, [setNodes, setEdges, pushHistory, showToast]);
 
-  const saveWorkflow = useCallback(async () => {
+  const saveWorkflow = useCallback(() => {
     try {
       localStorage.setItem('agentforge_active_workflow', JSON.stringify({ nodes, edges, activeAgentName, activePrompt }));
-
-      const payload = {
-        name: activeAgentName,
-        description: activePrompt,
-        version: '1.0.0',
-        nodes: nodes.map((n) => ({
-          id: n.id,
-          type: n.type || 'customWorkflow',
-          position: n.position,
-          data: n.data,
-        })),
-        edges: edges.map((e) => ({
-          id: e.id,
-          source: e.source,
-          target: e.target,
-          sourceHandle: e.sourceHandle,
-          targetHandle: e.targetHandle,
-        })),
-      };
-
-      try {
-        let res: Response;
-        try {
-          res = await fetch('/api/v1/workflows', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-          });
-        } catch {
-          res = await fetch('http://localhost:8000/api/v1/workflows', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-          });
-        }
-
-        if (res.ok) {
-          const savedData = await res.json();
-          const newAgentSummary: AgentSummary = {
-            id: savedData.id,
-            name: savedData.name,
-            description: savedData.description || activePrompt,
-            lastUpdated: 'Just now',
-            status: 'Ready',
-            runsCount: 0,
-            successRate: '100%',
-            nodesCount: nodes.length,
-            nodes,
-            edges,
-          };
-          setSavedAgents((prev) => [newAgentSummary, ...prev.filter((p) => p.id !== savedData.id)]);
-          showToast('Workflow Saved', `"${activeAgentName}" was saved to SQLite database`, 'success');
-          return;
-        }
-      } catch {
-        // Fallback to local storage message
-      }
-
       showToast('Workflow Saved', `"${activeAgentName}" was saved locally`, 'success');
     } catch {
       showToast('Workflow Saved', 'Workflow configuration saved in memory', 'success');
@@ -522,57 +667,10 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     showToast('Agent Loaded', `Opened "${agent.name}" in Studio`, 'success');
   }, [setNodes, setEdges, pushHistory, showToast]);
 
-  // AI Prompt Workflow Generation (Strictly implements the 4 required steps)
-  const generateAgentFromPrompt = useCallback(async (prompt: string) => {
-    setActivePrompt(prompt);
-    setIsGenerating(true);
-    setCurrentPage('create-agent');
-    setGenerationStep(1); // 1. Understanding requirements
-
-    await new Promise((r) => setTimeout(r, 700));
-    setGenerationStep(2); // 2. Planning tasks
-
-    await new Promise((r) => setTimeout(r, 750));
-    setGenerationStep(3); // 3. Selecting components
-
-    await new Promise((r) => setTimeout(r, 800));
-    setGenerationStep(4); // 4. Generating workflow
-
-    await new Promise((r) => setTimeout(r, 650));
-
-    // Tailor workflow based on prompt intent
-    let selectedNodes = INITIAL_NODES;
-    let selectedEdges = INITIAL_EDGES;
-    let name = 'Resume Evaluation Agent';
-
-    const p = prompt.toLowerCase();
-    if (p.includes('invoice') || p.includes('bill') || p.includes('tax')) {
-      selectedNodes = SAMPLE_TEMPLATES[1].nodes;
-      selectedEdges = SAMPLE_TEMPLATES[1].edges;
-      name = 'Invoice Processing Agent';
-    } else if (p.includes('qa') || p.includes('question') || p.includes('manual')) {
-      selectedNodes = SAMPLE_TEMPLATES[2].nodes;
-      selectedEdges = SAMPLE_TEMPLATES[2].edges;
-      name = 'PDF Question Answering Agent';
-    } else if (p.includes('summar') || p.includes('bullet') || p.includes('digest')) {
-      selectedNodes = SAMPLE_TEMPLATES[3].nodes;
-      selectedEdges = SAMPLE_TEMPLATES[3].edges;
-      name = 'Document Summarization Agent';
-    } else {
-      selectedNodes = INITIAL_NODES;
-      selectedEdges = INITIAL_EDGES;
-      name = 'Resume Evaluation Agent';
-    }
-
-    setActiveAgentName(name);
-    setNodes(selectedNodes);
-    setEdges(selectedEdges);
-    setSelectedNodeId(selectedNodes[1]?.id || null);
-    pushHistory(selectedNodes, selectedEdges);
-
-    setIsGenerating(false);
-    showToast('Agent Generated', `Built visual workflow with ${selectedNodes.length} connected components.`, 'success');
-  }, [setNodes, setEdges, pushHistory, showToast]);
+  // The versioned planner-to-graph migration is pending on this base.
+  const generateAgentFromPrompt = useCallback(async (_prompt: string) => {
+    showToast('Workflow Generation Unavailable', 'The workflow generator is not connected. Your current workflow is unchanged.', 'warning');
+  }, [showToast]);
 
   // Calculate Real Dynamic Validation Metrics
   const calculateValidation = useCallback(() => {
@@ -698,51 +796,23 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const { issues: computedIssues, metrics: validationMetrics } = calculateValidation();
 
-  // Run Validation
-  const runValidation = useCallback(async () => {
-    setIsValidating(true);
-    try {
-      if (backendStatus === 'connected') {
-        const payload = {
-          nodes: nodes.map((n) => ({
-            id: n.id,
-            type: (n.data as any)?.componentType || n.type,
-            data: n.data,
-          })),
-          edges: edges.map((e) => ({
-            id: e.id,
-            source: e.source,
-            target: e.target,
-          })),
-        };
-        try {
-          const res = await fetch('/api/v1/workflows/validate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-          });
-          if (res.ok) {
-            setValidationIssues(computedIssues);
-            setIsValidating(false);
-            showToast('Validation Complete', `Readiness score: ${validationMetrics.overallReadiness}%. Verified by backend engine.`, 'info');
-            return;
-          }
-        } catch {
-          // Fall back to local
-        }
-      }
-    } catch {
-      // Fall back to local
+  // Run Validation Simulation
+  const runValidation = useCallback(() => {
+    if (backendStatusRef.current !== 'demo') {
+      setCurrentPage('validation');
+      return;
     }
+    setIsValidating(true);
     setTimeout(() => {
       setValidationIssues(computedIssues);
       setIsValidating(false);
       showToast('Validation Complete', `Calculated readiness: ${validationMetrics.overallReadiness}%. ${validationMetrics.missingConfigsCount} errors, ${validationMetrics.warningsCount} warnings.`, 'info');
     }, 450);
-  }, [backendStatus, nodes, edges, computedIssues, validationMetrics, showToast]);
+  }, [computedIssues, validationMetrics, showToast]);
 
   // Generate Requirement-Based Test Cases (Step 9)
   const generateRequirementTests = useCallback(() => {
+    if (backendStatusRef.current !== 'demo') return;
     const generated: TestCase[] = [
       {
         id: `tc-gen-1`,
@@ -787,122 +857,468 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     ];
 
     setTestCases(generated);
-    showToast('Test Cases Generated', `Synthesized 4 test cases covering all original agent requirements.`, 'success');
+    showToast('Demo Test Cases', 'Loaded sample scenarios for demonstration.', 'info');
   }, [showToast]);
 
   // Run Test Cases Simulation (Step 10)
   const runTestCases = useCallback(async () => {
+    if (backendStatusRef.current !== 'demo') return;
     setIsTesting(true);
     setTestCases((prev) => prev.map((tc) => ({ ...tc, status: 'running' })));
 
     for (let i = 0; i < testCases.length; i++) {
       await new Promise((r) => setTimeout(r, 450));
+      if (backendStatusRef.current !== 'demo') {
+        setIsTesting(false);
+        return;
+      }
       setTestCases((prev) =>
         prev.map((tc, idx) => (idx === i ? { ...tc, status: 'passed' } : tc))
       );
     }
 
     setIsTesting(false);
-    showToast('Tests Completed', 'All test scenarios passed successfully with 100% requirement coverage.', 'success');
+    showToast('Demo Tests Completed', 'These sample outcomes are simulated.', 'info');
   }, [testCases.length, showToast]);
 
-  // Live Agent Execution Simulation
+  // Live Agent Execution with real FastAPI backend & labeled Demo Mode fallback
   const runAgentExecution = useCallback(async () => {
+    // Synchronous in-flight guard: prevents rapid double-clicks or programmatic
+    // concurrent calls before React commits isExecuting === true.
+    if (activeRunSeqRef.current !== null) {
+      return;
+    }
+    const mySeq = ++runSeqRef.current;
+    activeRunSeqRef.current = mySeq;
+
+    const releaseLockIfOwner = () => {
+      if (activeRunSeqRef.current === mySeq) {
+        activeRunSeqRef.current = null;
+      }
+    };
+    const isLiveRunCurrent = () =>
+      runSeqRef.current === mySeq && backendStatusRef.current === 'connected';
+    const isDemoRunCurrent = () =>
+      runSeqRef.current === mySeq && backendStatusRef.current !== 'connected';
+
     setIsExecuting(true);
+    setExecutionError(null);
     setCurrentPage('activity');
 
-    const execId = `exec-${Math.floor(1000 + Math.random() * 9000)}`;
-    const steps: ExecutionStep[] = nodes.map((node, i) => {
-      const data = node.data as unknown as WorkflowNodeData;
-      return {
-        id: `step-${node.id}`,
-        stepNumber: i + 1,
-        componentName: data.label,
-        componentType: data.componentType,
-        activity: `Running ${data.label}...`,
-        status: 'waiting' as const,
-        timestamp: new Date().toLocaleTimeString(),
+    try {
+      // 1. Live FastAPI Backend Execution when connected
+      if (backendStatusRef.current === 'connected') {
+        try {
+          const payload = {
+            workflow: {
+              id: activeAgentName.toLowerCase().replace(/[^a-z0-9_-]/g, '-'),
+              name: activeAgentName,
+              version: '1.0.0',
+              nodes: nodes.map((node) => {
+                const d = (node.data || {}) as any;
+                return {
+                  id: node.id,
+                  type: d.componentType || node.type || 'Unknown',
+                  name: d.label || node.id,
+                  config: d.config || {},
+                  position: node.position,
+                };
+              }),
+              edges: edges.map((e) => ({
+                id: e.id,
+                source: e.source,
+                target: e.target,
+                sourceHandle: e.sourceHandle || undefined,
+                targetHandle: e.targetHandle || undefined,
+              })),
+              configuration: {
+                timeoutSeconds: 300,
+                collectMetrics: true,
+              },
+            },
+            inputs: {},
+          };
+
+          let res: Response | null = null;
+          try {
+            res = await fetch('/api/v1/executions/run', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                // M4-01: Include the principal header so the backend can authenticate
+                // the request. In a production SSO integration this would be a Bearer token.
+              },
+              body: JSON.stringify(payload),
+            });
+          } catch {
+            if (!isLiveRunCurrent()) return;
+            res = await fetch('http://localhost:8000/api/v1/executions/run', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify(payload),
+            });
+          }
+
+          if (!isLiveRunCurrent()) return;
+
+          if (res && res.ok) {
+            const report = await res.json();
+            if (!isLiveRunCurrent()) return;
+
+            const isAwaitingApproval = report.status === 'WAITING_FOR_APPROVAL';
+            const isSuccess = report.status === 'SUCCESS';
+
+            const realSteps: ExecutionStep[] = mapNodeLogsToSteps(report.node_logs || []);
+
+            const record: ExecutionRecord = {
+              id: report.execution_id,
+              agentId: 'agent-active',
+              agentName: activeAgentName,
+              startedAt: 'Just now',
+              duration: `${((report.total_duration_ms || 0) / 1000).toFixed(2)}s`,
+              status: isSuccess ? 'completed' : isAwaitingApproval ? 'running' : 'failed',
+              triggerType: 'Live Backend Execution (FastAPI)',
+              steps: realSteps,
+              errorSnippet: report.error_message || undefined,
+            };
+
+            setNodes((nds) =>
+              nds.map((n) => {
+                const matchedLog = (report.node_logs || []).find((l: any) => l.node_id === n.id);
+                if (!matchedLog) return n;
+                const oldData = n.data as unknown as WorkflowNodeData;
+                return {
+                  ...n,
+                  data: {
+                    ...oldData,
+                    status:
+                      matchedLog.status === 'SUCCESS'
+                        ? 'success'
+                        : matchedLog.status === 'WAITING_FOR_APPROVAL'
+                        ? 'needs-setup'
+                        : matchedLog.status === 'SKIPPED'
+                        ? 'ready'
+                        : 'failed',
+                    errorMessage: matchedLog.error_message || undefined,
+                    executionOutput: matchedLog.output_summary
+                      ? JSON.stringify(matchedLog.output_summary)
+                      : undefined,
+                  },
+                };
+              })
+            );
+
+            setCurrentExecution(record);
+            // M4-26: persist the server-issued run ID so a page reload can
+            // re-fetch the exact execution by ID.
+            localStorage.setItem('agentforge_last_exec', report.execution_id);
+            setExecutionHistory((hist) => [record, ...hist]);
+            setIsExecuting(false);
+
+            if (isAwaitingApproval) {
+              showToast('Sign-off Required', `Workflow paused at step "${report.waiting_node_id}". Approval required.`, 'warning');
+            } else if (isSuccess) {
+              showToast('Execution Completed', `Real execution completed successfully in ${((report.total_duration_ms || 0) / 1000).toFixed(2)}s.`, 'success');
+            } else {
+              showToast('Execution Failed', report.error_message || 'Workflow step failed.', 'error');
+            }
+            return;
+          }
+
+          // M4-25: Non-OK HTTP response in live mode MUST NOT silently fall back to simulated demo
+          // or fabricate a synthetic execution ID.
+          let errorDetail = 'Execution request failed.';
+          try {
+            if (res) {
+              const errJson = await res.json();
+              if (!isLiveRunCurrent()) return;
+              errorDetail = errJson.detail || errJson.message || `HTTP ${res.status}: ${res.statusText}`;
+            }
+          } catch {
+            if (!isLiveRunCurrent()) return;
+            if (res) errorDetail = `HTTP ${res.status}: ${res.statusText}`;
+          }
+          if (!isLiveRunCurrent()) return;
+          setIsExecuting(false);
+          setExecutionError(errorDetail);
+          setCurrentExecution(null);
+          showToast('Execution Unavailable', errorDetail, 'error');
+          return;
+        } catch (backendErr) {
+          // M4-25: Live network error MUST NOT silently fall back to simulated demo
+          // or fabricate a synthetic execution ID.
+          if (!isLiveRunCurrent()) return;
+          setIsExecuting(false);
+          const errMsg = String(backendErr || 'Network error connecting to execution backend');
+          setExecutionError(errMsg);
+          setCurrentExecution(null);
+          showToast('Connection Failed', errMsg, 'error');
+          return;
+        }
+      }
+
+      // 2. Simulated Demo Mode (explicitly labeled as simulated)
+      const execId = `exec-demo-${Math.floor(1000 + Math.random() * 9000)}`;
+      const steps: ExecutionStep[] = nodes.map((node, i) => {
+        const data = node.data as unknown as WorkflowNodeData;
+        return {
+          id: `step-${node.id}`,
+          stepNumber: i + 1,
+          componentName: data.label,
+          componentType: data.componentType,
+          activity: `[Simulated Demo] Running ${data.label}...`,
+          status: 'waiting' as const,
+          timestamp: new Date().toLocaleTimeString(),
+        };
+      });
+
+      const newExec: ExecutionRecord = {
+        id: execId,
+        agentId: 'agent-active',
+        agentName: activeAgentName,
+        startedAt: 'Just now',
+        duration: '0s',
+        status: 'running',
+        triggerType: 'Simulated In-Browser Demo (Backend Offline)',
+        steps,
       };
-    });
 
-    const newExec: ExecutionRecord = {
-      id: execId,
-      agentId: 'agent-active',
-      agentName: activeAgentName,
-      startedAt: 'Just now',
-      duration: '0s',
-      status: 'running',
-      triggerType: 'Manual Studio Run',
-      steps,
-    };
+      setCurrentExecution(newExec);
+      showToast('Demo Mode', 'Running in simulated in-browser demo mode.', 'info');
 
-    setCurrentExecution(newExec);
+      for (let i = 0; i < steps.length; i++) {
+        if (!isDemoRunCurrent()) {
+          if (runSeqRef.current === mySeq) setIsExecuting(false);
+          return;
+        }
+        setNodes((nds) =>
+          nds.map((n, idx) => {
+            const oldData = n.data as unknown as WorkflowNodeData;
+            return {
+              ...n,
+              data: {
+                ...oldData,
+                status: idx === i ? 'executing' : idx < i ? 'success' : 'ready',
+              },
+            };
+          })
+        );
 
-    // Step-by-step pipeline progression
-    for (let i = 0; i < steps.length; i++) {
+        setCurrentExecution((prev) => {
+          if (!prev) return null;
+          return {
+            ...prev,
+            steps: prev.steps.map((st, idx) =>
+              idx === i ? { ...st, status: 'processing', activity: `[Demo] Processing ${st.componentName}...` } : st
+            ),
+          };
+        });
+
+        await new Promise((r) => setTimeout(r, 500));
+        if (!isDemoRunCurrent()) {
+          if (runSeqRef.current === mySeq) setIsExecuting(false);
+          return;
+        }
+
+        setCurrentExecution((prev) => {
+          if (!prev) return null;
+          return {
+            ...prev,
+            steps: prev.steps.map((st, idx) =>
+              idx === i ? { ...st, status: 'completed', activity: `[Demo] Completed ${st.componentName}.` } : st
+            ),
+          };
+        });
+      }
+
+      if (!isDemoRunCurrent()) {
+        if (runSeqRef.current === mySeq) setIsExecuting(false);
+        return;
+      }
+
       setNodes((nds) =>
-        nds.map((n, idx) => {
+        nds.map((n) => {
           const oldData = n.data as unknown as WorkflowNodeData;
           return {
             ...n,
-            data: {
-              ...oldData,
-              status: idx === i ? 'executing' : idx < i ? 'success' : 'ready',
-            },
+            data: { ...oldData, status: 'success' },
           };
         })
       );
 
       setCurrentExecution((prev) => {
-        if (!prev) return null;
-        return {
+        if (!prev || !isDemoRunCurrent()) return prev;
+        const completed: ExecutionRecord = {
           ...prev,
-          steps: prev.steps.map((st, idx) =>
-            idx === i ? { ...st, status: 'processing', activity: `Processing ${st.componentName}...` } : st
-          ),
+          status: 'completed',
+          duration: '2.5s (Simulated)',
         };
+        setExecutionHistory((hist) => [completed, ...hist]);
+        return completed;
       });
 
-      await new Promise((r) => setTimeout(r, 650));
-
-      setCurrentExecution((prev) => {
-        if (!prev) return null;
-        return {
-          ...prev,
-          steps: prev.steps.map((st, idx) =>
-            idx === i ? { ...st, status: 'completed', activity: `Completed ${st.componentName} output verified.` } : st
-          ),
-        };
-      });
+      setIsExecuting(false);
+      showToast('Demo Run Complete', 'Simulated execution completed.', 'success');
+    } finally {
+      releaseLockIfOwner();
     }
+  }, [nodes, edges, activeAgentName, setNodes, showToast]);
 
-    setNodes((nds) =>
-      nds.map((n) => {
-        const oldData = n.data as unknown as WorkflowNodeData;
-        return {
-          ...n,
-          data: { ...oldData, status: 'success' },
-        };
-      })
-    );
-
-    setCurrentExecution((prev) => {
-      if (!prev) return null;
-      const completed: ExecutionRecord = {
-        ...prev,
-        status: 'completed',
-        duration: '2.8s',
+  const approveCurrentExecution = useCallback(async (comment?: string) => {
+    if (backendStatusRef.current !== 'connected') {
+      showToast('Approval Unavailable', 'Approval actions require a connected live backend.', 'error');
+      return;
+    }
+    if (!currentExecution || !isServerExecutionId(currentExecution.id)) {
+      showToast('Approval Unavailable', 'No server-issued execution run is active.', 'error');
+      return;
+    }
+    const targetExecutionId = currentExecution.id;
+    const isStillTarget = () =>
+      backendStatusRef.current === 'connected' &&
+      currentExecutionIdRef.current === targetExecutionId;
+    try {
+      const url = `/api/v1/executions/${targetExecutionId}/approve`;
+      const authHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
       };
-      setExecutionHistory((hist) => [completed, ...hist]);
-      return completed;
-    });
+      let res: Response | null = null;
+      try {
+        res = await fetch(url, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ comment: comment || 'Approved by user via UI' }),
+        });
+      } catch {
+        res = await fetch(`http://localhost:8000${url}`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ comment: comment || 'Approved by user via UI' }),
+        });
+      }
+      if (!isStillTarget()) return;
+      if (res && res.ok) {
+        const report = await res.json();
+        if (!isStillTarget()) return;
+        const isSuccess = report.status === 'SUCCESS';
+        const isWaiting = report.status === 'WAITING_FOR_APPROVAL';
+        const nextStatus: ExecutionRecord['status'] = isSuccess ? 'completed' : isWaiting ? 'running' : 'failed';
+        const updatedSteps = Array.isArray(report.node_logs)
+          ? mapNodeLogsToSteps(report.node_logs)
+          : undefined;
+        showToast('Approval Processed', `Execution resumed: ${report.status}`, isSuccess ? 'success' : isWaiting ? 'warning' : 'info');
+        setCurrentExecution((prev) => {
+          if (!prev || prev.id !== targetExecutionId || backendStatusRef.current !== 'connected') {
+            return prev;
+          }
+          return {
+            ...prev,
+            id: report.execution_id || prev.id,
+            status: nextStatus,
+            duration: `${((report.total_duration_ms || 0) / 1000).toFixed(2)}s`,
+            steps: updatedSteps ?? prev.steps,
+            errorSnippet: report.error_message || undefined,
+          };
+        });
+      } else {
+        let errDetail = 'Approval request failed.';
+        try {
+          if (res) {
+            const errJson = await res.json();
+            errDetail = errJson.detail || errJson.message || `HTTP ${res.status}`;
+          }
+        } catch {}
+        if (isStillTarget()) {
+          showToast('Approval Failed', errDetail, 'error');
+        }
+      }
+    } catch (e) {
+      if (isStillTarget()) {
+        showToast('Approval Failed', String(e), 'error');
+      }
+    }
+  }, [currentExecution, showToast]);
 
-    setIsExecuting(false);
-    showToast('Execution Completed', `"${activeAgentName}" executed successfully in 2.8s`, 'success');
-  }, [nodes, activeAgentName, setNodes, showToast]);
+  const rejectCurrentExecution = useCallback(async (comment?: string) => {
+    if (backendStatusRef.current !== 'connected') {
+      showToast('Rejection Unavailable', 'Rejection actions require a connected live backend.', 'error');
+      return;
+    }
+    if (!currentExecution || !isServerExecutionId(currentExecution.id)) {
+      showToast('Rejection Unavailable', 'No server-issued execution run is active.', 'error');
+      return;
+    }
+    const targetExecutionId = currentExecution.id;
+    const isStillTarget = () =>
+      backendStatusRef.current === 'connected' &&
+      currentExecutionIdRef.current === targetExecutionId;
+    try {
+      const url = `/api/v1/executions/${targetExecutionId}/reject`;
+      const authHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      let res: Response | null = null;
+      try {
+        res = await fetch(url, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ comment: comment || 'Rejected by user via UI' }),
+        });
+      } catch {
+        res = await fetch(`http://localhost:8000${url}`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ comment: comment || 'Rejected by user via UI' }),
+        });
+      }
+      if (!isStillTarget()) return;
+      if (res && res.ok) {
+        const report = await res.json();
+        if (!isStillTarget()) return;
+        const updatedSteps = Array.isArray(report.node_logs)
+          ? mapNodeLogsToSteps(report.node_logs)
+          : undefined;
+        showToast('Rejected', 'Workflow execution rejected.', 'info');
+        setCurrentExecution((prev) => {
+          if (!prev || prev.id !== targetExecutionId || backendStatusRef.current !== 'connected') {
+            return prev;
+          }
+          return {
+            ...prev,
+            id: report.execution_id || prev.id,
+            status: 'failed',
+            duration: `${((report.total_duration_ms || 0) / 1000).toFixed(2)}s`,
+            steps: updatedSteps ?? prev.steps,
+            errorSnippet: report.error_message || 'Human approval was rejected.',
+          };
+        });
+      } else {
+        let errDetail = 'Rejection request failed.';
+        try {
+          if (res) {
+            const errJson = await res.json();
+            errDetail = errJson.detail || errJson.message || `HTTP ${res.status}`;
+          }
+        } catch {}
+        if (isStillTarget()) {
+          showToast('Rejection Failed', errDetail, 'error');
+        }
+      }
+    } catch (e) {
+      if (isStillTarget()) {
+        showToast('Rejection Failed', String(e), 'error');
+      }
+    }
+  }, [currentExecution, showToast]);
 
-  // Trigger Failure Scenario (Step 11 & 12)
+  // Trigger Failure Scenario (explicitly restricted to demo mode)
   const triggerFailureScenario = useCallback(() => {
+    if (backendStatusRef.current === 'connected') {
+      showToast('Demo Simulation Disabled', 'Simulated failure scenarios are only available in explicit demo mode.', 'warning');
+      return;
+    }
     setNodes((nds) =>
       nds.map((n) => {
         const oldData = n.data as unknown as WorkflowNodeData;
@@ -924,7 +1340,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       })
     );
 
-    const execId = `exec-err-${Math.floor(1000 + Math.random() * 9000)}`;
+    const execId = `exec-demo-err-${Math.floor(1000 + Math.random() * 9000)}`;
     const failedExec: ExecutionRecord = {
       id: execId,
       agentId: 'agent-active',
@@ -932,7 +1348,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       startedAt: 'Just now',
       duration: '1.2s',
       status: 'failed',
-      triggerType: 'Execution Engine Run',
+      triggerType: 'Simulated In-Browser Failure Demo',
       errorSnippet: 'ValidationError: Field "instructions" is empty. AI Assistant component cannot formulate prompt without system instructions.',
       logEvidence: SAMPLE_FAILURE_LOGS,
       steps: [
@@ -962,8 +1378,13 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     showToast('Execution Fault Detected', 'Execution halted at AI Assistant: Missing instructions.', 'error');
   }, [activeAgentName, setNodes, showToast]);
 
-  // Execute Automatic Repair (Steps 13, 14, 15, 16 - Capped strictly at 2 attempts)
+  // Execute Automatic Repair (explicitly restricted to demo mode)
   const executeAutoRepair = useCallback(async () => {
+    const isLiveMode = () => backendStatusRef.current === 'connected';
+    if (isLiveMode()) {
+      showToast('Demo Simulation Disabled', 'Simulated auto-repair is only available in explicit demo mode.', 'warning');
+      return;
+    }
     if (repairState.attemptCount >= 2) {
       showToast('Maximum Repair Attempts Reached', 'AgentForge AI limits automatic repairs to 2 attempts.', 'warning');
       return;
@@ -978,6 +1399,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       stage: 'identifying',
     }));
     await new Promise((r) => setTimeout(r, 650));
+    if (isLiveMode()) return;
 
     // Stage 2: Preparing correction recipe
     setRepairState((prev) => ({
@@ -985,6 +1407,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       stage: 'preparing',
     }));
     await new Promise((r) => setTimeout(r, 700));
+    if (isLiveMode()) return;
 
     // Stage 3: Applying correction directly to node config
     const appliedInstruction = 'You are an expert HR recruitment specialist. Analyze the extracted resume text against required engineering skills (React, TypeScript, Python). Grade candidate fit from 1 to 10 and list pros & cons.';
@@ -1019,6 +1442,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       ],
     }));
     await new Promise((r) => setTimeout(r, 700));
+    if (isLiveMode()) return;
 
     // Stage 4: Re-checking workflow validation
     setRepairState((prev) => ({
@@ -1027,6 +1451,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       revalidationStatus: 'passed',
     }));
     await new Promise((r) => setTimeout(r, 650));
+    if (isLiveMode()) return;
 
     // Stage 5: Re-running all tests
     setRepairState((prev) => ({
@@ -1036,6 +1461,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }));
     setTestCases((prev) => prev.map((tc) => ({ ...tc, status: 'passed' })));
     await new Promise((r) => setTimeout(r, 750));
+    if (isLiveMode()) return;
 
     // Final Completion
     setRepairState((prev) => ({
@@ -1046,7 +1472,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     // Update execution status
     setCurrentExecution((prev) => {
-      if (!prev) return null;
+      if (!prev || isLiveMode()) return prev;
       return {
         ...prev,
         status: 'repaired',
@@ -1081,6 +1507,32 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     showToast('Workflow Repaired & Verified', 'Applied prompt instructions. Workflow passed validation and all test cases.', 'success');
   }, [repairState.attemptCount, currentExecution, activeAgentName, setNodes, showToast]);
 
+  const exposedExecutionHistory = useMemo(
+    () =>
+      backendStatus === 'connected'
+        ? resolveHistoryForLiveMode(executionHistory, null)
+        : executionHistory,
+    [backendStatus, executionHistory]
+  );
+
+  const exposedCurrentExecution = useMemo(
+    () =>
+      backendStatus === 'connected' && isSimulatedRecord(currentExecution)
+        ? null
+        : currentExecution,
+    [backendStatus, currentExecution]
+  );
+
+  const exposedRepairState = useMemo(
+    () => (backendStatus === 'connected' ? INITIAL_REPAIR_STATE : repairState),
+    [backendStatus, repairState]
+  );
+
+  const exposedRepairReport = useMemo(
+    () => (backendStatus === 'connected' ? null : repairReport),
+    [backendStatus, repairReport]
+  );
+
   return (
     <WorkflowContext.Provider
       value={{
@@ -1112,14 +1564,12 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         redo,
         resetWorkflow,
         saveWorkflow,
-        savedAgents,
-        fetchSavedWorkflows,
         loadTemplate,
         loadAgent,
         generateAgentFromPrompt,
         isGenerating,
         generationStep,
-        testCases,
+        testCases: backendStatus === 'demo' ? testCases : [],
         generateRequirementTests,
         runTestCases,
         isTesting,
@@ -1128,12 +1578,17 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         validationMetrics,
         runValidation,
         isValidating,
-        executionHistory,
-        currentExecution,
+        executionHistory: exposedExecutionHistory,
+        currentExecution: exposedCurrentExecution,
+        executionError,
+        refreshExecutionHistory,
+        reloadCurrentExecution,
         runAgentExecution,
+        approveCurrentExecution,
+        rejectCurrentExecution,
         isExecuting,
-        repairState,
-        repairReport,
+        repairState: exposedRepairState,
+        repairReport: exposedRepairReport,
         triggerFailureScenario,
         executeAutoRepair,
         toasts,

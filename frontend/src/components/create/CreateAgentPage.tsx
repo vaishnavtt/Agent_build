@@ -231,6 +231,10 @@ export const CreateAgentPage: React.FC = () => {
           </button>
         </div>
 
+        <p role="status" className="text-sm text-[#777777]">
+          Workflow generation is unavailable until the versioned generator is connected.
+        </p>
+
         {/* 5. Friendly Generation Animation */}
         {(isGenerating || isComplete) && (
           <div className="mt-6 p-6 rounded-3xl bg-[#FAF5F1] border-2 border-[#CF8047]/30 space-y-5 animate-in fade-in duration-300 shadow-card">
