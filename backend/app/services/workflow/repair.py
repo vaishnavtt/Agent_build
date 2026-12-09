@@ -11,6 +11,10 @@ import hashlib
 import json
 from typing import Any, Dict, List
 
+from app.schemas.workflow import WorkflowBase, WorkflowEdgeSchema, WorkflowNodeSchema
+from app.services.workflow.modifier import workflow_modifier
+from app.services.workflow.versioning import increment_version
+
 # ---------------------------------------------------------------------------
 # Allow-list of permitted repair operations (must stay in sync with WorkflowModifier.apply_patch)
 # ---------------------------------------------------------------------------
@@ -93,7 +97,7 @@ def _validate_structure(patch: Dict[str, Any]) -> None:
                     raise ValueError("Each 'remove_edges' entry must be a non-empty edge_id string.")
 
         elif key == "bump_version":
-            if value not in {"major", "minor", "patch"}:
+            if value not in ("major", "minor", "patch"):
                 raise ValueError("'bump_version' must be one of 'major', 'minor', 'patch'.")
 
 
@@ -159,7 +163,7 @@ def _config_to_dict(cfg: Any) -> Dict[str, Any]:
 
 def _validate_protected_workflow_metadata(base_wf: Any, updated_wf: Any) -> None:
     """Reject unauthorized modifications to protected workflow-level metadata and configuration."""
-    for attr in ("name", "description"):
+    for attr in ("name", "description", "id", "is_active", "created_at", "updated_at"):
         if getattr(updated_wf, attr, None) != getattr(base_wf, attr, None):
             raise ValueError(f"Protected workflow field '{attr}' cannot be modified by repair.")
 
@@ -210,6 +214,8 @@ def apply_repair(patch: Dict[str, Any], modifier: Any) -> Any:
     base_wf = patch.get("base_workflow")
     if base_wf is None:
         raise ValueError("A base workflow must be explicitly provided via the 'base_workflow' key.")
+    if not isinstance(base_wf, WorkflowBase):
+        raise ValueError("base_workflow must be a WorkflowBase instance.")
 
     policy = _validate_approved_policy(patch.get("approved_policy"))
     allowed_ops_by_policy = policy["operations"]
@@ -239,15 +245,14 @@ def apply_repair(patch: Dict[str, Any], modifier: Any) -> Any:
     base_edges_by_id = {e.id: e for e in getattr(base_wf, "edges", [])}
     existing_edge_ids = set(base_edges_by_id.keys())
 
-    added_node_ids: set[str] = set()
+    added_node_specs: dict[str, WorkflowNodeSchema] = {}
     for item in patch.get("add_nodes", []):
         node_spec = _extract_added_node_spec(item)
         node_id = node_spec.get("id")
         if not isinstance(node_id, str) or not node_id:
             raise ValueError("Each 'add_nodes' entry must contain a non-empty 'id' field.")
-        if node_id in existing_node_ids or node_id in added_node_ids:
+        if node_id in existing_node_ids or node_id in added_node_specs:
             raise ValueError(f"Duplicate or conflicting node id '{node_id}' in 'add_nodes'.")
-        added_node_ids.add(node_id)
 
         supplied_cfg = node_spec.get("config") or {}
         node_type = node_spec.get("type")
@@ -255,6 +260,7 @@ def apply_repair(patch: Dict[str, Any], modifier: Any) -> Any:
         for key in supplied_cfg:
             if key not in allowed_fields:
                 raise ValueError(f"Config field '{key}' on new node '{node_id}' not authorized by policy")
+        added_node_specs[node_id] = WorkflowNodeSchema.model_validate(node_spec)
 
     for entry in patch.get("update_configs", []):
         node_id = entry.get("node_id")
@@ -270,46 +276,43 @@ def apply_repair(patch: Dict[str, Any], modifier: Any) -> Any:
         if node_id not in existing_node_ids:
             raise ValueError(f"Patch references unknown node_id '{node_id}'.")
 
+    known_nodes = {**base_nodes_by_id, **added_node_specs}
+    requested_edges = []
     for entry in patch.get("add_edges", []):
-        src = entry.get("source")
-        tgt = entry.get("target")
-        if src not in existing_node_ids and src not in added_node_ids:
-            raise ValueError(f"Edge source '{src}' does not exist in base workflow or added nodes.")
-        if tgt not in existing_node_ids and tgt not in added_node_ids:
-            raise ValueError(f"Edge target '{tgt}' does not exist in base workflow or added nodes.")
+        for endpoint in ("source", "target"):
+            node_id = entry[endpoint]
+            if not isinstance(node_id, str) or node_id not in known_nodes:
+                raise ValueError(f"Edge {endpoint} '{node_id}' does not exist in base workflow or added nodes.")
+        edge = WorkflowEdgeSchema.model_validate(entry)
+        for field, handle, declared in (
+            ("sourceHandle", edge.sourceHandle, known_nodes[edge.source].outputHandles),
+            ("targetHandle", edge.targetHandle, known_nodes[edge.target].inputHandles),
+        ):
+            if handle is not None and (not handle or handle not in (declared or [])):
+                raise ValueError(f"Edge '{edge.id}' has unknown {field} '{handle}'.")
+        requested_edges.append(edge)
 
     for edge_id in patch.get("remove_edges", []):
         if edge_id not in existing_edge_ids:
             raise ValueError(f"Patch references unknown edge_id '{edge_id}'.")
 
-    # ---- 5. Deep-copy to keep the original workflow immutable ----
-    workflow_copy = deepcopy(base_wf)
-
-    # ---- 6. Apply the patch using WorkflowModifier ----
+    # Pass only operations, isolated from the caller and the authorization evidence.
+    operations = deepcopy({key: patch[key] for key in ALLOWED_REPAIR_OPERATIONS if key in patch})
     try:
-        updated_wf, diff = modifier.apply_patch(workflow_copy, patch)
+        updated_wf, _ = modifier.apply_patch(deepcopy(base_wf), operations)
     except Exception as e:
-        raise ValueError(str(e))
+        raise ValueError(str(e)) from e
 
-    # ---- 7. Verify that the diff corresponds to the requested operations ----
-    diff_ops = set()
-    if hasattr(diff, "operations"):
-        for op in diff.operations:
-            op_name = getattr(op, "operation", None) or getattr(op, "type", None)
-            if op_name:
-                diff_ops.add(op_name)
-    if diff_ops and not requested_ops.issubset(diff_ops):
-        raise ValueError(
-            f"Applied diff does not contain all requested operations. Requested: {requested_ops}, diff: {diff_ops}."
-        )
+    if not isinstance(updated_wf, WorkflowBase):
+        raise ValueError("Repair modifier must return a WorkflowBase candidate.")
 
-    # ---- 8. Validate complete graph diff and resulting config changes ----
+    # Inspect the candidate itself rather than trusting a modifier's diff report.
     updated_node_ids = {n.id for n in getattr(updated_wf, "nodes", [])}
     actual_added_nodes = updated_node_ids - existing_node_ids
     actual_removed_nodes = existing_node_ids - updated_node_ids
     allowed_removed_nodes = set(patch.get("remove_nodes", []))
 
-    unexpected_added = actual_added_nodes - added_node_ids
+    unexpected_added = actual_added_nodes - added_node_specs.keys()
     unexpected_removed = actual_removed_nodes - allowed_removed_nodes
     if unexpected_added:
         raise ValueError(f"Unexpected nodes added: {sorted(unexpected_added)}")
@@ -318,6 +321,7 @@ def apply_repair(patch: Dict[str, Any], modifier: Any) -> Any:
 
     def edge_key(e: Any):
         return (
+            e.id,
             getattr(e, "source", None),
             getattr(e, "target", None),
             getattr(e, "sourceHandle", None),
@@ -330,10 +334,7 @@ def apply_repair(patch: Dict[str, Any], modifier: Any) -> Any:
     added_edge_keys = updated_edge_keys - base_edge_keys
     removed_edge_keys = base_edge_keys - updated_edge_keys
 
-    allowed_added_edges = {
-        (ed.get("source"), ed.get("target"), ed.get("sourceHandle"), ed.get("targetHandle"), ed.get("condition"))
-        for ed in patch.get("add_edges", [])
-    }
+    allowed_added_edges = {edge_key(edge) for edge in requested_edges}
     explicitly_removed_edge_ids = set(patch.get("remove_edges", []))
     cascade_removed_edge_ids = {
         e.id
@@ -352,14 +353,12 @@ def apply_repair(patch: Dict[str, Any], modifier: Any) -> Any:
         raise ValueError(f"Unexpected edges added: {unexpected_added_edges}")
     if unexpected_removed_edges:
         raise ValueError(f"Unexpected edges removed: {unexpected_removed_edges}")
-
-    updated_edge_ids = {e.id for e in getattr(updated_wf, "edges", [])}
-    removed_edge_ids = existing_edge_ids - updated_edge_ids
-    unexpected_removed_edge_ids = removed_edge_ids - (explicitly_removed_edge_ids | cascade_removed_edge_ids)
-    if unexpected_removed_edge_ids:
-        raise ValueError(f"Unexpected edges removed: {sorted(unexpected_removed_edge_ids)}")
+    if allowed_added_edges - updated_edge_keys:
+        raise ValueError("Repair candidate is missing a requested connection.")
 
     _validate_protected_workflow_metadata(base_wf, updated_wf)
+    if updated_wf.version != increment_version(base_wf.version, bump=patch.get("bump_version", "patch")):
+        raise ValueError("Unexpected workflow version after repair.")
 
     # Validate existing-node structure and resulting node configurations against policy whitelist
     for node in getattr(updated_wf, "nodes", []):
@@ -378,6 +377,8 @@ def apply_repair(patch: Dict[str, Any], modifier: Any) -> Any:
 
         allowed_fields = policy_config_fields.get(node_type, set())
         if base_node is None:
+            if node.model_dump(exclude={"config"}) != added_node_specs[node.id].model_dump(exclude={"config"}):
+                raise ValueError(f"Unexpected structure on new node '{node.id}'.")
             for key in updated_cfg:
                 if key not in allowed_fields:
                     raise ValueError(f"Config field '{key}' on new node '{node.id}' not authorized by policy")
@@ -385,6 +386,9 @@ def apply_repair(patch: Dict[str, Any], modifier: Any) -> Any:
 
         if node_type != getattr(base_node, "type", None):
             raise ValueError(f"Protected field 'type' on existing node '{node.id}' cannot be modified by repair.")
+        for attr in ("name", "position"):
+            if getattr(node, attr) != getattr(base_node, attr):
+                raise ValueError(f"Protected field '{attr}' on existing node '{node.id}' cannot be modified by repair.")
         if list(getattr(node, "inputHandles", None) or []) != list(getattr(base_node, "inputHandles", None) or []):
             raise ValueError(
                 f"Protected field 'inputHandles' on existing node '{node.id}' cannot be modified by repair."
@@ -395,11 +399,25 @@ def apply_repair(patch: Dict[str, Any], modifier: Any) -> Any:
             )
 
         base_cfg = getattr(base_node, "config", {}) or {}
-        changed_keys = {k for k in updated_cfg if k not in base_cfg or base_cfg.get(k) != updated_cfg[k]}
+        changed_keys = {
+            k for k in updated_cfg
+            if k not in base_cfg
+            or json.dumps(base_cfg[k], sort_keys=True) != json.dumps(updated_cfg[k], sort_keys=True)
+        }
         removed_keys = {k for k in base_cfg if k not in updated_cfg}
         for key in changed_keys | removed_keys:
             if key not in allowed_fields:
                 raise ValueError(f"Config field '{key}' on node '{node.id}' not authorized by policy")
 
-    # ---- 9. Return the candidate workflow (do not persist) ----
+    workflow_modifier.validate_modification(updated_wf)
+    retained_nodes = existing_node_ids & updated_node_ids
+    if [n.id for n in base_wf.nodes if n.id in retained_nodes] != [
+        n.id for n in updated_wf.nodes if n.id in retained_nodes
+    ]:
+        raise ValueError("Unexpected order change for existing nodes.")
+    retained_edges = base_edge_keys & updated_edge_keys
+    if [edge_key(e) for e in base_wf.edges if edge_key(e) in retained_edges] != [
+        edge_key(e) for e in updated_wf.edges if edge_key(e) in retained_edges
+    ]:
+        raise ValueError("Unexpected order change for existing connections.")
     return updated_wf

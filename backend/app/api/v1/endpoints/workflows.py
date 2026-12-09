@@ -233,12 +233,13 @@ def compare_workflow_versions(req: WorkflowCompareRequest):
 @router.post(
     "/modify",
     response_model=WorkflowModifyResponse,
-    summary="Apply targeted modifications or self-repair patches to a workflow",
+    summary="Apply targeted modifications to a workflow",
 )
 def modify_workflow(req: WorkflowModifyRequest):
     """
     Applies targeted modifications (updating node configs, adding/removing nodes or edges)
     and returns the new workflow version alongside the computed diff.
+    Controlled repair uses the policy-checked apply_repair service.
     """
     try:
         updated_wf, diff = workflow_modifier.apply_patch(req.workflow, req.patch)

@@ -562,3 +562,181 @@ def test_protected_existing_node_structure_rejected(mutator, expected_match):
     with pytest.raises(ValueError, match=expected_match):
         apply_repair(patch, _MockWorkflowMetadataTamperModifier(mutator))
     assert base == original_copy
+
+
+@pytest.mark.parametrize(
+    "mutator, expected_match",
+    [
+        (lambda wf: setattr(wf.nodes[0], "name", "New name"), "Protected field 'name'"),
+        (lambda wf: setattr(wf.nodes[0].position, "x", 99.0), "Protected field 'position'"),
+        (lambda wf: setattr(wf, "version", "99.0.0"), "Unexpected workflow version"),
+        (lambda wf: wf.edges.append(wf.edges[0].model_copy(update={"id": "extra"})), "Unexpected edges added"),
+        (lambda wf: wf.edges.append(wf.edges[0].model_copy()), "Duplicate edge ID"),
+        (lambda wf: wf.nodes.append(wf.nodes[0].model_copy()), "Duplicate node ID"),
+    ],
+)
+def test_repair_rejects_unexpected_identity_layout_and_multiplicity_changes(mutator, expected_match):
+    base = create_simple_execution_workflow()
+    before = base.model_dump()
+
+    with pytest.raises(ValueError, match=expected_match):
+        apply_repair(_base_patch(base), _MockWorkflowMetadataTamperModifier(mutator))
+
+    assert base.model_dump() == before
+
+
+def test_repair_validates_candidate_configuration_after_modifier_returns():
+    base = create_simple_execution_workflow()
+    before = base.model_dump()
+    patch = _base_patch(base, approved_policy={"operations": [], "config_fields": {"Input": ["required"]}})
+    bad_modifier = _MockWorkflowMetadataTamperModifier(
+        lambda wf: wf.nodes[0].config.update(required="invalid")
+    )
+
+    with pytest.raises(ValueError, match="required"):
+        apply_repair(patch, bad_modifier)
+
+    assert base.model_dump() == before
+
+
+def test_repair_operations_are_isolated_from_authorization_and_caller():
+    base = create_simple_execution_workflow()
+    original = base.model_dump()
+    nested = {"from": ["original"]}
+    patch = _base_patch(
+        base,
+        approved_policy={"operations": ["update_configs"], "config_fields": {"Input": ["mapping", "placeholder"]}},
+        update_configs=[{"node_id": base.nodes[0].id, "config": {"mapping": nested}}],
+    )
+
+    class OperationOnlyModifier(WorkflowModifier):
+        def apply_patch(self, workflow, operations):
+            assert set(operations) == {"update_configs"}
+            assert workflow is not base
+            return super().apply_patch(workflow, operations)
+
+    candidate = apply_repair(patch, OperationOnlyModifier())
+    candidate.nodes[0].config["mapping"]["from"].append("candidate-only")
+    assert nested == {"from": ["original"]}
+    assert base.model_dump() == original
+
+
+def test_repair_parallel_connection_matches_authorized_id_and_ports():
+    base = create_simple_execution_workflow()
+    base.nodes[1].inputHandles.append("alternate")
+    edge = base.edges[0].model_copy(update={"id": "parallel", "targetHandle": "alternate"})
+    patch = _base_patch(
+        base,
+        approved_policy={"operations": ["add_edges"], "config_fields": {}},
+        add_edges=[edge.model_dump()],
+    )
+    assert apply_repair(patch, modifier).edges == [base.edges[0], edge]
+
+    for field, value in [("id", "different-id"), ("targetHandle", "input")]:
+        changed = _MockWorkflowMetadataTamperModifier(lambda wf: setattr(wf.edges[-1], field, value))
+        with pytest.raises(ValueError, match="Unexpected edges added"):
+            apply_repair(patch, changed)
+
+    patch["approved_policy"]["operations"] = []
+    with pytest.raises(ValueError, match="not authorized"):
+        apply_repair(patch, modifier)
+
+
+def test_repair_failure_does_not_change_saved_revision():
+    from app.services.workflow.versioning import WorkflowHistory
+
+    base = create_simple_execution_workflow()
+    history = WorkflowHistory()
+    history.save_version(base)
+    patch = _base_patch(base, expected_digest="stale")
+
+    with pytest.raises(ValueError, match="digest mismatch"):
+        apply_repair(patch, modifier)
+
+    assert history.list_versions() == [base.version]
+    assert history.get_version(base.version) == base
+
+
+def test_repair_rejects_substitution_of_an_authorized_new_node():
+    base = create_simple_execution_workflow()
+    added = base.nodes[-1].model_copy(update={"id": "new_output"}).model_dump()
+    patch = _base_patch(
+        base,
+        approved_policy={
+            "operations": ["add_nodes"],
+            "config_fields": {"Output": ["outputFormat", "includeExecutionMetrics"]},
+        },
+        add_nodes=[added],
+    )
+    changed = _MockWorkflowMetadataTamperModifier(
+        lambda wf: setattr(wf.nodes[-1], "inputHandles", ["unapproved"])
+    )
+
+    with pytest.raises(ValueError, match="Unexpected structure on new node"):
+        apply_repair(patch, changed)
+
+
+def test_repair_distinguishes_boolean_and_integer_in_preserved_extension():
+    base = create_simple_execution_workflow()
+    base.nodes[0].config["mapping"] = {"enabled": True}
+    changed = _MockWorkflowMetadataTamperModifier(
+        lambda wf: wf.nodes[0].config["mapping"].update(enabled=1)
+    )
+
+    with pytest.raises(ValueError, match="Config field 'mapping'.*not authorized"):
+        apply_repair(_base_patch(base), changed)
+
+    assert base.nodes[0].config["mapping"]["enabled"] is True
+
+
+@pytest.mark.parametrize(
+    "override, message",
+    [
+        ({"sourceHandle": "missing"}, "unknown sourceHandle"),
+        ({"targetHandle": "missing"}, "unknown targetHandle"),
+        ({}, "missing a requested connection"),
+    ],
+)
+def test_repair_rejects_invalid_or_silently_dropped_connection(override, message):
+    base = create_simple_execution_workflow()
+    before = base.model_dump()
+    edge = base.edges[0].model_copy(update={"id": "requested", **override})
+    patch = _base_patch(base, add_edges=[edge.model_dump()])
+
+    with pytest.raises(ValueError, match=message):
+        apply_repair(patch, modifier)
+
+    assert base.model_dump() == before
+
+
+@pytest.mark.parametrize(
+    "field, message",
+    [("nodes", "existing nodes"), ("edges", "existing connections")],
+)
+def test_repair_rejects_reordering_existing_graph_items(field, message):
+    base = create_simple_execution_workflow()
+    base.edges.append(base.edges[0].model_copy(update={"id": "parallel", "condition": "alternate"}))
+    before = base.model_dump()
+    changed = _MockWorkflowMetadataTamperModifier(lambda wf: getattr(wf, field).reverse())
+
+    with pytest.raises(ValueError, match=message):
+        apply_repair(_base_patch(base), changed)
+
+    assert base.model_dump() == before
+
+
+def test_repair_restores_missing_connection_with_its_exact_identity():
+    from app.services.workflow import compare_workflows, workflow_validator
+
+    base = create_simple_execution_workflow()
+    missing = base.edges.pop()
+    before = base.model_dump()
+
+    candidate = apply_repair(_base_patch(base, add_edges=[missing.model_dump()]), modifier)
+
+    assert workflow_validator.validate(candidate).is_valid
+    assert candidate.edges == [missing]
+    diff = compare_workflows(base, candidate)
+    assert diff.added_edges == [missing]
+    assert not diff.modified_nodes and not diff.modified_edges
+    assert base.model_dump() == before
