@@ -25,6 +25,7 @@ export const ExecutionMonitorPage: React.FC = () => {
   const {
     activeAgentName,
     currentExecution,
+    executionError,
     runAgentExecution,
     approveCurrentExecution,
     rejectCurrentExecution,
@@ -51,8 +52,9 @@ export const ExecutionMonitorPage: React.FC = () => {
     }
   }, [reloadCurrentExecution, refreshExecutionHistory, backendStatus]);
 
-  const isFailed = currentExecution?.status === 'failed' || repairState.isActive || repairState.stage !== 'idle';
-  const isRepaired = currentExecution?.status === 'repaired' || repairState.stage === 'completed' || repairReport !== null;
+  const isFailed = currentExecution?.status === 'failed' || (backendStatus === 'demo' && (repairState.isActive || repairState.stage !== 'idle'));
+  const isRepaired = backendStatus === 'demo' && (currentExecution?.status === 'repaired' || repairState.stage === 'completed' || repairReport !== null);
+  const isAwaitingApproval = Boolean(currentExecution?.steps.some((s) => s.status === 'waiting'));
 
   const repairSteps = [
     { number: 1, key: 'identifying', label: 'Problem identified', desc: 'Analyzed node configuration & execution trace' },
@@ -108,15 +110,17 @@ export const ExecutionMonitorPage: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2">
-          {/* Failure Scenario Simulator */}
-          <button
-            onClick={() => triggerFailureScenario()}
-            className="px-3.5 py-2 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-semibold border border-rose-200 transition-colors flex items-center gap-1.5"
-            title="Simulate a broken component to test Auto-Repair"
-          >
-            <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
-            <span>Simulate Failure</span>
-          </button>
+          {/* Failure Scenario Simulator (explicit demo mode only) */}
+          {backendStatus === 'demo' && (
+            <button
+              onClick={() => triggerFailureScenario()}
+              className="px-3.5 py-2 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-semibold border border-rose-200 transition-colors flex items-center gap-1.5"
+              title="Simulate a broken component to test Auto-Repair"
+            >
+              <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
+              <span>Simulate Failure</span>
+            </button>
+          )}
 
           {/* Re-run button */}
           <button
@@ -161,12 +165,23 @@ export const ExecutionMonitorPage: React.FC = () => {
         </div>
       )}
 
+      {/* Live Execution Error Banner (no synthetic execution ID) */}
+      {!currentExecution && executionError && (
+        <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 flex items-start gap-3">
+          <AlertCircle className="w-5 h-5 text-rose-600 flex-shrink-0 mt-0.5" />
+          <div>
+            <h4 className="text-sm font-bold text-rose-900">Execution Unavailable</h4>
+            <p className="text-xs text-rose-700 mt-0.5">{executionError}</p>
+          </div>
+        </div>
+      )}
+
       {/* Execution Summary Metadata Card */}
       <div className="p-6 rounded-3xl bg-[#FFFFFF] border border-[#E6E5E2] shadow-card grid grid-cols-2 sm:grid-cols-4 gap-4">
         <div className="space-y-1">
           <span className="text-xs text-[#8D8D8D] font-medium">Execution ID</span>
           <div className="text-base font-bold text-[#111111] font-mono">
-            {currentExecution?.id || 'exec-9821'}
+            {currentExecution?.id || 'Not started'}
           </div>
           <span className="text-[11px] text-[#8D8D8D]">{activeAgentName}</span>
         </div>
@@ -179,15 +194,35 @@ export const ExecutionMonitorPage: React.FC = () => {
                 <span className="w-2 h-2 rounded-full bg-amber-500 animate-ping" />
                 Processing
               </span>
+            ) : !currentExecution && executionError ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-rose-50 text-rose-800 border border-rose-200">
+                <AlertCircle className="w-3.5 h-3.5 text-rose-600" />
+                Failed
+              </span>
+            ) : !currentExecution ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-[#F1F0EE] text-[#8D8D8D] border border-[#E6E5E2]">
+                <Clock className="w-3.5 h-3.5 text-[#8D8D8D]" />
+                Idle
+              </span>
+            ) : isAwaitingApproval ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                <Clock className="w-3.5 h-3.5 text-amber-600" />
+                Awaiting Approval
+              </span>
             ) : isFailed && repairState.stage !== 'completed' ? (
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-rose-50 text-rose-800 border border-rose-200">
                 <AlertCircle className="w-3.5 h-3.5 text-rose-600" />
-                Needs Fix
+                Failed
               </span>
             ) : isRepaired ? (
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
                 Auto-Repaired
+              </span>
+            ) : currentExecution.status === 'running' ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                <Clock className="w-3.5 h-3.5 text-amber-600" />
+                Running
               </span>
             ) : (
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
@@ -197,7 +232,15 @@ export const ExecutionMonitorPage: React.FC = () => {
             )}
           </div>
           <span className="text-[11px] text-[#8D8D8D]">
-            {isRepaired ? 'Repaired in 1 attempt' : '100% verified'}
+            {!currentExecution
+              ? executionError
+                ? 'Server request failed'
+                : 'Not started'
+              : isRepaired
+              ? 'Repaired in demo mode'
+              : currentExecution.status === 'completed'
+              ? 'Execution finished'
+              : currentExecution.errorSnippet || 'Active run'}
           </span>
         </div>
 
@@ -205,22 +248,24 @@ export const ExecutionMonitorPage: React.FC = () => {
           <span className="text-xs text-[#8D8D8D] font-medium">Start Time</span>
           <div className="text-base font-bold text-[#111111] flex items-center gap-1.5">
             <Clock className="w-4 h-4 text-[#8D8D8D]" />
-            <span>{currentExecution?.startedAt || 'Today at 14:22'}</span>
+            <span>{currentExecution?.startedAt || '—'}</span>
           </div>
-          <span className="text-[11px] text-[#8D8D8D]">Trigger: {currentExecution?.triggerType || 'Manual Run'}</span>
+          <span className="text-[11px] text-[#8D8D8D]">Trigger: {currentExecution?.triggerType || '—'}</span>
         </div>
 
         <div className="space-y-1">
           <span className="text-xs text-[#8D8D8D] font-medium">Duration</span>
           <div className="text-base font-bold text-[#111111]">
-            {currentExecution?.duration || '2.1s'}
+            {currentExecution?.duration || '—'}
           </div>
-          <span className="text-[11px] text-emerald-700 font-medium">Latency optimized</span>
+          <span className="text-[11px] text-[#8D8D8D] font-medium">
+            {currentExecution ? 'Measured run time' : '—'}
+          </span>
         </div>
       </div>
 
-      {/* AUTONOMOUS WORKFLOW SELF-REPAIR CARD (Core Differentiator) */}
-      {(isFailed || repairState.stage !== 'idle' || repairReport) && (
+      {/* AUTONOMOUS WORKFLOW SELF-REPAIR CARD (Explicit demo simulation only) */}
+      {backendStatus === 'demo' && (isFailed || repairState.stage !== 'idle' || repairReport) && (
         <div className="p-6 sm:p-7 rounded-3xl bg-[#FAF5F1] border-2 border-[#CF8047] shadow-card space-y-6 animate-in slide-in-from-top-4 duration-300">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#CF8047]/30">
             <div className="flex items-center gap-3">
@@ -263,7 +308,7 @@ export const ExecutionMonitorPage: React.FC = () => {
                 What Happened (Problem Found)
               </p>
               <p className="font-bold text-xs text-[#111111]">
-                {repairState.problemFound || 'The AI Assistant component is missing its instructions.'}
+                {repairState.problemFound || '—'}
               </p>
             </div>
 
@@ -272,7 +317,7 @@ export const ExecutionMonitorPage: React.FC = () => {
                 Why It Failed (Root Cause)
               </p>
               <p className="text-xs text-[#8D8D8D] leading-relaxed">
-                {repairState.whyItHappened || 'The LLM component requires instructions before it can evaluate the candidate resume.'}
+                {repairState.whyItHappened || '—'}
               </p>
             </div>
 
@@ -281,7 +326,7 @@ export const ExecutionMonitorPage: React.FC = () => {
                 How We Fix It (Suggested Fix)
               </p>
               <p className="text-xs text-[#111111] font-medium leading-relaxed">
-                {repairState.suggestedFix || 'Automatically inject candidate scoring instructions and re-run verification.'}
+                {repairState.suggestedFix || '—'}
               </p>
             </div>
           </div>

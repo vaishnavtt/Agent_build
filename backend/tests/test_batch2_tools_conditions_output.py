@@ -397,3 +397,98 @@ async def test_diamond_join_output_value_from_taken_branch():
     states_std = {log.node_id: log.status for log in r_std.node_logs}
     assert states_std["n_vip"] == ExecutionStatus.SKIPPED
     assert states_std["n_std"] == ExecutionStatus.SUCCESS
+
+
+# ===========================================================================
+# M4-13 — OutputNodeHandler falsy preservation & explicit None fallback
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value",
+    [False, 0, ""],
+    ids=["boolean-false", "numeric-zero", "empty-string"],
+)
+async def test_output_preserves_falsy_values_in_json(value):
+    """OutputNodeHandler must preserve False, 0, and '' rather than falling
+    back to secondary keys or the raw incoming_data dict."""
+    from app.engine.handlers.output_node import OutputNodeHandler
+    handler = OutputNodeHandler()
+    node = {"id": "n_out", "config": {"outputFormat": "json"}}
+    out = await handler.execute(
+        node,
+        {"output": value, "text": "fallback-should-not-win"},
+        _ctx(),
+    )
+    assert out["result"] == value
+    assert type(out["result"]) is type(value)
+
+
+@pytest.mark.asyncio
+async def test_output_none_falls_back_to_secondary_keys_or_incoming_dict():
+    """Explicit None on 'output' means absent and follows the fallback order."""
+    from app.engine.handlers.output_node import OutputNodeHandler
+    handler = OutputNodeHandler()
+    node = {"id": "n_out", "config": {"outputFormat": "json"}}
+
+    out_resp = await handler.execute(
+        node,
+        {"output": None, "response": "from-response", "result": "from-result"},
+        _ctx(),
+    )
+    assert out_resp["result"] == "from-response"
+
+    raw_payload = {"output": None, "custom": 123}
+    out_raw = await handler.execute(node, raw_payload, _ctx())
+    assert out_raw["result"] == raw_payload
+
+
+@pytest.mark.asyncio
+async def test_output_falsy_values_with_text_and_markdown_formats():
+    """Text and Markdown formats must still render falsy primary values."""
+    from app.engine.handlers.output_node import OutputNodeHandler
+    handler = OutputNodeHandler()
+
+    out_text = await handler.execute(
+        {"id": "n_out", "config": {"outputFormat": "text"}},
+        {"output": False, "text": "Fallback"},
+        _ctx(),
+    )
+    assert out_text["result"] == "False"
+
+    out_md = await handler.execute(
+        {"id": "n_out", "config": {"outputFormat": "markdown"}},
+        {"output": 0, "text": "Fallback"},
+        _ctx(),
+    )
+    assert out_md["result"] == "### Workflow Result\n\n0"
+
+
+@pytest.mark.asyncio
+async def test_input_to_output_end_to_end_preserves_false_and_zero():
+    """End-to-end Input -> Output graph preserves False and 0 without lossy coercion."""
+    wf_false = {
+        "id": "wf_e2e_false",
+        "nodes": [
+            {"id": "n_in", "type": "Input", "name": "In", "config": {"inputType": "boolean"}},
+            {"id": "n_out", "type": "Output", "name": "Out", "config": {"outputFormat": "json"}},
+        ],
+        "edges": [{"id": "e1", "source": "n_in", "target": "n_out"}],
+    }
+    rep_false = await execution_engine.execute(wf_false, {"n_in": False})
+    assert rep_false.status == ExecutionStatus.SUCCESS
+    assert rep_false.result["result"] is False
+
+    wf_zero = {
+        "id": "wf_e2e_zero",
+        "nodes": [
+            {"id": "n_in", "type": "Input", "name": "In", "config": {"inputType": "number"}},
+            {"id": "n_out", "type": "Output", "name": "Out", "config": {"outputFormat": "json"}},
+        ],
+        "edges": [{"id": "e1", "source": "n_in", "target": "n_out"}],
+    }
+    rep_zero = await execution_engine.execute(wf_zero, {"n_in": 0})
+    assert rep_zero.status == ExecutionStatus.SUCCESS
+    assert rep_zero.result["result"] == 0
+    assert type(rep_zero.result["result"]) is int

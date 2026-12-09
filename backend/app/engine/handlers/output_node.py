@@ -18,13 +18,11 @@ class OutputNodeHandler(BaseNodeHandler):
         _, _, config = get_node_meta(node, "Output")
         output_format = str(config.get("outputFormat", "json")).lower()
 
-        primary_result = (
-            incoming_data.get("output")
-            or incoming_data.get("response")
-            or incoming_data.get("result")
-            or incoming_data.get("text")
-            or incoming_data
-        )
+        primary_result: Any = incoming_data
+        for key in ("output", "response", "result", "text"):
+            if key in incoming_data and incoming_data[key] is not None:
+                primary_result = incoming_data[key]
+                break
 
         formatted_result: Any
         if output_format == "text":
