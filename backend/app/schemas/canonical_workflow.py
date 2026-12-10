@@ -1,7 +1,6 @@
-"""Typed graph models used by the internal workflow transformation services."""
-
+from datetime import datetime
 from typing import List, Dict, Any, Optional, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
 NodeType = Literal[
     "Input",
@@ -49,7 +48,34 @@ class WorkflowConfigurationSchema(BaseModel):
     )
 
 
-class WorkflowBase(BaseModel):
+class RequirementsBaselineReference(BaseModel):
+    """Producer reference to an immutable baseline, without an assertion of authorization."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    baseline_id: str = Field(strict=True, pattern=r"^bl-[0-9a-f]{16}$")
+    baseline_digest: str = Field(strict=True, pattern=r"^[0-9a-f]{64}$")
+
+
+class WorkflowBaselineCarrier(BaseModel):
+    requirements_baseline: Optional[RequirementsBaselineReference] = Field(default=None, frozen=True)
+
+    @field_validator("requirements_baseline")
+    @classmethod
+    def require_pair_if_present(cls, reference):
+        if reference is None:
+            raise ValueError("Omit requirements_baseline for a graph without a baseline.")
+        return reference
+
+    @model_serializer(mode="wrap")
+    def serialize_baseline(self, handler):
+        payload = handler(self)
+        if self.requirements_baseline is None:
+            payload.pop("requirements_baseline", None)
+        return payload
+
+
+class WorkflowBase(WorkflowBaselineCarrier):
     name: str = Field(..., min_length=1, max_length=120)
     description: Optional[str] = None
     version: str = "1.0.0"
@@ -61,3 +87,13 @@ class WorkflowBase(BaseModel):
 
 class WorkflowCreate(WorkflowBase):
     pass
+
+
+class WorkflowRead(WorkflowBase):
+    id: str
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True

@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app.main import create_app
 from app.schemas.canonical_workflow import WorkflowConfigurationSchema
 from app.services.workflow import (
     compare_workflows,
@@ -39,7 +39,7 @@ def test_comparison_reports_layout_change_without_mutating_original():
 
 
 def test_baseline_legacy_graph_round_trips_without_mounting_batch_routes():
-    with TestClient(app) as client:
+    with TestClient(create_app(assembly_routes=False)) as client:
         routes = client.get("/openapi.json").json()["paths"]
         assert "/api/v1/workflows/generate" not in routes
         assert "/api/v1/workflows/{workflow_id}/validate-full" not in routes

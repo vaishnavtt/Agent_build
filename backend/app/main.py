@@ -5,7 +5,7 @@ from fastapi.responses import RedirectResponse
 from app.core.config import settings
 from app.database.base import Base
 from app.database.session import engine
-from app.api.v1.router import api_v1_router
+from app.api.v1.router import api_v1_router, create_api_router
 
 # Ensure all database tables exist on module load
 Base.metadata.create_all(bind=engine)
@@ -18,30 +18,31 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(
-    title=settings.PROJECT_NAME,
-    version=settings.VERSION,
-    description="AgentForge AI - Autonomous visual workflow builder & execution engine backend.",
-    docs_url="/docs",
-    redoc_url="/redoc",
-    openapi_url="/openapi.json",
-    lifespan=lifespan,
-)
+def create_app(*, assembly_routes: bool = True) -> FastAPI:
+    app = FastAPI(
+        title=settings.PROJECT_NAME,
+        version=settings.VERSION,
+        description="AgentForge AI - Autonomous visual workflow builder & execution engine backend.",
+        docs_url="/docs",
+        redoc_url="/redoc",
+        openapi_url="/openapi.json",
+        lifespan=lifespan,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.BACKEND_CORS_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    router = api_v1_router if assembly_routes else create_api_router(assembly_routes=False)
+    app.include_router(router, prefix=settings.API_V1_PREFIX)
 
-# Set up CORS middleware for frontend access
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.BACKEND_CORS_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+    @app.get("/", include_in_schema=False)
+    def root():
+        return RedirectResponse(url="/docs")
 
-# Mount API routers
-app.include_router(api_v1_router, prefix=settings.API_V1_PREFIX)
+    return app
 
 
-@app.get("/", include_in_schema=False)
-def root():
-    """Redirect root to OpenAPI interactive documentation."""
-    return RedirectResponse(url="/docs")
+app = create_app()

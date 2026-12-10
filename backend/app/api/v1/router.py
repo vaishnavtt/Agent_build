@@ -1,8 +1,16 @@
 from fastapi import APIRouter
-from app.api.v1.endpoints import health, workflows
 
-api_v1_router = APIRouter()
+from app.api.v1.endpoints import health, official_generation, repair, workflows
 
-# Include endpoint routers
-api_v1_router.include_router(health.router, tags=["Health"])
-api_v1_router.include_router(workflows.router, prefix="/workflows", tags=["Workflows"])
+
+def create_api_router(*, assembly_routes: bool) -> APIRouter:
+    router = APIRouter()
+    router.include_router(health.router, tags=["Health"])
+    if assembly_routes:
+        router.include_router(official_generation.router, prefix="/workflows", tags=["Workflows"])
+        router.include_router(repair.router, prefix="/repair", tags=["Repair"])
+    router.include_router(workflows.router, prefix="/workflows", tags=["Workflows"])
+    return router
+
+
+api_v1_router = create_api_router(assembly_routes=True)
