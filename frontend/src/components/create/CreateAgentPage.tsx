@@ -331,7 +331,7 @@ export const CreateAgentPage: React.FC = () => {
                       <p className="text-[10px] text-[#777777] mt-0.5">{st.description}</p>
                       {isDone && (
                         <p className="text-[10px] text-emerald-700 font-semibold mt-1">
-                          âœ“ {st.detail}
+                          <Check className="inline h-3 w-3" aria-hidden="true" /> {st.detail}
                         </p>
                       )}
                     </div>
