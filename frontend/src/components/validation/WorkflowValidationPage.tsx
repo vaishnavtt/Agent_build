@@ -22,6 +22,7 @@ import { ElevatedButton } from '../common/ElevatedButton';
 
 export const WorkflowValidationPage: React.FC = () => {
   const {
+    backendStatus,
     activeAgentName,
     nodes,
     edges,
@@ -39,6 +40,15 @@ export const WorkflowValidationPage: React.FC = () => {
   } = useWorkflow();
 
   const [activeTab, setActiveTab] = useState<'overview' | 'structural' | 'requirements' | 'tests'>('overview');
+
+  if (backendStatus !== 'demo') {
+    return (
+      <section className="max-w-5xl mx-auto space-y-3">
+        <h1 className="text-2xl font-extrabold">Workflow verification</h1>
+        <p>Verification is unavailable until the reliability service is connected.</p>
+      </section>
+    );
+  }
 
   const errorCount = validationIssues.filter((i) => i.severity === 'error').length;
   const warningCount = validationIssues.filter((i) => i.severity === 'warning').length;
@@ -60,7 +70,7 @@ export const WorkflowValidationPage: React.FC = () => {
           </p>
         </div>
         <span className="text-[11px] font-bold text-[#B15F2C]">
-          {readinessPercent}% Verified
+          Demo · Simulated checks
         </span>
       </div>
 

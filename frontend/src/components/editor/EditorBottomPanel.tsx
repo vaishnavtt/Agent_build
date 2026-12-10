@@ -17,6 +17,7 @@ type TabType = 'results' | 'tests' | 'logs' | 'issues';
 
 export const EditorBottomPanel: React.FC = () => {
   const {
+    backendStatus,
     testCases,
     runTestCases,
     isTesting,
@@ -64,7 +65,7 @@ export const EditorBottomPanel: React.FC = () => {
             }`}
           >
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-            <span>Tests ({testCases.length})</span>
+            <span>{backendStatus === 'demo' ? 'Demo tests' : 'Verification unavailable'}</span>
           </button>
 
           <button
@@ -107,7 +108,7 @@ export const EditorBottomPanel: React.FC = () => {
 
         {/* Action controls */}
         <div className="flex items-center gap-2">
-          {activeTab === 'tests' && isOpen && (
+          {activeTab === 'tests' && isOpen && backendStatus === 'demo' && (
             <ElevatedButton
               variant="secondary"
               size="sm"
