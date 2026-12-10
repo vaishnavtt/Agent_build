@@ -157,6 +157,7 @@ export interface AgentTemplate {
 }
 
 export interface AgentSummary {
+  metadata?: import('../utils/workflowGeneration').WorkflowMetadata;
   id: string;
   name: string;
   description: string;
