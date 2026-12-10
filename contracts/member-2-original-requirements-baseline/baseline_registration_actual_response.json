@@ -1,0 +1,26 @@
+{
+  "authoritative_member1_registration": {
+    "status": "BLOCKED",
+    "member1_branch": "origin/feat/m2-backend-workflow-crud",
+    "member1_commit_sha": "6165c83ab765adb70c867e75657fb1a15226243e",
+    "reason": "Member 1 backend exposes workflow/revision CRUD and security principals only; no immutable original-requirements baseline registration endpoint or storage table exists on M1 branch."
+  },
+  "local_m2_compatibility_bind_capture": {
+    "endpoint": "POST /api/v1/agents/baselines/bind",
+    "http_status": 201,
+    "authority": "local_compatibility_only",
+    "request_body": {
+      "baseline_id": "bl-cfcce7d439f725a5",
+      "workflow_id": "wf-baseline-handoff-verify",
+      "revision_id": "rev-1",
+      "baseline_digest": "cfcce7d439f725a5a315a03369d4c3814c0ba5f8892450b7f4fa3f1afebf9959"
+    },
+    "response_body": {
+      "status": "bound",
+      "workflow_id": "wf-baseline-handoff-verify",
+      "revision_id": "rev-1",
+      "baseline_id": "bl-cfcce7d439f725a5",
+      "baseline_digest": "cfcce7d439f725a5a315a03369d4c3814c0ba5f8892450b7f4fa3f1afebf9959"
+    }
+  }
+}

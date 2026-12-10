@@ -570,3 +570,78 @@ class BaselineLookupResponse(BaseModel):
     acceptance_criteria: List[AcceptanceCriterion] = Field(default_factory=list)
     edge_cases: List[EdgeCaseScenario] = Field(default_factory=list)
     test_scenarios: List[TestScenario] = Field(default_factory=list)
+
+
+BASELINE_SCHEMA_VERSION = "1.0.0"
+EXECUTION_PLAN_COMPATIBILITY_VERSION = "1.1.0"
+
+
+class OriginalRequirementsSummary(BaseModel):
+    """Preserved natural-language user prompt, clarifications, inclusions, exclusions, and constraints."""
+
+    original_text: str = Field(..., min_length=1, description="Exact verbatim original user request")
+    source_text_digest: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    project_objective: str = Field(..., min_length=1)
+    clarification_answers: Dict[str, str] = Field(default_factory=dict)
+    clarification_fingerprint: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    inclusions: List[str] = Field(default_factory=list)
+    exclusions: List[str] = Field(default_factory=list)
+    requested_output_format: Optional[str] = Field(default=None)
+    explicit_conditions: List[Dict[str, Any]] = Field(default_factory=list)
+    thresholds_and_constraints: List[str] = Field(default_factory=list)
+    required_tools: List[str] = Field(default_factory=list)
+    prohibited_tools: List[str] = Field(default_factory=list)
+    ambiguities: List[str] = Field(default_factory=list)
+    contradictions: List[str] = Field(default_factory=list)
+
+
+class BaselineStructuredRequirementItem(BaseModel):
+    """Stable, deterministic structured requirement record independent of downstream task order."""
+
+    requirement_id: str = Field(..., pattern=r"^REQ-\d{2,}$")
+    category: Literal["input", "processing", "output", "threshold", "approval", "constraint", "tool"]
+    description: str = Field(..., min_length=1)
+    source_reference: str = Field(default="original_text")
+    explicit_constraints: List[str] = Field(default_factory=list)
+    required_behavior: str = Field(..., min_length=1)
+    expected_outcome: str = Field(default="")
+    target_field: Optional[str] = Field(default=None)
+    operator: Optional[str] = Field(default=None)
+    value: Optional[Any] = Field(default=None)
+    values: List[str] = Field(default_factory=list)
+    required: bool = Field(default=True)
+
+
+class BaselineTypedCriterionItem(BaseModel):
+    """Immutable acceptance criterion derived from original requirements with stable ID."""
+
+    criterion_id: str = Field(..., pattern=r"^AC\d+$")
+    requirement_id: str = Field(..., pattern=r"^REQ-\d{2,}$")
+    description: str = Field(..., min_length=1)
+    assertion: str = Field(..., min_length=1)
+    operator: Optional[str] = Field(default=None)
+    expected_value: Optional[Any] = Field(default=None)
+    expected: Dict[str, Any] = Field(default_factory=dict)
+    verification_intent: str = Field(..., min_length=1)
+    example_type: Literal["positive", "negative", "boundary"] = Field(default="positive")
+
+
+class OriginalRequirementsBaselinePayload(BaseModel):
+    """
+    Member 2 Producer Schema for Original Requirements Baseline (Baseline Schema v1.0.0).
+    Explicitly separates local compatibility digests from Member 1 authoritative persistence.
+    """
+
+    baseline_schema_version: str = Field(default=BASELINE_SCHEMA_VERSION)
+    execution_plan_schema_version: str = Field(default=EXECUTION_PLAN_COMPATIBILITY_VERSION)
+    baseline_authority: Literal["local_compatibility_only", "member1_authoritative"] = Field(
+        default="local_compatibility_only",
+        description="Distinguishes local M2 compatibility identity/digest from Member 1 authoritative storage",
+    )
+    baseline_id: Optional[str] = Field(default=None, pattern=r"^bl-[0-9a-f]{16}$")
+    baseline_digest: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    original_requirements: OriginalRequirementsSummary
+    structured_requirements: List[BaselineStructuredRequirementItem] = Field(default_factory=list)
+    acceptance_criteria: List[BaselineTypedCriterionItem] = Field(default_factory=list)
+    edge_cases: List[EdgeCaseScenario] = Field(default_factory=list)
+    test_scenarios: List[TestScenario] = Field(default_factory=list)

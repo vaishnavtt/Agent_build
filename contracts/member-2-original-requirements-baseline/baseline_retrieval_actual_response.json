@@ -1,0 +1,209 @@
+{
+  "authoritative_member1_retrieval": {
+    "status": "BLOCKED",
+    "member1_branch": "origin/feat/m2-backend-workflow-crud",
+    "member1_commit_sha": "6165c83ab765adb70c867e75657fb1a15226243e",
+    "reason": "Member 1 has no authoritative baseline retrieval endpoint (/api/v1/baselines/...) or M1 ownership-scoped baseline table."
+  },
+  "local_m2_compatibility_lookup_capture": {
+    "endpoint": "GET /api/v1/agents/baselines/wf-baseline-handoff-verify/rev-1",
+    "http_status": 200,
+    "authority": "local_compatibility_only",
+    "response_body": {
+      "baseline_id": "bl-cfcce7d439f725a5",
+      "baseline_digest": "cfcce7d439f725a5a315a03369d4c3814c0ba5f8892450b7f4fa3f1afebf9959",
+      "source_text_digest": "2c38d8d7c6b2a20f26016d2726bef1ba2f00526d609bb2281efa34630e76aea5",
+      "workflow_id": "wf-baseline-handoff-verify",
+      "revision_id": "rev-1",
+      "parent_baseline_id": null,
+      "original_text": "Build an echo workflow for pasted text in raw_text format with no Document Reader, no LLM, no tools, no Human Approval, and no external effects.",
+      "project_objective": "Build an echo workflow for pasted text in raw_text format with no Document Reader, no LLM, no too...",
+      "clarification_answers": {},
+      "requirements": {
+        "functional": [
+          "Ingest and validate source input: Pasted plain text payload",
+          "Generate deliverable in 'raw_text' format: Formatted raw_text output"
+        ],
+        "non_functional": [
+          "Execution respects exact topological dependencies and DAG order",
+          "Strict adherence to M3 canonical components and M4 registered tools",
+          "Immutable original requirement baseline preserved across clarification turns"
+        ],
+        "inputs": [
+          "Pasted plain text payload"
+        ],
+        "processing": [
+          "Ingest Pasted plain text payload",
+          "Pass input directly to output without LLM or external side effects in 'raw_text' format"
+        ],
+        "outputs": [
+          "Formatted raw_text output"
+        ],
+        "expected_outputs": [
+          "Formatted raw_text output"
+        ],
+        "tools": [],
+        "constraints": [
+          "Output format MUST be 'raw_text'",
+          "Explicitly excluded components/capabilities: document_reader, human_approval, llm, tools"
+        ],
+        "requirement_records": [
+          {
+            "requirement_id": "REQ-01",
+            "category": "input",
+            "description": "Ingest and validate source input: Pasted plain text payload",
+            "fields": [],
+            "target_field": null,
+            "operator": null,
+            "threshold_value": null,
+            "required": true
+          },
+          {
+            "requirement_id": "REQ-02",
+            "category": "output",
+            "description": "Generate deliverable in 'raw_text' format: Formatted raw_text output",
+            "fields": [],
+            "target_field": "outputFormat",
+            "operator": "equals",
+            "threshold_value": "raw_text",
+            "required": true
+          }
+        ],
+        "typed_constraints": [
+          {
+            "constraint_id": "CON-01",
+            "constraint_type": "output_format",
+            "description": "Output format MUST strictly equal 'raw_text'",
+            "target_field": "outputFormat",
+            "operator": "equals",
+            "value": "raw_text",
+            "values": [],
+            "required": true
+          },
+          {
+            "constraint_id": "CON-02",
+            "constraint_type": "restriction",
+            "description": "Explicitly prohibited components/capabilities: document_reader, human_approval, llm, tools",
+            "target_field": "excluded_capabilities",
+            "operator": "excludes_all",
+            "value": [
+              "document_reader",
+              "human_approval",
+              "llm",
+              "tools"
+            ],
+            "values": [
+              "document_reader",
+              "human_approval",
+              "llm",
+              "tools"
+            ],
+            "required": true
+          }
+        ]
+      },
+      "acceptance_criteria": [
+        {
+          "id": "AC1",
+          "criterion_id": "AC1",
+          "requirement_id": "REQ-01",
+          "criteria": "System must accept valid input payload for 'Build an echo workflow for pasted text in raw_text format wi'.",
+          "assertion": "System must accept valid input payload for 'Build an echo workflow for pasted text in raw_text format wi'.",
+          "description": "Input node validates non-empty required input.",
+          "pass_condition": "Valid input payload accepted without validation errors.",
+          "expected": {
+            "type": "string"
+          },
+          "sample_input": {
+            "text": "Sample input content requiring processing and summary."
+          },
+          "expected_type": "string",
+          "required_fields": null,
+          "expected_value": null,
+          "operator": null,
+          "min_value": null,
+          "max_value": null,
+          "min_length": 1,
+          "max_length": null,
+          "expected_branch": null,
+          "expected_approval_state": null,
+          "example_type": "positive"
+        },
+        {
+          "id": "AC2",
+          "criterion_id": "AC2",
+          "requirement_id": "REQ-02",
+          "criteria": "System must produce final output strictly in 'raw_text' format.",
+          "assertion": "Final output adheres to 'raw_text' outputFormat.",
+          "description": "Validates Output node configuration format 'raw_text'.",
+          "pass_condition": "Final deliverable generated cleanly as 'raw_text'.",
+          "expected": {
+            "type": "string"
+          },
+          "sample_input": null,
+          "expected_type": "string",
+          "required_fields": null,
+          "expected_value": null,
+          "operator": null,
+          "min_value": null,
+          "max_value": null,
+          "min_length": 1,
+          "max_length": null,
+          "expected_branch": null,
+          "expected_approval_state": null,
+          "example_type": "positive"
+        }
+      ],
+      "edge_cases": [
+        {
+          "scenario_id": "EC1",
+          "description": "Missing or empty input payload",
+          "input_condition": "Empty object {} or blank input text submitted",
+          "expected_behavior": "Input component raises safe validation rejection error",
+          "expected_result": "SAFE_REJECTION with clear missing-input explanation",
+          "sample_input": {},
+          "expected_outcome": "SAFE_REJECTION",
+          "severity": "High"
+        },
+        {
+          "scenario_id": "EC2",
+          "description": "Upstream LLM provider timeout or rate limit",
+          "input_condition": "Gemini returns HTTP 429 rate limit or request exceeds timeout budget",
+          "expected_behavior": "Bounded retry within limit; deterministic fallback without spoofing Gemini",
+          "expected_result": "Degraded or deterministic fallback status recorded cleanly",
+          "sample_input": null,
+          "expected_outcome": null,
+          "severity": "Medium"
+        }
+      ],
+      "test_scenarios": [
+        {
+          "test_id": "TS1",
+          "requirement_id": "AC1",
+          "test_description": "Verify safe rejection of empty or missing required input",
+          "test_input": {},
+          "expected_output": "Validation error indicating missing required input",
+          "expected_status": "FAILURE",
+          "expected_outcome": "SAFE_REJECTION",
+          "pass_fail_condition": "Execution safely rejects empty input without crashing",
+          "scenario_type": "negative",
+          "assert_exact_output": null
+        },
+        {
+          "test_id": "TS2",
+          "requirement_id": "AC2",
+          "test_description": "Verify nominal output generation in 'raw_text' format",
+          "test_input": {
+            "text": "Sample valid input payload"
+          },
+          "expected_output": "Valid raw_text deliverable",
+          "expected_status": "SUCCESS",
+          "expected_outcome": "SUCCESS",
+          "pass_fail_condition": "Output generated successfully in 'raw_text' format",
+          "scenario_type": "positive",
+          "assert_exact_output": null
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,567 @@
+{
+  "$defs": {
+    "BaselineStructuredRequirementItem": {
+      "description": "Stable, deterministic structured requirement record independent of downstream task order.",
+      "properties": {
+        "requirement_id": {
+          "pattern": "^REQ-\\d{2,}$",
+          "title": "Requirement Id",
+          "type": "string"
+        },
+        "category": {
+          "enum": [
+            "input",
+            "processing",
+            "output",
+            "threshold",
+            "approval",
+            "constraint",
+            "tool"
+          ],
+          "title": "Category",
+          "type": "string"
+        },
+        "description": {
+          "minLength": 1,
+          "title": "Description",
+          "type": "string"
+        },
+        "source_reference": {
+          "default": "original_text",
+          "title": "Source Reference",
+          "type": "string"
+        },
+        "explicit_constraints": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Explicit Constraints",
+          "type": "array"
+        },
+        "required_behavior": {
+          "minLength": 1,
+          "title": "Required Behavior",
+          "type": "string"
+        },
+        "expected_outcome": {
+          "default": "",
+          "title": "Expected Outcome",
+          "type": "string"
+        },
+        "target_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Field"
+        },
+        "operator": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Operator"
+        },
+        "value": {
+          "anyOf": [
+            {},
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value"
+        },
+        "values": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Values",
+          "type": "array"
+        },
+        "required": {
+          "default": true,
+          "title": "Required",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "requirement_id",
+        "category",
+        "description",
+        "required_behavior"
+      ],
+      "title": "BaselineStructuredRequirementItem",
+      "type": "object"
+    },
+    "BaselineTypedCriterionItem": {
+      "description": "Immutable acceptance criterion derived from original requirements with stable ID.",
+      "properties": {
+        "criterion_id": {
+          "pattern": "^AC\\d+$",
+          "title": "Criterion Id",
+          "type": "string"
+        },
+        "requirement_id": {
+          "pattern": "^REQ-\\d{2,}$",
+          "title": "Requirement Id",
+          "type": "string"
+        },
+        "description": {
+          "minLength": 1,
+          "title": "Description",
+          "type": "string"
+        },
+        "assertion": {
+          "minLength": 1,
+          "title": "Assertion",
+          "type": "string"
+        },
+        "operator": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Operator"
+        },
+        "expected_value": {
+          "anyOf": [
+            {},
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Value"
+        },
+        "expected": {
+          "additionalProperties": true,
+          "title": "Expected",
+          "type": "object"
+        },
+        "verification_intent": {
+          "minLength": 1,
+          "title": "Verification Intent",
+          "type": "string"
+        },
+        "example_type": {
+          "default": "positive",
+          "enum": [
+            "positive",
+            "negative",
+            "boundary"
+          ],
+          "title": "Example Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "criterion_id",
+        "requirement_id",
+        "description",
+        "assertion",
+        "verification_intent"
+      ],
+      "title": "BaselineTypedCriterionItem",
+      "type": "object"
+    },
+    "EdgeCaseScenario": {
+      "description": "Edge-case or invalid-input failure scenario to ensure workflow resilience.",
+      "properties": {
+        "scenario_id": {
+          "description": "Unique scenario ID e.g. EC1, EC2",
+          "title": "Scenario Id",
+          "type": "string"
+        },
+        "description": {
+          "description": "Description of the edge case or failure mode",
+          "title": "Description",
+          "type": "string"
+        },
+        "input_condition": {
+          "description": "Specific abnormal, boundary, or invalid input triggering the scenario",
+          "title": "Input Condition",
+          "type": "string"
+        },
+        "expected_behavior": {
+          "description": "Expected system handling (e.g. graceful error, fallback, human alert)",
+          "title": "Expected Behavior",
+          "type": "string"
+        },
+        "expected_result": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "",
+          "description": "Expected outcome or error response",
+          "title": "Expected Result"
+        },
+        "sample_input": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Typed sample input for Member 5",
+          "title": "Sample Input"
+        },
+        "expected_outcome": {
+          "anyOf": [
+            {
+              "enum": [
+                "SUCCESS",
+                "SAFE_REJECTION",
+                "WAITING_FOR_APPROVAL",
+                "UNVERIFIABLE_SEMANTIC"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Outcome"
+        },
+        "severity": {
+          "default": "Medium",
+          "description": "Severity level of the edge case impact",
+          "enum": [
+            "Low",
+            "Medium",
+            "High",
+            "Critical"
+          ],
+          "title": "Severity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "scenario_id",
+        "description",
+        "input_condition",
+        "expected_behavior"
+      ],
+      "title": "EdgeCaseScenario",
+      "type": "object"
+    },
+    "OriginalRequirementsSummary": {
+      "description": "Preserved natural-language user prompt, clarifications, inclusions, exclusions, and constraints.",
+      "properties": {
+        "original_text": {
+          "description": "Exact verbatim original user request",
+          "minLength": 1,
+          "title": "Original Text",
+          "type": "string"
+        },
+        "source_text_digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Source Text Digest",
+          "type": "string"
+        },
+        "project_objective": {
+          "minLength": 1,
+          "title": "Project Objective",
+          "type": "string"
+        },
+        "clarification_answers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Clarification Answers",
+          "type": "object"
+        },
+        "clarification_fingerprint": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Clarification Fingerprint",
+          "type": "string"
+        },
+        "inclusions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Inclusions",
+          "type": "array"
+        },
+        "exclusions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Exclusions",
+          "type": "array"
+        },
+        "requested_output_format": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Requested Output Format"
+        },
+        "explicit_conditions": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Explicit Conditions",
+          "type": "array"
+        },
+        "thresholds_and_constraints": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Thresholds And Constraints",
+          "type": "array"
+        },
+        "required_tools": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Required Tools",
+          "type": "array"
+        },
+        "prohibited_tools": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Prohibited Tools",
+          "type": "array"
+        },
+        "ambiguities": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Ambiguities",
+          "type": "array"
+        },
+        "contradictions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Contradictions",
+          "type": "array"
+        }
+      },
+      "required": [
+        "original_text",
+        "source_text_digest",
+        "project_objective",
+        "clarification_fingerprint"
+      ],
+      "title": "OriginalRequirementsSummary",
+      "type": "object"
+    },
+    "TestScenario": {
+      "description": "Automated test scenario for Member 5 testing module and validation.",
+      "properties": {
+        "test_id": {
+          "description": "Unique test scenario ID e.g. TS1, TS2",
+          "title": "Test Id",
+          "type": "string"
+        },
+        "requirement_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Linked criterion ID (AC1, ...) or unique requirement ID",
+          "title": "Requirement Id"
+        },
+        "test_description": {
+          "description": "Description of test purpose",
+          "title": "Test Description",
+          "type": "string"
+        },
+        "test_input": {
+          "default": "",
+          "description": "Sample test input payload or parameters",
+          "title": "Test Input"
+        },
+        "expected_output": {
+          "default": "",
+          "description": "Expected output or response payload",
+          "title": "Expected Output"
+        },
+        "expected_status": {
+          "default": "SUCCESS",
+          "description": "Expected execution status e.g. SUCCESS, FAILURE, ERROR, WAITING_FOR_APPROVAL",
+          "title": "Expected Status",
+          "type": "string"
+        },
+        "expected_outcome": {
+          "anyOf": [
+            {
+              "enum": [
+                "SUCCESS",
+                "SAFE_REJECTION",
+                "WAITING_FOR_APPROVAL",
+                "UNVERIFIABLE_SEMANTIC"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Outcome"
+        },
+        "pass_fail_condition": {
+          "description": "Measurable evaluation check to determine pass/fail",
+          "title": "Pass Fail Condition",
+          "type": "string"
+        },
+        "scenario_type": {
+          "default": "positive",
+          "description": "Scenario type for test stratification",
+          "enum": [
+            "positive",
+            "negative",
+            "edge_case"
+          ],
+          "title": "Scenario Type",
+          "type": "string"
+        },
+        "assert_exact_output": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "When True, Member 5 treats expected_output as mandatory exact-value assertion",
+          "title": "Assert Exact Output"
+        }
+      },
+      "required": [
+        "test_id",
+        "test_description",
+        "pass_fail_condition"
+      ],
+      "title": "TestScenario",
+      "type": "object"
+    }
+  },
+  "description": "Member 2 Producer Schema for Original Requirements Baseline (Baseline Schema v1.0.0).\nExplicitly separates local compatibility digests from Member 1 authoritative persistence.",
+  "properties": {
+    "baseline_schema_version": {
+      "default": "1.0.0",
+      "title": "Baseline Schema Version",
+      "type": "string"
+    },
+    "execution_plan_schema_version": {
+      "default": "1.1.0",
+      "title": "Execution Plan Schema Version",
+      "type": "string"
+    },
+    "baseline_authority": {
+      "default": "local_compatibility_only",
+      "description": "Distinguishes local M2 compatibility identity/digest from Member 1 authoritative storage",
+      "enum": [
+        "local_compatibility_only",
+        "member1_authoritative"
+      ],
+      "title": "Baseline Authority",
+      "type": "string"
+    },
+    "baseline_id": {
+      "anyOf": [
+        {
+          "pattern": "^bl-[0-9a-f]{16}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Baseline Id"
+    },
+    "baseline_digest": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Baseline Digest"
+    },
+    "original_requirements": {
+      "$ref": "#/$defs/OriginalRequirementsSummary"
+    },
+    "structured_requirements": {
+      "items": {
+        "$ref": "#/$defs/BaselineStructuredRequirementItem"
+      },
+      "title": "Structured Requirements",
+      "type": "array"
+    },
+    "acceptance_criteria": {
+      "items": {
+        "$ref": "#/$defs/BaselineTypedCriterionItem"
+      },
+      "title": "Acceptance Criteria",
+      "type": "array"
+    },
+    "edge_cases": {
+      "items": {
+        "$ref": "#/$defs/EdgeCaseScenario"
+      },
+      "title": "Edge Cases",
+      "type": "array"
+    },
+    "test_scenarios": {
+      "items": {
+        "$ref": "#/$defs/TestScenario"
+      },
+      "title": "Test Scenarios",
+      "type": "array"
+    }
+  },
+  "required": [
+    "original_requirements"
+  ],
+  "title": "OriginalRequirementsBaselinePayload",
+  "type": "object"
+}
