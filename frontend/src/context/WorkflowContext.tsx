@@ -37,6 +37,7 @@ import {
 } from '../data/mockData';
 import { isRepairScope, type RepairScope } from '../components/activity/repairApi';
 import { isSimulatedRecord, resolveHistoryForLiveMode } from '../utils/executionHistoryMode';
+import { requestGeneratedWorkflow, serializeWorkflowEdge, type WorkflowMetadata } from '../utils/workflowGeneration';
 
 export interface ToastMessage {
   id: string;
@@ -94,6 +95,7 @@ interface WorkflowContextType {
   loadTemplate: (template: AgentTemplate) => void;
   loadAgent: (agent: AgentSummary, revision?: ActiveRevision) => void;
   generateAgentFromPrompt: (prompt: string) => Promise<void>;
+  generateFromOfficialPlan: (plan: unknown) => Promise<void>;
   isGenerating: boolean;
   generationStep: number;
   testCases: TestCase[];
@@ -195,15 +197,35 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>('node-3');
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
 
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [generationStep, setGenerationStep] = useState(0);
+  const generationRequest = useRef<AbortController | null>(null);
+  const workflowMetadata = useRef<WorkflowMetadata>({});
+  const cancelGeneration = useCallback(() => {
+    const request = generationRequest.current;
+    generationRequest.current = null;
+    request?.abort();
+    setIsGenerating(false);
+    setGenerationStep(0);
+  }, []);
+
+  useEffect(() => () => {
+    const request = generationRequest.current;
+    generationRequest.current = null;
+    request?.abort();
+  }, []);
+
   // Undo / Redo History Stack
-  const historyRef = useRef<{ nodes: Node[]; edges: Edge[] }[]>([{ nodes: INITIAL_NODES, edges: INITIAL_EDGES }]);
+  const historyRef = useRef<{ nodes: Node[]; edges: Edge[]; metadata: WorkflowMetadata; name: string; prompt: string }[]>([
+    { nodes: INITIAL_NODES, edges: INITIAL_EDGES, metadata: {}, name: activeAgentName, prompt: activePrompt },
+  ]);
   const historyIndexRef = useRef<number>(0);
   const [canUndo, setCanUndo] = useState<boolean>(false);
   const [canRedo, setCanRedo] = useState<boolean>(false);
 
-  const pushHistory = useCallback((newNodes: Node[], newEdges: Edge[]) => {
+  const pushHistory = useCallback((newNodes: Node[], newEdges: Edge[], name = activeAgentName, prompt = activePrompt) => {
     const nextHistory = historyRef.current.slice(0, historyIndexRef.current + 1);
-    nextHistory.push({ nodes: newNodes, edges: newEdges });
+    nextHistory.push({ nodes: newNodes, edges: newEdges, metadata: workflowMetadata.current, name, prompt });
     if (nextHistory.length > 30) {
       nextHistory.shift();
     }
@@ -211,37 +233,14 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     historyIndexRef.current = nextHistory.length - 1;
     setCanUndo(historyIndexRef.current > 0);
     setCanRedo(false);
-  }, []);
-
-  const undo = useCallback(() => {
-    if (historyIndexRef.current > 0) {
-      historyIndexRef.current -= 1;
-      const targetState = historyRef.current[historyIndexRef.current];
-      setNodes(targetState.nodes);
-      setEdges(targetState.edges);
-      setCanUndo(historyIndexRef.current > 0);
-      setCanRedo(historyIndexRef.current < historyRef.current.length - 1);
-    }
-  }, [setNodes, setEdges]);
-
-  const redo = useCallback(() => {
-    if (historyIndexRef.current < historyRef.current.length - 1) {
-      historyIndexRef.current += 1;
-      const targetState = historyRef.current[historyIndexRef.current];
-      setNodes(targetState.nodes);
-      setEdges(targetState.edges);
-      setCanUndo(true);
-      setCanRedo(historyIndexRef.current < historyRef.current.length - 1);
-    }
-  }, [setNodes, setEdges]);
+  }, [activeAgentName, activePrompt]);
 
   // Sidebar & Modal states
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
   const [isHelpOpen, setIsHelpOpen] = useState<boolean>(false);
 
   // AI Prompt Generation State
-  const isGenerating = false;
-  const generationStep = 0;
+
 
   // Validation, Requirement Coverage & Testing
   const [validationIssues, setValidationIssues] = useState<ValidationIssue[]>([]);
@@ -648,19 +647,61 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     localStorage.removeItem('agentforge_last_exec');
   }, []);
 
+  const undo = useCallback(() => {
+    if (historyIndexRef.current > 0) {
+      historyIndexRef.current -= 1;
+      const targetState = historyRef.current[historyIndexRef.current];
+      cancelGeneration();
+      changeExecutionView();
+      workflowMetadata.current = targetState.metadata;
+      setActiveAgentName(targetState.name);
+      setActivePrompt(targetState.prompt);
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      setNodes(targetState.nodes);
+      setEdges(targetState.edges);
+      setCanUndo(historyIndexRef.current > 0);
+      setCanRedo(historyIndexRef.current < historyRef.current.length - 1);
+    }
+  }, [cancelGeneration, changeExecutionView, setNodes, setEdges]);
+
+  const redo = useCallback(() => {
+    if (historyIndexRef.current < historyRef.current.length - 1) {
+      historyIndexRef.current += 1;
+      const targetState = historyRef.current[historyIndexRef.current];
+      cancelGeneration();
+      changeExecutionView();
+      workflowMetadata.current = targetState.metadata;
+      setActiveAgentName(targetState.name);
+      setActivePrompt(targetState.prompt);
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      setNodes(targetState.nodes);
+      setEdges(targetState.edges);
+      setCanUndo(true);
+      setCanRedo(historyIndexRef.current < historyRef.current.length - 1);
+    }
+  }, [cancelGeneration, changeExecutionView, setNodes, setEdges]);
+
   const resetWorkflow = useCallback(() => {
+    cancelGeneration();
+    workflowMetadata.current = {};
+    setSelectedEdgeId(null);
     changeExecutionView();
     setNodes(INITIAL_NODES);
     setEdges(INITIAL_EDGES);
     setActiveAgentName('Resume Evaluation Agent');
     setSelectedNodeId('node-3');
-    pushHistory(INITIAL_NODES, INITIAL_EDGES);
+    pushHistory(INITIAL_NODES, INITIAL_EDGES, 'Resume Evaluation Agent');
     showToast('Workflow Reset', 'Restored initial candidate evaluation workflow', 'info');
-  }, [setNodes, setEdges, pushHistory, showToast, changeExecutionView]);
+  }, [cancelGeneration, setNodes, setEdges, pushHistory, showToast, changeExecutionView]);
 
   const saveWorkflow = useCallback(() => {
     try {
-      localStorage.setItem('agentforge_active_workflow', JSON.stringify({ nodes, edges, activeAgentName, activePrompt }));
+      localStorage.setItem('agentforge_active_workflow', JSON.stringify({
+        nodes, edges: edges.map((edge) => ({ ...edge, ...serializeWorkflowEdge(edge) })),
+        activeAgentName, activePrompt, ...workflowMetadata.current,
+      }));
       showToast('Workflow Saved', `"${activeAgentName}" was saved locally`, 'success');
     } catch {
       showToast('Workflow Saved', 'Workflow configuration saved in memory', 'success');
@@ -668,32 +709,77 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, [nodes, edges, activeAgentName, activePrompt, showToast]);
 
   const loadTemplate = useCallback((template: AgentTemplate) => {
+    cancelGeneration();
+    workflowMetadata.current = {};
+    setSelectedEdgeId(null);
     changeExecutionView();
     setActiveAgentName(template.name);
     setActivePrompt(template.samplePrompt);
     setNodes(template.nodes);
     setEdges(template.edges);
     setSelectedNodeId(template.nodes[0]?.id || null);
-    pushHistory(template.nodes, template.edges);
+    pushHistory(template.nodes, template.edges, template.name, template.samplePrompt);
     setCurrentPage('editor');
     showToast('Template Loaded', `Loaded "${template.name}" into Studio`, 'success');
-  }, [setNodes, setEdges, pushHistory, showToast, changeExecutionView]);
+  }, [cancelGeneration, setNodes, setEdges, pushHistory, showToast, changeExecutionView]);
 
   const loadAgent = useCallback((agent: AgentSummary, revision?: ActiveRevision) => {
+    cancelGeneration();
+    workflowMetadata.current = {};
+    setSelectedEdgeId(null);
     changeExecutionView(revision);
     setActiveAgentName(agent.name);
     setNodes(agent.nodes);
     setEdges(agent.edges);
     setSelectedNodeId(agent.nodes[0]?.id || null);
-    pushHistory(agent.nodes, agent.edges);
+    pushHistory(agent.nodes, agent.edges, agent.name);
     setCurrentPage('editor');
     showToast('Agent Loaded', `Opened "${agent.name}" in Studio`, 'success');
-  }, [setNodes, setEdges, pushHistory, showToast, changeExecutionView]);
+  }, [cancelGeneration, setNodes, setEdges, pushHistory, showToast, changeExecutionView]);
 
-  // The versioned planner-to-graph migration is pending on this base.
   const generateAgentFromPrompt = useCallback(async (_prompt: string) => {
-    showToast('Workflow Generation Unavailable', 'The workflow generator is not connected. Your current workflow is unchanged.', 'warning');
+    showToast('Prompt Planning Unavailable', 'This deployment does not expose a prompt planner. Submit an official Member 2 plan instead.', 'warning');
   }, [showToast]);
+
+  const generateFromOfficialPlan = useCallback(async (plan: unknown) => {
+    generationRequest.current?.abort();
+    const request = new AbortController();
+    generationRequest.current = request;
+    setIsGenerating(true);
+    setGenerationStep(1);
+    const timeout = setTimeout(() => request.abort(new DOMException('Generation timed out.', 'TimeoutError')), 15000);
+    try {
+      const generated = await requestGeneratedWorkflow('/api/v1', plan, request.signal);
+      if (generationRequest.current !== request || request.signal.aborted) return;
+
+      changeExecutionView();
+      workflowMetadata.current = generated.metadata;
+      const prompt = plan && typeof plan === 'object' && 'original_text' in plan && typeof plan.original_text === 'string'
+        ? plan.original_text : '';
+      setActiveAgentName(generated.name);
+      setActivePrompt(prompt);
+      setNodes(generated.nodes);
+      setEdges(generated.edges);
+      setSelectedNodeId(generated.nodes[1]?.id ?? generated.nodes[0].id);
+      setSelectedEdgeId(null);
+      pushHistory(generated.nodes, generated.edges, generated.name, prompt);
+      setGenerationStep(4);
+      showToast('Agent Generated', generated.name, 'success');
+    } catch (error) {
+      if (generationRequest.current !== request) return;
+      setGenerationStep(0);
+      const message = request.signal.reason?.name === 'TimeoutError'
+        ? 'Generation timed out.'
+        : error instanceof Error ? error.message : 'Workflow generation failed.';
+      showToast('Generation Unavailable', message, 'warning');
+    } finally {
+      clearTimeout(timeout);
+      if (generationRequest.current === request) {
+        generationRequest.current = null;
+        setIsGenerating(false);
+      }
+    }
+  }, [changeExecutionView, setNodes, setEdges, pushHistory, showToast]);
 
   // Calculate Real Dynamic Validation Metrics
   const calculateValidation = useCallback(() => {
@@ -938,7 +1024,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             workflow: {
               id: activeAgentName.toLowerCase().replace(/[^a-z0-9_-]/g, '-'),
               name: activeAgentName,
-              version: '1.0.0',
+              version: workflowMetadata.current.version ?? '1.0.0',
               nodes: nodes.map((node) => {
                 const d = (node.data || {}) as any;
                 return {
@@ -949,16 +1035,14 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   position: node.position,
                 };
               }),
-              edges: edges.map((e) => ({
-                id: e.id,
-                source: e.source,
-                target: e.target,
-                sourceHandle: e.sourceHandle || undefined,
-                targetHandle: e.targetHandle || undefined,
-              })),
+              edges: edges.map(serializeWorkflowEdge),
+              description: workflowMetadata.current.description,
+              tags: workflowMetadata.current.tags,
+              requirements_baseline: workflowMetadata.current.requirements_baseline,
               configuration: {
                 timeoutSeconds: 300,
                 collectMetrics: true,
+                ...workflowMetadata.current.configuration,
               },
             },
             inputs: {},
@@ -1610,6 +1694,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         loadTemplate,
         loadAgent,
         generateAgentFromPrompt,
+        generateFromOfficialPlan,
         isGenerating,
         generationStep,
         testCases: backendStatus === 'demo' ? testCases : [],
