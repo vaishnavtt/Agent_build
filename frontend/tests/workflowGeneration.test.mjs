@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
-import { NodeChangeset } from '@xyflow/react';
+import { NodeChangeset, ReactFlow } from '@xyflow/react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { createRoot } from 'react-dom/client';
 import { createServer } from 'vite';
 
@@ -65,6 +66,7 @@ let server;
 let WorkflowProvider;
 let useWorkflow;
 let serializeWorkflowEdge;
+let CustomWorkflowNode;
 
 test.before(async () => {
   installDomShims();
@@ -74,6 +76,7 @@ test.before(async () => {
   });
   ({ WorkflowProvider, useWorkflow } = await server.ssrLoadModule('/src/context/WorkflowContext.tsx'));
   ({ serializeWorkflowEdge } = await server.ssrLoadModule('/src/utils/workflowGeneration.ts'));
+  ({ CustomWorkflowNode } = await server.ssrLoadModule('/src/components/editor/CustomWorkflowNode.tsx'));
 });
 test.after(async () => server?.close());
 
@@ -247,4 +250,66 @@ test('official request forwards the complete plan unchanged and does not retry',
   await React.act(async () => harness.current().generateFromOfficialPlan(plan));
   assert.equal(harness.requests.length, 1);
   assert.match(harness.current().toasts.at(-1).description, /baseline verification is unavailable/);
+});
+
+
+test('custom nodes render the canonical handle IDs in registry order', () => {
+  for (const [componentType, inputs, outputs] of [
+    ['Input', [], ['output']],
+    ['LLM', ['prompt', 'context'], ['response', 'tokens']],
+    ['Document Reader', ['filePath'], ['content', 'metadata']],
+    ['Tool', ['params'], ['result', 'error']],
+    ['Condition', ['input'], ['true', 'false']],
+    ['Human Approval', ['payload'], ['approved', 'rejected']],
+    ['Output', ['input'], []],
+  ]) {
+    const node = { id: 'node', type: 'canonical', position: { x: 0, y: 0 }, width: 256, height: 140,
+      data: { componentType, label: componentType, status: 'ready', config: {} } };
+    const markup = renderToStaticMarkup(React.createElement(WorkflowProvider, null,
+      React.createElement(ReactFlow, { nodes: [node], edges: [], nodeTypes: { canonical: CustomWorkflowNode },
+        width: 600, height: 400 })));
+    assert.deepEqual(Array.from(markup.matchAll(/data-handleid="([^"]+)"/g), (match) => match[1]), [...inputs, ...outputs]);
+    for (const port of inputs) assert.ok(markup.includes('aria-label="Input: ' + port + '"'));
+    for (const port of outputs) assert.ok(markup.includes('aria-label="Output: ' + port + '"'));
+  }
+});
+
+test('local reload restores graph metadata and rejects a malformed saved graph without replacing the canvas', async (t) => {
+  const harness = await mount(t, () => ok({ ...graph, id: 'existing-workflow-id' }));
+  await React.act(async () => harness.current().generateFromOfficialPlan({ ...pair, original_text: 'Echo' }));
+  const snapshot = await saved(harness);
+  const previous = { name: 'Manual template', samplePrompt: '', nodes: harness.current().nodes, edges: harness.current().edges };
+  await React.act(async () => harness.current().loadTemplate(previous));
+  await React.act(async () => harness.current().reloadLocalWorkflow());
+  const restored = await saved(harness);
+  assert.deepEqual(restored, snapshot);
+  localStorage.setItem('agentforge_active_workflow', JSON.stringify({
+    ...snapshot, requirements_baseline: { baseline_id: pair.baseline_id },
+  }));
+  const nodes = harness.current().nodes;
+  await React.act(async () => harness.current().reloadLocalWorkflow());
+  assert.equal(harness.current().nodes, nodes);
+  assert.deepEqual(await saved(harness), snapshot);
+});
+
+test('loadAgent restores selected metadata and legacy connections do not inherit a baseline', async (t) => {
+  const harness = await mount(t, () => ok());
+  await React.act(async () => harness.current().generateFromOfficialPlan({ ...pair, original_text: 'Echo' }));
+  const { nodes, edges } = harness.current();
+  const selected = { id: 'selected', name: 'Selected', description: 'Description', nodes, edges,
+    metadata: { version: '2.1.0', requirements_baseline: pair, configuration: graph.configuration } };
+  await React.act(async () => harness.current().loadAgent(selected));
+  const snapshot = await saved(harness);
+  assert.equal(snapshot.id, 'selected');
+  assert.equal(snapshot.description, 'Description');
+  assert.equal(snapshot.version, '2.1.0');
+  assert.deepEqual(snapshot.requirements_baseline, pair);
+  const legacy = edges.map(({ sourceHandle, targetHandle, ...edge }) => edge);
+  await React.act(async () => harness.current().loadAgent({ id: 'legacy', name: 'Legacy', nodes, edges: legacy }));
+  const historical = await saved(harness);
+  assert.equal(historical.id, 'legacy');
+  assert.equal(historical.requirements_baseline, undefined);
+  assert.ok(historical.edges.every((edge) => edge.sourceHandle === undefined && edge.targetHandle === undefined));
+  await React.act(async () => harness.current().undo());
+  assert.deepEqual((await saved(harness)).requirements_baseline, pair);
 });

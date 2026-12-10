@@ -4,6 +4,7 @@ import type { ComponentType } from '../types';
 export type RequirementsBaseline = Readonly<{ baseline_id: string; baseline_digest: string }>;
 
 export interface WorkflowMetadata {
+  id?: string;
   description?: string | null;
   version?: string;
   tags?: string[];
@@ -53,6 +54,7 @@ export function decodeGeneratedWorkflow(value: unknown) {
   const workflow = object(value);
   const name = id(workflow.name);
   const metadata: WorkflowMetadata = {};
+  if ('id' in workflow) metadata.id = id(workflow.id);
   if ('description' in workflow) metadata.description = optionalString(workflow.description);
   if ('version' in workflow) metadata.version = id(workflow.version);
   if ('tags' in workflow) metadata.tags = strings(workflow.tags);
@@ -100,6 +102,36 @@ export function decodeGeneratedWorkflow(value: unknown) {
     };
   });
   return { name, metadata, nodes, edges };
+}
+
+// Local history stores canvas nodes. Normalize the saved shape before using
+// the same validation as generated graphs, and never restore execution status.
+export function decodeLocalWorkflow(value: unknown) {
+  const saved = object(value);
+  if (!Array.isArray(saved.nodes) || !Array.isArray(saved.edges)) {
+    throw new Error('Invalid stored workflow graph.');
+  }
+  return decodeGeneratedWorkflow({
+    ...saved,
+    name: saved.activeAgentName,
+    nodes: saved.nodes.map((entry) => {
+      const node = object(entry);
+      const data = object(node.data);
+      return {
+        id: node.id, type: data.componentType, name: data.label, position: node.position,
+        description: data.description, config: data.config,
+        inputHandles: data.inputHandles, outputHandles: data.outputHandles,
+      };
+    }),
+    edges: saved.edges.map((entry) => {
+      const edge = object(entry);
+      const edgeData = edge.data === undefined ? {} : object(edge.data);
+      if ('condition' in edge && 'condition' in edgeData && edge.condition !== edgeData.condition) {
+        throw new Error('Conflicting stored edge conditions.');
+      }
+      return { ...edge, condition: 'condition' in edge ? edge.condition : edgeData.condition };
+    }),
+  });
 }
 
 export function serializeWorkflowEdge(edge: Edge) {

@@ -37,7 +37,7 @@ import {
 } from '../data/mockData';
 import { isRepairScope, type RepairScope } from '../components/activity/repairApi';
 import { isSimulatedRecord, resolveHistoryForLiveMode } from '../utils/executionHistoryMode';
-import { requestGeneratedWorkflow, serializeWorkflowEdge, type WorkflowMetadata } from '../utils/workflowGeneration';
+import { decodeLocalWorkflow, requestGeneratedWorkflow, serializeWorkflowEdge, type WorkflowMetadata } from '../utils/workflowGeneration';
 
 export interface ToastMessage {
   id: string;
@@ -92,6 +92,7 @@ interface WorkflowContextType {
   redo: () => void;
   resetWorkflow: () => void;
   saveWorkflow: () => void;
+  reloadLocalWorkflow: () => void;
   loadTemplate: (template: AgentTemplate) => void;
   loadAgent: (agent: AgentSummary, revision?: ActiveRevision) => void;
   generateAgentFromPrompt: (prompt: string) => Promise<void>;
@@ -322,7 +323,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               id: item.execution_id,
               agentId: item.workflow_id,
               agentName: item.workflow_id,
-              startedAt: item.started_at ? new Date(item.started_at).toLocaleString() : '—',
+              startedAt: item.started_at ? new Date(item.started_at).toLocaleString() : 'â€”',
               duration: `${((m.total_duration_ms || 0) / 1000).toFixed(2)}s`,
               status: statusMap[item.status] || 'running',
               triggerType: 'Live Backend Execution (FastAPI)',
@@ -333,7 +334,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       }
     } catch {
-      // Network failure: fetched stays null — handled below (M4-25).
+      // Network failure: fetched stays null â€” handled below (M4-25).
     }
     // M4-25 demo-to-live isolation: on success, replace with server records;
     // on failure, strip ALL simulated records so a failed live request can
@@ -413,7 +414,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         id: item.execution_id,
         agentId: item.workflow_id,
         agentName: item.workflow_id,
-        startedAt: item.started_at ? new Date(item.started_at).toLocaleString() : '—',
+        startedAt: item.started_at ? new Date(item.started_at).toLocaleString() : 'â€”',
         duration: `${((m.total_duration_ms || 0) / 1000).toFixed(2)}s`,
         status: statusMap[item.status] || 'running',
         triggerType: 'Live Backend Execution (FastAPI)',
@@ -704,9 +705,34 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }));
       showToast('Workflow Saved', `"${activeAgentName}" was saved locally`, 'success');
     } catch {
-      showToast('Workflow Saved', 'Workflow configuration saved in memory', 'success');
+      showToast('Save Failed', 'The browser could not save this workflow locally.', 'warning');
     }
   }, [nodes, edges, activeAgentName, activePrompt, showToast]);
+
+  const reloadLocalWorkflow = useCallback(() => {
+    try {
+      const raw = localStorage.getItem('agentforge_active_workflow');
+      if (raw === null) throw new Error('There is no saved local workflow.');
+      const saved = JSON.parse(raw);
+      const workflow = decodeLocalWorkflow(saved);
+      const prompt = saved.activePrompt ?? '';
+      if (typeof prompt !== 'string') throw new Error('The saved prompt is invalid.');
+
+      cancelGeneration();
+      changeExecutionView();
+      workflowMetadata.current = workflow.metadata;
+      setActiveAgentName(workflow.name);
+      setActivePrompt(prompt);
+      setNodes(workflow.nodes);
+      setEdges(workflow.edges);
+      setSelectedNodeId(workflow.nodes[0]?.id ?? null);
+      setSelectedEdgeId(null);
+      pushHistory(workflow.nodes, workflow.edges, workflow.name, prompt);
+      showToast('Local Workflow Loaded', workflow.name, 'success');
+    } catch (error) {
+      showToast('Local Reload Failed', error instanceof Error ? error.message : 'The saved workflow is invalid.', 'warning');
+    }
+  }, [cancelGeneration, changeExecutionView, pushHistory, setNodes, setEdges, showToast]);
 
   const loadTemplate = useCallback((template: AgentTemplate) => {
     cancelGeneration();
@@ -724,15 +750,29 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, [cancelGeneration, setNodes, setEdges, pushHistory, showToast, changeExecutionView]);
 
   const loadAgent = useCallback((agent: AgentSummary, revision?: ActiveRevision) => {
+    let workflow: ReturnType<typeof decodeLocalWorkflow>;
+    try {
+      workflow = decodeLocalWorkflow({
+        description: agent.description, ...agent.metadata, id: revision?.workflow_id ?? agent.metadata?.id ?? agent.id,
+        activeAgentName: agent.name, nodes: agent.nodes, edges: agent.edges,
+      });
+    } catch {
+      showToast('Agent Load Failed', 'The selected workflow or its metadata is invalid.', 'warning');
+      return;
+    }
     cancelGeneration();
-    workflowMetadata.current = {};
+    workflowMetadata.current = workflow.metadata;
+    const selectedEdges = workflow.edges.map((edge, index) => ({
+      ...agent.edges[index],
+      data: { ...agent.edges[index].data, ...edge.data },
+    }));
     setSelectedEdgeId(null);
     changeExecutionView(revision);
     setActiveAgentName(agent.name);
     setNodes(agent.nodes);
-    setEdges(agent.edges);
+    setEdges(selectedEdges);
     setSelectedNodeId(agent.nodes[0]?.id || null);
-    pushHistory(agent.nodes, agent.edges, agent.name);
+    pushHistory(agent.nodes, selectedEdges, agent.name);
     setCurrentPage('editor');
     showToast('Agent Loaded', `Opened "${agent.name}" in Studio`, 'success');
   }, [cancelGeneration, setNodes, setEdges, pushHistory, showToast, changeExecutionView]);
@@ -1022,7 +1062,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         try {
           const payload = {
             workflow: {
-              id: activeAgentName.toLowerCase().replace(/[^a-z0-9_-]/g, '-'),
+              id: workflowMetadata.current.id ?? activeAgentName.toLowerCase().replace(/[^a-z0-9_-]/g, '-'),
               name: activeAgentName,
               version: workflowMetadata.current.version ?? '1.0.0',
               nodes: nodes.map((node) => {
@@ -1691,6 +1731,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         redo,
         resetWorkflow,
         saveWorkflow,
+        reloadLocalWorkflow,
         loadTemplate,
         loadAgent,
         generateAgentFromPrompt,
