@@ -310,6 +310,138 @@ identity or trusted provenance. Candidate verification also requires
 `side_effect_safe is True`; no tested side-effect-safety capability is
 integrated. Candidate execution and production recovery must remain disabled.
 
+## Authoritative execution-ledger follow-up
+
+The latest fetched `origin/integration/assembly-dec10` is
+`0aa374951a8c3cba7ad4fd86575d3bf925fe89eb`. It contains the M3 frontend
+integration after the approved checkpoint, but no shared M1 execution service,
+verified principal provider, revision model, or execution-ledger claim
+interface. The M4 adapter branch remains at `ebf6bd491caef92a13574e740dc324894ad0fa47`;
+the original dirty `member-4` checkout was not modified.
+
+The separate `origin/feat/m2-backend-workflow-crud` branch was inspected as a
+candidate upstream implementation. It is not merged into the common branch and
+does not provide an acceptable execution ledger:
+
+- `app.core.security.get_current_principal(...) -> HostPrincipal` accepts
+  `X-Principal-ID`/`X-User-ID`, maps arbitrary non-empty bearer tokens to
+  principal IDs, and falls back to `default-owner`. It sets
+  `is_authenticated=True` without verifying a host-issued identity. This is
+  implemented in that feature branch but is not a verified authentication
+  binding and must not be used by the M4 adapter.
+- `authorize_workflow_owner(workflow, principal) -> None` is present, but it
+  trusts that principal and allows workflows with `owner_id == "default-owner"`
+  through. It does not repair the missing verified-principal guarantee.
+- `WorkflowService.get_revision(workflow_id: str, revision_id: str) ->
+  Optional[WorkflowRevisionModel]` returns a revision model with a stored
+  `snapshot`, but takes no principal and performs no authorization. Numeric
+  strings match either the revision ID or revision number. It is not an
+  authorized exact-revision reader.
+- The candidate `WorkflowExecutionModel` has a server row ID, workflow and
+  optional revision IDs, status, input/output/error data, duration, node logs,
+  and provider/token telemetry. It has no authenticated owner binding,
+  idempotency key, canonical input digest, or execution-start reservation.
+  `WorkflowService.get_execution` and `update_execution` are not transactional
+  request-level idempotency operations. The execution GET endpoint checks
+  workflow ownership only after lookup; the list endpoint does not pass an
+  owner filter.
+- `WorkflowRecoveryModel.idempotency_key` is unique and
+  `WorkflowService.reserve_recovery(workflow_id, reserve_in)` checks that
+  recovery table. This is recovery-attempt idempotency, not execution
+  idempotency bound to owner + workflow + immutable revision + input digest.
+  It cannot reserve an execution or authorize an execution receipt.
+
+The existing M4 `ExecutionService.claim_execution_start(execution_id:
+str, idempotency_key: Optional[str] = None) -> bool` in the preserved
+`member-4` checkout only updates that row from `PENDING` to `RUNNING` and
+commits. The `idempotency_key` argument is not read or persisted; the
+`WorkflowExecutionModel` there has no idempotency-key or input-digest column.
+It prevents two claims for one pre-created execution ID, but it does not
+deduplicate separate requests that create different execution IDs. This
+M4-owned service is also absent from the latest common branch, so it cannot be
+bound here without importing a second persistence path.
+
+### Required shared interface and coordination status
+
+No Member 1 acceptance or agreement is recorded in repository evidence.
+Accordingly, the M4 protocol below remains a proposed integration contract,
+not an accepted M1 API:
+
+```python
+def claim(
+    *,
+    owner_id: str,
+    workflow_id: str,
+    workflow_revision_id: str,
+    idempotency_key: str,
+    input_digest: str,
+) -> ExecutionClaim: ...
+
+def persist_terminal(
+    claim: ExecutionClaim,
+    report: RunnerReport,
+) -> PersistedExecutionReceipt: ...
+
+def get_authorized_receipt(
+    principal: HostPrincipal,
+    execution_id: str,
+) -> PersistedExecutionReceipt | None: ...
+```
+
+`ExecutionClaim` must return a server-issued execution ID and the exact owner,
+workflow, revision, key, and digest binding, plus a state that distinguishes
+new claim, in-progress duplicate, completed duplicate, and conflicting
+reuse. A database uniqueness constraint and transaction must atomically
+reserve the full identity across workers. An identical retry must return the
+same execution ID without another runner dispatch; any changed owner, workflow,
+revision, or digest for the same key must conflict. Terminal persistence must
+atomically store terminal status, actual output, node logs, and metrics against
+that claim. Authorized readback must enforce owner authorization and survive
+process restart. Reservation, write, and read failures must propagate and
+never produce success.
+
+The M1-owned verified-principal provider and authorized immutable-revision
+reader are also still required before `claim` can be called. M4 has not wired
+the feature-branch implementations because their current security and
+authorization behavior does not satisfy those guarantees. Member 1
+coordination/contract confirmation remains pending; no agreement is inferred
+from branch contents. M4 execution must remain fail-closed, and M5 is not a
+prerequisite to creating an M4 terminal receipt.
+
+**Required acceptance integration test:** against the accepted shared
+authentication, revision, and database services, submit the same authorized
+owner/workflow/revision/key/digest concurrently from independent sessions and
+prove exactly one runner dispatch and one stable execution ID; prove a changed
+digest conflicts without dispatch; persist actual output/logs/metrics; restart
+the application and read the same receipt as its owner; prove an unrelated
+authenticated user is denied. Repeat execution without registering or
+configuring any M5 evaluator to prove M4 receipt creation is independent.
+
+### Follow-up verification
+
+- M4 adapter tests in this worktree:
+  `python -m pytest -q tests/test_member4_authorized_execution_adapter.py`:
+  **exit 0, 35 passed**. These remain fixture-based.
+- Existing M4 engine/lifecycle tests in the preserved `member-4` checkout:
+  `python -m pytest -q tests/test_execution_engine.py
+  tests/test_execution_engine_advanced.py tests/test_lifecycle_restart_m4.py`:
+  **exit 0, 59 passed, 1 Starlette deprecation warning**, using a disposable
+  SQLite database outside the checkout. This verifies existing M4 behavior,
+  not binding to the common-branch services.
+- A disposable-SQLite service repro created two distinct pending execution
+  IDs and called `claim_execution_start(..., idempotency_key="same-key")` for
+  each. Both returned `True`. This confirms that the current per-execution
+  status compare-and-set does not enforce request-key idempotency; it does not
+  establish shared-ledger atomicity.
+- Focused frontend execution tests:
+  `node --test tests/executionHistoryIsolation.test.mjs
+  tests/executionMonitorTruthfulness.test.mjs`: **exit 0, 23 passed**. The test
+  process logged that WebSocket port 24678 was already in use; no test failed.
+- No shared-service integration, cross-user denial, request-level concurrent
+  idempotency, accepted M1 contract, or end-to-end execution test was possible:
+  the required backend services are not on the common branch. No M5 evaluator
+  was used or required by these M4 checks.
+
 ## Verification evidence and publication scope
 
 - Repository/checkpoint/worktree checks: passed; branch starts at the exact
