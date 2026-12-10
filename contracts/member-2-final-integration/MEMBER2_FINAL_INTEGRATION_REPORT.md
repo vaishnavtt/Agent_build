@@ -3,20 +3,24 @@
 - **Repository:** `https://github.com/vaishnavtt/Agent_build.git`
 - **Assigned Branch:** `member-2`
 - **Role:** Member 2 – AI Requirement Analysis & Agent Architect
-- **Latest Code Commit Verified:** `07cafb9a085a160460c18cf8da796ec90b7f9811b` (`HEAD == origin/member-2` prior to adding `contracts/member-2-final-integration/`)
+- **Latest Published Handoff Commit (`member-2`):** `1ad5aeee4a27d296610ea95ffc4bcfe18244d5e7` (latest Member 2 code commit: `07cafb9a085a160460c18cf8da796ec90b7f9811b`)
 - **Additional Member 2 Source Changes Needed:** **None** — Member 2 producer implementation, schemas, validation, and regression tests are complete.
 
 ---
 
 ## 1. Peer Branch Status Summary
 
+Latest branches verified via `git fetch --all --prune` (`2026-12-10`, read-only):
+
 | Member | Branch & Commit Inspected (Read-Only) | Status | Empirical Evidence / Finding |
 |---|---|---|---|
-| **Member 2** | `member-2` @ `07cafb9` | **PASS** | `ExecutionPlanResponse` (`1.1.0`), `OriginalRequirementsBaselinePayload` (`1.0.0`), strict canonical SHA-256 (`bl-<16hex>` / `<64hex>`), baseline reference validation, and 95 passing backend tests (`5/5` frontend handoff tests). |
-| **Member 1** | `origin/feat/m2-backend-workflow-crud` @ `6165c83` | **BLOCKED** | Has workflow/revision CRUD & `HostPrincipal` auth, but lacks baseline tables, register/retrieve endpoints, `requirements_baseline` DTO fields, and revision inheritance. Isolated SQLite test proved M1 **strips** `requirements_baseline` from flat DTOs, `workflow_json.metadata`, `rev1.snapshot`, `rev2.snapshot`, and `WorkflowRead`. |
-| **Member 3** | `origin/feat/member-3-workflow-generation` @ `4995afc` | **PASS** (in-process) / **BLOCKED** (public HTTP) | In-process generation, `to_react_flow`, `from_react_flow`, `to_workflow_definition`, `from_workflow_definition`, and `WorkflowModifier` preserve exact `requirements_baseline` and `conn_T1_T2`. Public `POST /api/v1/workflows/generate` returns `HTTP 503 BASELINE_VERIFICATION_UNAVAILABLE` (fail-closed awaiting M1) and `HTTP 422 EXECUTION_PLAN_NOT_READY` on contradictory plans. |
+| **Member 2** | `member-2` @ `1ad5aee` (code at `07cafb9`) | **PASS** | `ExecutionPlanResponse` (`1.1.0`), `OriginalRequirementsBaselinePayload` (`1.0.0`), strict canonical SHA-256 (`bl-<16hex>` / `<64hex>`), baseline reference validation, and 95 passing backend tests (`5/5` frontend handoff tests). |
+| **Member 1** | `origin/feat/m2-backend-workflow-crud` @ `6165c83` | **BLOCKED** | Has workflow/revision CRUD & `HostPrincipal` auth, but lacks baseline tables, register/retrieve endpoints, `requirements_baseline` DTO fields, and revision inheritance. Isolated SQLite test proved M1 **strips** `requirements_baseline` from flat DTOs, `workflow_json.metadata`, `rev1.snapshot`, `rev2.snapshot`, and `WorkflowRead` (root cause: `WorkflowService.create_workflow` hardcodes `workflow_json=None`, and `restore_revision` copies only `nodes`/`edges`/`configuration`). |
+| **Member 3** | `origin/feat/member-3-workflow-generation` @ `4995afc` (and `origin/integration/assembly-dec10` @ `0aa3749`) | **PASS** (in-process) / **BLOCKED** (public HTTP) | In-process generation, `to_react_flow`, `from_react_flow`, `to_workflow_definition`, `from_workflow_definition`, and `WorkflowModifier` preserve exact `requirements_baseline` and `conn_T1_T2`. Public `POST /api/v1/workflows/generate` (both `4995afc` and `0aa3749` `official_generation.py`) returns `HTTP 503 BASELINE_VERIFICATION_UNAVAILABLE` (fail-closed awaiting M1 `AuthorizedPlanReader`) and rejects non-ready/contradictory plans with `HTTP 422`. |
 | **Member 5** | `origin/member-5` @ `a114aee` | **PASS** (in-process DTO & IDs) / **BLOCKED** (authoritative lookup) | `TestCaseGenerator.generate` consumed M2 `StructuredRequirementsInput` + M3 Echo workflow, emitting 4 test cases with preserved `criterion_ids=['AC1', 'AC2', None, None]` and `req_ids=['REQ-01', 'REQ-02', None, None]` without mutating criteria. Authoritative retrieval from M1 is absent. |
 | **Member 6** | `origin/feature/member6-self-repair` @ `52b0e5d` | **PASS** (envelope shape) / **BLOCKED** (production wiring) | M3 canonical `metadata["requirements_baseline"]` matches M6 `consumer_adapter._baseline(graph)` exact 2 keys `{"baseline_id", "baseline_digest"}`. Production `RequirementsSource` & `RecoveryVerification` remain pending M1/M4/M5 wiring. |
+
+> **Integration Boundary Note:** Passing in-process DTO/transform checks do **not** establish complete end-to-end production lifecycle pass; Stages 4, 5, 6 (public HTTP `503`), 8, 9, and 11 remain **BLOCKED** pending Member 1, 3, 5, and 6 integration.
 
 ---
 
@@ -40,7 +44,7 @@
 
 ## 3. Remaining Blockers & Next Action by Owner
 
-1. **Member 1 (`origin/feat/m2-backend-workflow-crud` @ `6165c83`):** Implement authoritative immutable baseline storage, `HostPrincipal`-scoped register & lookup routes, `requirements_baseline` support in `WorkflowCreate`/`WorkflowRead`/`WorkflowModel`/`WorkflowRevisionModel` (without stripping `metadata.requirements_baseline`), and revision inheritance across update/promote/restore.
+1. **Member 1 (`origin/feat/m2-backend-workflow-crud` @ `6165c83`):** Implement authoritative immutable baseline storage, `HostPrincipal`-scoped register & lookup routes, canonical UTF-8 SHA-256 verification (`^bl-[0-9a-f]{16}$` / `^[0-9a-f]{64}$`), fix `WorkflowService.create_workflow` (`workflow_json=None` bug stripping `metadata.requirements_baseline`), add `requirements_baseline` to `WorkflowCreate`/`WorkflowRead`/`WorkflowModel`/`WorkflowRevisionModel`, and preserve baseline inheritance across `update_workflow`/`promote_revision`/`restore_revision`. Full 12-item spec delivered in [`MEMBER1_IMPLEMENTATION_SPEC.md`](./MEMBER1_IMPLEMENTATION_SPEC.md).
 2. **Member 3 (`origin/feat/member-3-workflow-generation` @ `4995afc`):** Replace `_require_authoritative_baseline_verification()` with Member 1's lookup once available, persist `requirements_baseline` through Member 1 workflow save, and coordinate `shared/types.ts` TS metadata update.
 3. **Member 5 (`origin/member-5` @ `a114aee`):** Consume authoritative `StructuredRequirementsInput` from Member 1's scoped lookup endpoint rather than caller-only payloads.
 4. **Member 6 (`origin/feature/member6-self-repair` @ `52b0e5d`):** Connect `RequirementsSource.get_original_requirements` to Member 1's authoritative lookup and wire M4/M5 recovery adapters.
