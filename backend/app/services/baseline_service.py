@@ -10,6 +10,7 @@ Coordinates immutable original baseline persistence and retrieval across:
 import hashlib
 import json
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional, Tuple
 from sqlalchemy.orm import Session
@@ -22,11 +23,14 @@ from app.schemas.requirement_analysis import (
     AcceptanceCriterion,
     BASELINE_SCHEMA_VERSION,
     BaselineLookupResponse,
+    BaselineReference,
     BaselineStructuredRequirementItem,
     BaselineTypedCriterionItem,
     EdgeCaseScenario,
     OriginalRequirementsBaselinePayload,
     OriginalRequirementsSummary,
+    PUBLISHED_BASELINE_DIGEST_PATTERN,
+    PUBLISHED_BASELINE_ID_PATTERN,
     TestScenario,
 )
 
@@ -37,6 +41,144 @@ class BaselineMutationError(ValueError):
 
 class BaselineNotFoundError(KeyError):
     """Raised when requested baseline or unscoped workflow/revision binding does not exist."""
+
+
+class BaselineReferenceError(ValueError):
+    """Raised when a baseline reference is missing, empty, malformed, or silently replaced."""
+
+
+_PUBLISHED_ID_RE = re.compile(PUBLISHED_BASELINE_ID_PATTERN)
+_PUBLISHED_DIGEST_RE = re.compile(PUBLISHED_BASELINE_DIGEST_PATTERN)
+
+
+def validate_baseline_reference(
+    reference: Any,
+    *,
+    strict_published_format: bool = False,
+    expected_reference: Optional[Any] = None,
+    require_presence: bool = True,
+) -> Optional[BaselineReference]:
+    """
+    Validate a shared {baseline_id, baseline_digest} object without regenerating digests.
+    Enforces non-empty strings always, optional published Member 2 format patterns,
+    and invariant matching against expected_reference across transformations.
+    """
+    if reference is None:
+        if require_presence:
+            raise BaselineReferenceError("Mandatory 'requirements_baseline' reference is missing.")
+        return None
+
+    try:
+        validated = BaselineReference.model_validate(
+            reference.model_dump() if isinstance(reference, BaselineReference) else reference
+        )
+    except Exception as exc:
+        raise BaselineReferenceError(f"Invalid 'requirements_baseline' reference: {exc}") from exc
+
+    if strict_published_format:
+        if not _PUBLISHED_ID_RE.match(validated.baseline_id):
+            raise BaselineReferenceError(
+                f"baseline_id '{validated.baseline_id}' does not match published pattern {PUBLISHED_BASELINE_ID_PATTERN}."
+            )
+        if not _PUBLISHED_DIGEST_RE.match(validated.baseline_digest):
+            raise BaselineReferenceError(
+                f"baseline_digest '{validated.baseline_digest}' does not match published pattern {PUBLISHED_BASELINE_DIGEST_PATTERN}."
+            )
+
+    if expected_reference is not None:
+        expected_obj = validate_baseline_reference(
+            expected_reference, strict_published_format=False, require_presence=True
+        )
+        if validated.baseline_id != expected_obj.baseline_id:
+            raise BaselineMutationError(
+                f"Baseline identity cannot be silently replaced: expected '{expected_obj.baseline_id}', got '{validated.baseline_id}'."
+            )
+        if validated.baseline_digest != expected_obj.baseline_digest:
+            raise BaselineMutationError(
+                f"Baseline digest mismatch for '{validated.baseline_id}': expected '{expected_obj.baseline_digest}', got '{validated.baseline_digest}'."
+            )
+
+    return validated
+
+
+def extract_baseline_reference_from_flat_dto(
+    payload: Dict[str, Any], *, strict_published_format: bool = False, require_presence: bool = True
+) -> Optional[BaselineReference]:
+    """Extract and validate top-level requirements_baseline from a flat workflow DTO."""
+    if not isinstance(payload, dict):
+        raise BaselineReferenceError("Flat workflow DTO must be a dictionary.")
+    if "requirements_baseline" not in payload or payload["requirements_baseline"] is None:
+        if require_presence:
+            raise BaselineReferenceError("Flat workflow DTO is missing required 'requirements_baseline'.")
+        return None
+    return validate_baseline_reference(
+        payload["requirements_baseline"], strict_published_format=strict_published_format, require_presence=True
+    )
+
+
+def extract_baseline_reference_from_react_flow(
+    payload: Dict[str, Any], *, strict_published_format: bool = False, require_presence: bool = True
+) -> Optional[BaselineReference]:
+    """Extract and validate top-level requirements_baseline from a React Flow payload."""
+    if not isinstance(payload, dict):
+        raise BaselineReferenceError("React Flow payload must be a dictionary.")
+    if "requirements_baseline" not in payload or payload["requirements_baseline"] is None:
+        if require_presence:
+            raise BaselineReferenceError("React Flow payload is missing required 'requirements_baseline'.")
+        return None
+    return validate_baseline_reference(
+        payload["requirements_baseline"], strict_published_format=strict_published_format, require_presence=True
+    )
+
+
+def extract_baseline_reference_from_canonical_graph(
+    graph: Dict[str, Any], *, strict_published_format: bool = False, require_presence: bool = True
+) -> Optional[BaselineReference]:
+    """Extract and validate metadata.requirements_baseline from a canonical graph (forbidding root placement)."""
+    if not isinstance(graph, dict):
+        raise BaselineReferenceError("Canonical graph must be a dictionary.")
+    if "requirements_baseline" in graph:
+        raise BaselineReferenceError("Canonical graph must store 'requirements_baseline' only under 'metadata', never at root.")
+    metadata = graph.get("metadata")
+    if not isinstance(metadata, dict) or "requirements_baseline" not in metadata or metadata["requirements_baseline"] is None:
+        if require_presence:
+            raise BaselineReferenceError("Canonical graph metadata is missing required 'requirements_baseline'.")
+        return None
+    return validate_baseline_reference(
+        metadata["requirements_baseline"], strict_published_format=strict_published_format, require_presence=True
+    )
+
+
+def assert_baseline_preserved_across_stages(
+    *,
+    flat_dto: Dict[str, Any],
+    react_flow: Dict[str, Any],
+    canonical_graph: Dict[str, Any],
+    reloaded_graph: Optional[Dict[str, Any]] = None,
+    strict_published_format: bool = False,
+) -> BaselineReference:
+    """Assert identical immutable (baseline_id, baseline_digest) across flat DTO -> React Flow -> canonical -> reloaded stages."""
+    flat_ref = extract_baseline_reference_from_flat_dto(flat_dto, strict_published_format=strict_published_format)
+    rf_ref = extract_baseline_reference_from_react_flow(react_flow, strict_published_format=strict_published_format)
+    validate_baseline_reference(rf_ref, expected_reference=flat_ref)
+
+    canon_ref = extract_baseline_reference_from_canonical_graph(
+        canonical_graph, strict_published_format=strict_published_format
+    )
+    validate_baseline_reference(canon_ref, expected_reference=flat_ref)
+
+    if reloaded_graph is not None:
+        if isinstance(reloaded_graph.get("metadata"), dict):
+            reload_ref = extract_baseline_reference_from_canonical_graph(
+                reloaded_graph, strict_published_format=strict_published_format
+            )
+        else:
+            reload_ref = extract_baseline_reference_from_flat_dto(
+                reloaded_graph, strict_published_format=strict_published_format
+            )
+        validate_baseline_reference(reload_ref, expected_reference=flat_ref)
+
+    return flat_ref
 
 
 @dataclass(frozen=True)

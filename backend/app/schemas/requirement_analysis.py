@@ -11,7 +11,7 @@ Provides stable data models and contract definitions coordinated across Members 
 """
 
 from typing import List, Dict, Any, Optional, Literal
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.services.tool_catalog import get_registered_tools, CANONICAL_PORTS
 
@@ -574,6 +574,28 @@ class BaselineLookupResponse(BaseModel):
 
 BASELINE_SCHEMA_VERSION = "1.0.0"
 EXECUTION_PLAN_COMPATIBILITY_VERSION = "1.1.0"
+PUBLISHED_BASELINE_ID_PATTERN = r"^bl-[0-9a-f]{16}$"
+PUBLISHED_BASELINE_DIGEST_PATTERN = r"^[0-9a-f]{64}$"
+
+
+class BaselineReference(BaseModel):
+    """
+    Immutable shared baseline reference carrying (baseline_id, baseline_digest).
+    Requires non-empty strings by default; Member 1 strict server format confirmation
+    remains pending, while Member 2's published format matches PUBLISHED_BASELINE_*.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    baseline_id: str = Field(..., min_length=1)
+    baseline_digest: str = Field(..., min_length=1)
+
+    @field_validator("baseline_id", "baseline_digest")
+    @classmethod
+    def reject_blank_values(cls, value: str) -> str:
+        if not isinstance(value, str) or not value.strip() or value != value.strip():
+            raise ValueError("Baseline reference fields must be non-empty trimmed strings.")
+        return value
 
 
 class OriginalRequirementsSummary(BaseModel):
