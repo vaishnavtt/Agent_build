@@ -1,5 +1,7 @@
 from typing import List, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from app.core.security import (
     PERM_EXECUTION_READ,
@@ -16,6 +18,9 @@ from app.core.security import (
 )
 from app.database.session import get_db
 from app.schemas.workflow import (
+    ExecutionClaimOutcome,
+    ExecutionClaimRequest,
+    ExecutionClaimResponse,
     WorkflowCreate,
     WorkflowExecutionCreate,
     WorkflowExecutionRead,
@@ -28,6 +33,7 @@ from app.schemas.workflow import (
     WorkflowValidateResponse,
 )
 from app.services.workflow_service import (
+    IdempotencyConflictError,
     RevisionConflictError,
     RevisionEligibilityError,
     WorkflowService,
@@ -192,14 +198,7 @@ def get_workflow_revision(
     principal: VerifiedPrincipal = Depends(require_permission(PERM_REVISION_READ)),
 ) -> WorkflowRevisionRead:
     service = WorkflowService(db)
-    service.authorize_workflow(workflow_id, principal, include_inactive=True)
-    rev = service.get_revision(workflow_id, revision_id)
-    if not rev:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Revision '{revision_id}' not found for workflow '{workflow_id}'.",
-        )
-    return rev
+    return service.get_authorized_revision(workflow_id, revision_id, principal)
 
 
 @router.post(
@@ -344,6 +343,34 @@ def validate_workflow(
 
 
 @router.post(
+    "/{workflow_id}/executions/claim",
+    response_model=ExecutionClaimResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Atomically Claim Workflow Execution",
+    description=(
+        "Atomically claim an execution slot by (workflow_id, idempotency_key, revision_id, input_digest). "
+        "Returns HTTP 201 for NEWLY_CLAIMED, HTTP 200 for IN_PROGRESS/COMPLETED, and HTTP 409 for CONFLICT."
+    ),
+)
+def claim_execution(
+    workflow_id: str,
+    claim_in: ExecutionClaimRequest,
+    db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_EXECUTION_WRITE)),
+):
+    service = WorkflowService(db)
+    service.authorize_workflow(workflow_id, principal)
+    result = service.claim_execution(workflow_id, claim_in)
+    if result.outcome == ExecutionClaimOutcome.NEWLY_CLAIMED:
+        http_code = status.HTTP_201_CREATED
+    elif result.outcome == ExecutionClaimOutcome.CONFLICT:
+        http_code = status.HTTP_409_CONFLICT
+    else:
+        http_code = status.HTTP_200_OK
+    return JSONResponse(status_code=http_code, content=jsonable_encoder(result))
+
+
+@router.post(
     "/{workflow_id}/execute",
     response_model=WorkflowExecutionRead,
     status_code=status.HTTP_201_CREATED,
@@ -359,11 +386,14 @@ def record_execution(
 ) -> WorkflowExecutionRead:
     service = WorkflowService(db)
     service.authorize_workflow(workflow_id, principal)
-    return service.create_execution(
-        execution_in,
-        workflow_id=workflow_id,
-        idempotency_key=idempotency_key or execution_in.idempotency_key,
-    )
+    try:
+        return service.create_execution(
+            execution_in,
+            workflow_id=workflow_id,
+            idempotency_key=idempotency_key or execution_in.idempotency_key,
+        )
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
 
 
 @router.get(

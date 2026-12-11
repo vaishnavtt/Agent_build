@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -17,10 +19,15 @@ from app.models.workflow import (
     WorkflowExecutionModel,
     WorkflowModel,
     WorkflowRevisionModel,
+    normalize_workflow_snapshot,
 )
 from app.schemas.workflow import (
+    ExecutionClaimOutcome,
+    ExecutionClaimRequest,
+    ExecutionClaimResponse,
     WorkflowCreate,
     WorkflowExecutionCreate,
+    WorkflowExecutionRead,
     WorkflowExecutionUpdate,
     WorkflowUpdate,
 )
@@ -58,12 +65,31 @@ def normalize_execution_status(raw_status: Optional[str]) -> str:
     return _RECOGNIZED_EXECUTION_STATUSES.get(raw_status, raw_status)
 
 
+def compute_input_digest(input_payload: Optional[Dict[str, Any]]) -> str:
+    """Compute a deterministic SHA-256 hex digest for canonical JSON execution input."""
+    canonical = json.dumps(
+        input_payload if input_payload is not None else {},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 class RevisionConflictError(Exception):
     """Raised when an expected active revision ID no longer matches the stored workflow."""
 
 
 class RevisionEligibilityError(Exception):
     """Raised when a revision lacks valid passing execution evidence for promotion/restoration."""
+
+
+class IdempotencyConflictError(Exception):
+    """Raised when an idempotency key is reused with a different revision or input payload."""
+
+    def __init__(self, message: str, *, existing_execution: Optional[WorkflowExecutionModel] = None):
+        super().__init__(message)
+        self.existing_execution = existing_execution
 
 
 class WorkflowService:
@@ -294,6 +320,32 @@ class WorkflowService:
             .first()
         )
 
+    def get_authorized_revision(
+        self,
+        workflow_id: str,
+        revision_id: str,
+        principal: VerifiedPrincipal,
+        *,
+        include_inactive: bool = True,
+    ) -> WorkflowRevisionModel:
+        """Verify principal + workflow ownership and return a normalized immutable revision."""
+        wf = self.authorize_workflow(
+            workflow_id, principal, include_inactive=include_inactive
+        )
+        rev = self.get_revision(workflow_id, revision_id)
+        if not rev:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Revision '{revision_id}' not found for workflow '{workflow_id}'.",
+            )
+        normalized = normalize_workflow_snapshot(
+            rev.snapshot, workflow_id=wf.id, workflow_name=wf.name
+        )
+        if normalized != rev.snapshot:
+            self.db.expunge(rev)
+            rev.snapshot = normalized
+        return rev
+
     def get_last_working_revision(
         self, workflow_id: str
     ) -> Optional[WorkflowRevisionModel]:
@@ -481,8 +533,163 @@ class WorkflowService:
         return restored_rev
 
     # ------------------------------------------------------------------
-    # Durable Execution Persistence
+    # Durable Execution Persistence & Atomic Claim
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _evaluate_idempotency_match(
+        existing: WorkflowExecutionModel,
+        *,
+        revision_id: Optional[str],
+        input_digest: str,
+    ) -> Optional[str]:
+        """Return None when existing execution matches revision_id & input_digest, else a conflict reason."""
+        if existing.revision_id != revision_id:
+            return (
+                f"Idempotency key '{existing.idempotency_key}' was already used with "
+                f"revision '{existing.revision_id}', cannot reuse with revision '{revision_id}'."
+            )
+        existing_digest = existing.input_digest or compute_input_digest(existing.input_data)
+        if existing_digest != input_digest:
+            return (
+                f"Idempotency key '{existing.idempotency_key}' was already used with "
+                f"a different input payload (digest mismatch)."
+            )
+        return None
+
+    def _classify_existing_claim(
+        self,
+        existing: WorkflowExecutionModel,
+        *,
+        clean_idem: str,
+        revision_id: Optional[str],
+        input_digest: str,
+    ) -> ExecutionClaimResponse:
+        conflict_reason = self._evaluate_idempotency_match(
+            existing, revision_id=revision_id, input_digest=input_digest
+        )
+        exec_read = WorkflowExecutionRead.model_validate(existing)
+        if conflict_reason is not None:
+            return ExecutionClaimResponse(
+                outcome=ExecutionClaimOutcome.CONFLICT,
+                should_dispatch=False,
+                execution_id=existing.id,
+                execution=exec_read,
+                idempotency_key=clean_idem,
+                input_digest=input_digest,
+                revision_id=revision_id,
+                conflict_reason=conflict_reason,
+            )
+
+        norm_status = normalize_execution_status(existing.status)
+        outcome = (
+            ExecutionClaimOutcome.IN_PROGRESS
+            if norm_status in ("pending", "running")
+            else ExecutionClaimOutcome.COMPLETED
+        )
+        return ExecutionClaimResponse(
+            outcome=outcome,
+            should_dispatch=False,
+            execution_id=existing.id,
+            execution=exec_read,
+            idempotency_key=clean_idem,
+            input_digest=input_digest,
+            revision_id=revision_id,
+        )
+
+    def claim_execution(
+        self,
+        workflow_id: str,
+        claim_in: ExecutionClaimRequest,
+    ) -> ExecutionClaimResponse:
+        """Atomically claim an execution slot for (workflow_id, idempotency_key)."""
+        wf = self.get_workflow(workflow_id, include_inactive=True)
+        if not wf:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Workflow '{workflow_id}' not found.",
+            )
+
+        clean_idem = claim_in.idempotency_key.strip() if claim_in.idempotency_key else ""
+        if not clean_idem:
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="idempotency_key must be a non-empty string.",
+            )
+
+        rev_id = claim_in.revision_id
+        if rev_id is not None:
+            rev = self.get_revision(workflow_id, rev_id)
+            if not rev:
+                raise HTTPException(
+                    status_code=http_status.HTTP_404_NOT_FOUND,
+                    detail=f"Revision '{rev_id}' not found for workflow '{workflow_id}'.",
+                )
+
+        input_digest = compute_input_digest(claim_in.input_payload)
+
+        existing = (
+            self.db.query(WorkflowExecutionModel)
+            .filter(
+                WorkflowExecutionModel.workflow_id == workflow_id,
+                WorkflowExecutionModel.idempotency_key == clean_idem,
+            )
+            .first()
+        )
+        if existing:
+            return self._classify_existing_claim(
+                existing,
+                clean_idem=clean_idem,
+                revision_id=rev_id,
+                input_digest=input_digest,
+            )
+
+        exec_obj = WorkflowExecutionModel(
+            workflow_id=workflow_id,
+            revision_id=rev_id,
+            idempotency_key=clean_idem,
+            input_digest=input_digest,
+            status=claim_in.initial_status or "running",
+            input_data=claim_in.input_payload,
+            ai_provider=claim_in.ai_provider,
+            ai_model=claim_in.ai_model,
+        )
+
+        try:
+            self.db.add(exec_obj)
+            self.db.commit()
+            self.db.refresh(exec_obj)
+            return ExecutionClaimResponse(
+                outcome=ExecutionClaimOutcome.NEWLY_CLAIMED,
+                should_dispatch=True,
+                execution_id=exec_obj.id,
+                execution=WorkflowExecutionRead.model_validate(exec_obj),
+                idempotency_key=clean_idem,
+                input_digest=input_digest,
+                revision_id=rev_id,
+            )
+        except IntegrityError:
+            self.db.rollback()
+            winner = (
+                self.db.query(WorkflowExecutionModel)
+                .filter(
+                    WorkflowExecutionModel.workflow_id == workflow_id,
+                    WorkflowExecutionModel.idempotency_key == clean_idem,
+                )
+                .first()
+            )
+            if winner:
+                return self._classify_existing_claim(
+                    winner,
+                    clean_idem=clean_idem,
+                    revision_id=rev_id,
+                    input_digest=input_digest,
+                )
+            raise
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            logger.error("Failed to claim execution: %s", type(exc).__name__)
+            raise
 
     def create_execution(
         self,
@@ -490,7 +697,7 @@ class WorkflowService:
         workflow_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> WorkflowExecutionModel:
-        """Persist an execution record atomically, deduplicating by (workflow_id, idempotency_key)."""
+        """Persist an execution record atomically, validating (workflow_id, idempotency_key, revision_id, input_digest)."""
         target_wf_id = workflow_id or execution_in.workflow_id
         if not target_wf_id:
             raise ValueError("workflow_id is required to create an execution record.")
@@ -502,8 +709,18 @@ class WorkflowService:
                 detail=f"Workflow '{target_wf_id}' not found.",
             )
 
+        rev_id = execution_in.revision_id
+        if rev_id is not None:
+            rev = self.get_revision(target_wf_id, rev_id)
+            if not rev:
+                raise HTTPException(
+                    status_code=http_status.HTTP_404_NOT_FOUND,
+                    detail=f"Revision '{rev_id}' not found for workflow '{target_wf_id}'.",
+                )
+
         raw_idem = idempotency_key if idempotency_key is not None else execution_in.idempotency_key
         clean_idem = raw_idem.strip() if isinstance(raw_idem, str) and raw_idem.strip() else None
+        input_digest = compute_input_digest(execution_in.input_payload)
 
         if clean_idem is not None:
             existing = (
@@ -515,16 +732,12 @@ class WorkflowService:
                 .first()
             )
             if existing:
-                return existing
-
-        rev_id = execution_in.revision_id
-        if rev_id is not None:
-            rev = self.get_revision(target_wf_id, rev_id)
-            if not rev:
-                raise HTTPException(
-                    status_code=http_status.HTTP_404_NOT_FOUND,
-                    detail=f"Revision '{rev_id}' not found for workflow '{target_wf_id}'.",
+                conflict_reason = self._evaluate_idempotency_match(
+                    existing, revision_id=rev_id, input_digest=input_digest
                 )
+                if conflict_reason is not None:
+                    raise IdempotencyConflictError(conflict_reason, existing_execution=existing)
+                return existing
 
         normalized_status = normalize_execution_status(execution_in.status)
         stored_status = execution_in.status if execution_in.status else normalized_status
@@ -538,13 +751,17 @@ class WorkflowService:
             workflow_id=target_wf_id,
             revision_id=rev_id,
             idempotency_key=clean_idem,
+            input_digest=input_digest,
             status=stored_status,
             input_data=execution_in.input_payload,
             output_data=execution_in.output_result,
             error_message=execution_in.error_message,
+            error_code=execution_in.error_code,
+            failed_node_id=execution_in.failed_node_id,
             execution_duration=execution_in.execution_duration,
             repair_attempts=execution_in.repair_attempts,
             node_logs=execution_in.node_logs,
+            metrics=execution_in.metrics,
             token_usage=execution_in.token_usage,
             ai_provider=execution_in.ai_provider,
             ai_model=execution_in.ai_model,
@@ -569,6 +786,11 @@ class WorkflowService:
                     .first()
                 )
                 if winner:
+                    conflict_reason = self._evaluate_idempotency_match(
+                        winner, revision_id=rev_id, input_digest=input_digest
+                    )
+                    if conflict_reason is not None:
+                        raise IdempotencyConflictError(conflict_reason, existing_execution=winner)
                     return winner
             logger.error("Failed to create execution record: %s", type(exc).__name__)
             raise
@@ -585,6 +807,25 @@ class WorkflowService:
             .first()
         )
 
+    def get_authorized_execution_receipt(
+        self, execution_id: str, principal: VerifiedPrincipal
+    ) -> WorkflowExecutionModel:
+        """Fetch an execution receipt (404 if missing) and verify workflow ownership (403 if denied)."""
+        record = self.get_execution(execution_id)
+        if not record:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Execution record with ID '{execution_id}' not found.",
+            )
+        if record.workflow:
+            authorize_workflow_owner(record.workflow, principal)
+        elif not (principal.is_admin or principal.is_service_principal):
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied: execution '{execution_id}' has no accessible workflow owner.",
+            )
+        return record
+
     def update_execution(
         self, execution_id: str, execution_in: WorkflowExecutionUpdate
     ) -> Optional[WorkflowExecutionModel]:
@@ -594,6 +835,7 @@ class WorkflowService:
             return None
 
         update_data = execution_in.model_dump(exclude_unset=True)
+        update_data.pop("output", None)
         for field, value in update_data.items():
             if field == "status" and value is not None:
                 exec_obj.status = value

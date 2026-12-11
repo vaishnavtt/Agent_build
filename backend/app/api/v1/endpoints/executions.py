@@ -6,7 +6,6 @@ from app.core.security import (
     PERM_EXECUTION_READ,
     PERM_EXECUTION_WRITE,
     VerifiedPrincipal,
-    authorize_workflow_owner,
     require_permission,
 )
 from app.database.session import get_db
@@ -28,20 +27,7 @@ def get_execution(
     principal: VerifiedPrincipal = Depends(require_permission(PERM_EXECUTION_READ)),
 ) -> WorkflowExecutionRead:
     service = WorkflowService(db)
-    record = service.get_execution(execution_id)
-    if not record:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Execution record with ID '{execution_id}' not found.",
-        )
-    if record.workflow:
-        authorize_workflow_owner(record.workflow, principal)
-    elif not (principal.is_admin or principal.is_service_principal):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Access denied: execution '{execution_id}' has no accessible workflow owner.",
-        )
-    return record
+    return service.get_authorized_execution_receipt(execution_id, principal)
 
 
 @router.patch(
@@ -57,19 +43,7 @@ def update_execution(
     principal: VerifiedPrincipal = Depends(require_permission(PERM_EXECUTION_WRITE)),
 ) -> WorkflowExecutionRead:
     service = WorkflowService(db)
-    record = service.get_execution(execution_id)
-    if not record:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Execution record with ID '{execution_id}' not found.",
-        )
-    if record.workflow:
-        authorize_workflow_owner(record.workflow, principal)
-    elif not (principal.is_admin or principal.is_service_principal):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Access denied: execution '{execution_id}' has no accessible workflow owner.",
-        )
+    service.get_authorized_execution_receipt(execution_id, principal)
     return service.update_execution(execution_id, execution_in)
 
 

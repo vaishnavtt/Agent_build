@@ -26,6 +26,31 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def normalize_workflow_snapshot(
+    snapshot: Optional[Dict[str, Any]],
+    *,
+    workflow_id: Optional[str] = None,
+    workflow_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Ensure a workflow snapshot exposes top-level id and name alongside metadata.id and metadata.name."""
+    base: Dict[str, Any] = dict(snapshot) if isinstance(snapshot, dict) else {}
+    raw_meta = base.get("metadata")
+    metadata: Dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+
+    resolved_id = workflow_id or base.get("id") or metadata.get("id")
+    resolved_name = workflow_name or base.get("name") or metadata.get("name")
+
+    if resolved_id is not None:
+        base["id"] = resolved_id
+        metadata["id"] = resolved_id
+    if resolved_name is not None:
+        base["name"] = resolved_name
+        metadata["name"] = resolved_name
+
+    base["metadata"] = metadata
+    return base
+
+
 class WorkflowModel(Base):
     """SQLAlchemy model for storing workflow graphs and metadata.
 
@@ -84,47 +109,54 @@ class WorkflowModel(Base):
         """Construct full structured JSON adhering to shared/workflow.schema.json."""
         if self.workflow_json and isinstance(self.workflow_json, dict):
             payload = dict(self.workflow_json)
-            if "metadata" in payload and isinstance(payload["metadata"], dict):
-                payload["metadata"]["id"] = self.id
-                payload["metadata"]["name"] = self.name
-                payload["metadata"]["description"] = self.description
-                payload["metadata"]["version"] = self.version
-                payload["metadata"]["tags"] = self.tags or []
-                payload["metadata"]["ownerId"] = self.owner_id
-                payload["metadata"]["activeRevisionId"] = self.active_revision_id
-                payload["metadata"]["currentRevisionNumber"] = self.current_revision_number
-                payload["metadata"]["updatedAt"] = (
-                    self.updated_at.isoformat() if self.updated_at else None
-                )
+            metadata = dict(payload["metadata"]) if isinstance(payload.get("metadata"), dict) else {}
+            metadata["id"] = self.id
+            metadata["name"] = self.name
+            metadata["description"] = self.description
+            metadata["version"] = self.version
+            metadata["tags"] = self.tags or []
+            metadata["ownerId"] = self.owner_id
+            metadata["activeRevisionId"] = self.active_revision_id
+            metadata["currentRevisionNumber"] = self.current_revision_number
+            metadata["updatedAt"] = (
+                self.updated_at.isoformat() if self.updated_at else None
+            )
+            payload["metadata"] = metadata
             payload["nodes"] = self.nodes or []
             payload["edges"] = self.edges or []
             payload["configuration"] = self.configuration or {}
-            return payload
+            return normalize_workflow_snapshot(
+                payload, workflow_id=self.id, workflow_name=self.name
+            )
 
-        return {
-            "schemaVersion": "1.0.0",
-            "metadata": {
-                "id": self.id,
-                "name": self.name,
-                "description": self.description or "",
-                "version": self.version or "1.0.0",
-                "tags": self.tags or [],
-                "author": self.owner_id or "AgentForge AI",
-                "ownerId": self.owner_id or "default-owner",
-                "activeRevisionId": self.active_revision_id,
-                "currentRevisionNumber": self.current_revision_number,
-                "createdAt": self.created_at.isoformat() if self.created_at else None,
-                "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+        return normalize_workflow_snapshot(
+            {
+                "schemaVersion": "1.0.0",
+                "metadata": {
+                    "id": self.id,
+                    "name": self.name,
+                    "description": self.description or "",
+                    "version": self.version or "1.0.0",
+                    "tags": self.tags or [],
+                    "author": self.owner_id or "AgentForge AI",
+                    "ownerId": self.owner_id or "default-owner",
+                    "activeRevisionId": self.active_revision_id,
+                    "currentRevisionNumber": self.current_revision_number,
+                    "createdAt": self.created_at.isoformat() if self.created_at else None,
+                    "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+                },
+                "configuration": self.configuration or {
+                    "timeoutSeconds": 300,
+                    "maxRetries": 2,
+                    "autoRepairEnabled": True,
+                    "executionMode": "langgraph",
+                },
+                "nodes": self.nodes or [],
+                "edges": self.edges or [],
             },
-            "configuration": self.configuration or {
-                "timeoutSeconds": 300,
-                "maxRetries": 2,
-                "autoRepairEnabled": True,
-                "executionMode": "langgraph",
-            },
-            "nodes": self.nodes or [],
-            "edges": self.edges or [],
-        }
+            workflow_id=self.id,
+            workflow_name=self.name,
+        )
 
 
 class WorkflowRevisionModel(Base):
@@ -231,15 +263,19 @@ class WorkflowExecutionModel(Base):
         index=True,
     )
     idempotency_key = Column(String(128), nullable=True, index=True)
+    input_digest = Column(String(64), nullable=True, index=True)
     status = Column(String(30), default="pending", nullable=False, index=True)
     input_data = Column(JSON, nullable=True)
     output_data = Column(JSON, nullable=True)
     error_message = Column(Text, nullable=True)
+    error_code = Column(String(100), nullable=True)
+    failed_node_id = Column(String(100), nullable=True)
     execution_duration = Column(Float, nullable=True)
     repair_attempts = Column(Integer, default=0, nullable=False)
 
     # Telemetry & Monitoring
     node_logs = Column(JSON, nullable=True, default=list)
+    metrics = Column(JSON, nullable=True)
     token_usage = Column(JSON, nullable=True)
     ai_provider = Column(String(50), nullable=True)
     ai_model = Column(String(100), nullable=True)
@@ -270,6 +306,14 @@ class WorkflowExecutionModel(Base):
     def output_result(self, val: Optional[Dict[str, Any]]) -> None:
         self.output_data = val
 
+    @property
+    def output(self) -> Optional[Dict[str, Any]]:
+        return self.output_data
+
+    @output.setter
+    def output(self, val: Optional[Dict[str, Any]]) -> None:
+        self.output_data = val
+
 
 class OrphanedWorkflowExecutionModel(Base):
     """Durable archive for orphaned executions whose parent workflow was missing."""
@@ -279,15 +323,19 @@ class OrphanedWorkflowExecutionModel(Base):
     id = Column(String(36), primary_key=True, index=True)
     original_workflow_id = Column(String(36), nullable=False, index=True)
     revision_id = Column(String(36), nullable=True, index=True)
+    input_digest = Column(String(64), nullable=True, index=True)
     status = Column(String(30), default="pending", nullable=False, index=True)
     input_data = Column(JSON, nullable=True)
     output_data = Column(JSON, nullable=True)
     input_payload = Column(JSON, nullable=True)
     output_result = Column(JSON, nullable=True)
     error_message = Column(Text, nullable=True)
+    error_code = Column(String(100), nullable=True)
+    failed_node_id = Column(String(100), nullable=True)
     execution_duration = Column(Float, nullable=True)
     repair_attempts = Column(Integer, default=0, nullable=False)
     node_logs = Column(JSON, nullable=True)
+    metrics = Column(JSON, nullable=True)
     token_usage = Column(JSON, nullable=True)
     ai_provider = Column(String(50), nullable=True)
     ai_model = Column(String(100), nullable=True)
