@@ -60,6 +60,27 @@ interface ValidationMetrics {
   overallReadiness: number;
 }
 
+interface ReliabilityLabState {
+  totalScenarios: number;
+  generatedScenarios: number;
+  executedScenarios: number;
+  blockedScenarios: number;
+  notRunScenarios: number;
+  passedScenarios: number;
+  failedScenarios: number;
+  score: number | null;
+  scoreWithheldReason?: string | null;
+  executionMode?: string;
+  summary?: string;
+  lifecycle: 'NOT_RUN' | 'RUNNING' | 'BLOCKED' | 'UNAVAILABLE' | 'COMPLETE' | 'STALE';
+  snapshotKey: string;
+}
+
+interface RegressionState {
+  status: 'unavailable' | 'ready';
+  message: string;
+}
+
 type ActiveRevision = Pick<RepairScope, 'workflow_id' | 'workflow_revision_id'>;
 
 interface WorkflowContextType {
@@ -100,6 +121,13 @@ interface WorkflowContextType {
   generateRequirementTests: () => void;
   runTestCases: () => Promise<void>;
   isTesting: boolean;
+  reliabilityLab: ReliabilityLabState | null;
+  isReliabilityGenerating: boolean;
+  generateReliabilityScenarios: () => Promise<void>;
+  isReliabilityRunning: boolean;
+  runReliabilityLab: () => Promise<void>;
+  regressionState: RegressionState | null;
+  checkRegressionAvailability: () => Promise<void>;
   validationIssues: ValidationIssue[];
   requirementCoverage: RequirementCoverageItem[];
   validationMetrics: ValidationMetrics;
@@ -249,6 +277,10 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [isValidating, setIsValidating] = useState<boolean>(false);
   const [testCases, setTestCases] = useState<TestCase[]>(MOCK_TEST_CASES);
   const [isTesting, setIsTesting] = useState<boolean>(false);
+  const [reliabilityLab, setReliabilityLab] = useState<ReliabilityLabState | null>(null);
+  const [isReliabilityGenerating, setIsReliabilityGenerating] = useState(false);
+  const [isReliabilityRunning, setIsReliabilityRunning] = useState(false);
+  const [regressionState, setRegressionState] = useState<RegressionState | null>(null);
 
   // Execution & Self-Repair
   // M4-25: NO seeded mock history in live mode.  History starts empty;
@@ -570,6 +602,75 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
     showToast('Component Settings Saved', `Updated configuration for "${label}"`, 'success');
   }, [edges, setNodes, pushHistory, showToast]);
+
+  const reliabilitySnapshotKey = useCallback(() => JSON.stringify({
+    nodes: nodes.map((node) => ({ id: node.id, type: node.type, data: node.data })),
+    edges: edges.map((edge) => ({ id: edge.id, source: edge.source, target: edge.target, sourceHandle: edge.sourceHandle, targetHandle: edge.targetHandle })),
+  }), [nodes, edges]);
+
+  const ensureReliabilityWorkflow = useCallback(async () => {
+    if (activeRevision?.workflow_id) return activeRevision.workflow_id;
+    const response = await fetch('/api/v1/workflows', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: activeAgentName, nodes, edges }),
+    });
+    if (!response.ok) throw new Error(`Workflow registration failed (${response.status}).`);
+    const saved = await response.json();
+    if (!saved?.id) throw new Error('Workflow registration returned no server workflow ID.');
+    return String(saved.id);
+  }, [activeAgentName, activeRevision?.workflow_id, edges, nodes]);
+
+  useEffect(() => {
+    const currentSnapshot = reliabilitySnapshotKey();
+    if (reliabilityLab && reliabilityLab.snapshotKey !== currentSnapshot && reliabilityLab.lifecycle !== 'STALE') {
+      setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'STALE', score: null, scoreWithheldReason: 'Workflow changed after this Reliability Lab request. Generate scenarios again before treating any result as current evidence.' } : previous);
+    }
+  }, [reliabilityLab, reliabilitySnapshotKey]);
+
+  const generateReliabilityScenarios = useCallback(async () => {
+    const requestSnapshot = reliabilitySnapshotKey();
+    setIsReliabilityGenerating(true);
+    try {
+      const workflowId = await ensureReliabilityWorkflow();
+      const response = await fetch(`/api/v1/workflows/${workflowId}/reliability/scenarios`, { method: 'POST' });
+      if (!response.ok) throw new Error(`Reliability scenario generation is unavailable (${response.status}).`);
+      const scenarios = await response.json();
+      if (requestSnapshot !== reliabilitySnapshotKey()) return;
+      const total = Number(scenarios.total_scenarios || 0);
+      setReliabilityLab({ totalScenarios: total, generatedScenarios: total, executedScenarios: 0, blockedScenarios: 0, notRunScenarios: total, passedScenarios: 0, failedScenarios: 0, score: null, scoreWithheldReason: 'Scenarios are generated with NOT_RUN status. Execution requires a separate explicit request.', executionMode: 'unavailable', summary: 'Definitions generated; no execution observations are available.', lifecycle: 'NOT_RUN', snapshotKey: requestSnapshot });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Reliability scenario generation is unavailable.';
+      if (requestSnapshot === reliabilitySnapshotKey()) setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'UNAVAILABLE', score: null, scoreWithheldReason: message } : null);
+    } finally { setIsReliabilityGenerating(false); }
+  }, [ensureReliabilityWorkflow, reliabilitySnapshotKey]);
+
+  const runReliabilityLab = useCallback(async () => {
+    const requestSnapshot = reliabilitySnapshotKey();
+    if (!reliabilityLab || reliabilityLab.snapshotKey !== requestSnapshot) return;
+    setIsReliabilityRunning(true);
+    setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'RUNNING', score: null, scoreWithheldReason: 'RUNNING — awaiting controlled server-side execution evidence.' } : previous);
+    try {
+      const workflowId = await ensureReliabilityWorkflow();
+      const response = await fetch(`/api/v1/workflows/${workflowId}/reliability/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (!response.ok) throw new Error(`Reliability execution is unavailable (${response.status}).`);
+      const report = await response.json();
+      if (requestSnapshot !== reliabilitySnapshotKey()) return;
+      setReliabilityLab({ totalScenarios: Number(report.total_scenarios || 0), generatedScenarios: reliabilityLab.generatedScenarios, executedScenarios: Number(report.executed_scenarios || 0), blockedScenarios: Number(report.blocked_scenarios || 0), notRunScenarios: Number(report.not_run_scenarios || 0), passedScenarios: Number(report.passed_scenarios || 0), failedScenarios: Number(report.failed_scenarios || 0), score: typeof report.reliability_score === 'number' ? report.reliability_score : null, scoreWithheldReason: report.score_withheld_reason || null, executionMode: report.execution_mode, summary: report.summary, lifecycle: Number(report.blocked_scenarios || 0) > 0 ? 'BLOCKED' : report.reliability_score === null ? 'UNAVAILABLE' : 'COMPLETE', snapshotKey: requestSnapshot });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Reliability execution is unavailable.';
+      if (requestSnapshot === reliabilitySnapshotKey()) setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'UNAVAILABLE', score: null, scoreWithheldReason: message } : previous);
+    } finally { setIsReliabilityRunning(false); }
+  }, [ensureReliabilityWorkflow, reliabilityLab, reliabilitySnapshotKey]);
+
+  const checkRegressionAvailability = useCallback(async () => {
+    try {
+      const workflowId = await ensureReliabilityWorkflow();
+      const response = await fetch(`/api/v1/workflows/${workflowId}/regression/compare`, { method: 'POST' });
+      const body = await response.json().catch(() => ({}));
+      const message = String(body.detail || body.message || `HTTP ${response.status}`);
+      setRegressionState(response.status === 503 ? { status: 'unavailable', message: `REGRESSION_EVIDENCE_UNAVAILABLE — ${message}` } : { status: 'ready', message });
+    } catch (error) { setRegressionState({ status: 'unavailable', message: error instanceof Error ? error.message : 'Regression verification is unavailable.' }); }
+  }, [ensureReliabilityWorkflow]);
 
   const addNode = useCallback((type: ComponentType, customPos?: { x: number; y: number }) => {
     const def = COMPONENT_DEFINITIONS.find((d) => d.type === type);
@@ -1616,6 +1717,13 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         generateRequirementTests,
         runTestCases,
         isTesting,
+        reliabilityLab,
+        isReliabilityGenerating,
+        generateReliabilityScenarios,
+        isReliabilityRunning,
+        runReliabilityLab,
+        regressionState,
+        checkRegressionAvailability,
         validationIssues,
         requirementCoverage,
         validationMetrics,

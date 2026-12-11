@@ -35,20 +35,18 @@ export const WorkflowValidationPage: React.FC = () => {
     runTestCases,
     generateRequirementTests,
     isTesting,
+    reliabilityLab,
+    isReliabilityGenerating,
+    generateReliabilityScenarios,
+    isReliabilityRunning,
+    runReliabilityLab,
+    regressionState,
+    checkRegressionAvailability,
     setCurrentPage,
     executeAutoRepair,
   } = useWorkflow();
 
   const [activeTab, setActiveTab] = useState<'overview' | 'structural' | 'requirements' | 'tests'>('overview');
-
-  if (backendStatus !== 'demo') {
-    return (
-      <section className="max-w-5xl mx-auto space-y-3">
-        <h1 className="text-2xl font-extrabold">Workflow verification</h1>
-        <p>Verification is unavailable until the reliability service is connected.</p>
-      </section>
-    );
-  }
 
   const errorCount = validationIssues.filter((i) => i.severity === 'error').length;
   const warningCount = validationIssues.filter((i) => i.severity === 'warning').length;
@@ -540,6 +538,29 @@ export const WorkflowValidationPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      <section className="p-6 rounded-3xl bg-white border border-[#EAE8E5] shadow-card space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-extrabold text-[#111111]">Reliability Lab</h2>
+            <p className="text-xs text-[#777777]">Server-side evidence only; generated definitions are not execution results.</p>
+          </div>
+          <div className="flex gap-2">
+            <ElevatedButton variant="secondary" size="sm" onClick={() => void generateReliabilityScenarios()} loading={isReliabilityGenerating}>Generate Scenarios</ElevatedButton>
+            <ElevatedButton variant="primary" size="sm" onClick={() => void runReliabilityLab()} loading={isReliabilityRunning} disabled={!reliabilityLab || reliabilityLab.lifecycle === 'STALE'}>Run Generated Scenarios</ElevatedButton>
+            <ElevatedButton variant="secondary" size="sm" onClick={() => void checkRegressionAvailability()}>Check Regression Evidence</ElevatedButton>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+          <div><strong>{reliabilityLab?.passedScenarios ?? 0}</strong><br />Passed</div>
+          <div><strong>{reliabilityLab?.failedScenarios ?? 0}</strong><br />Failed</div>
+          <div><strong>{reliabilityLab?.blockedScenarios ?? 0}</strong><br />Blocked / unavailable</div>
+          <div><strong>{reliabilityLab?.notRunScenarios ?? 0}</strong><br />NOT_RUN</div>
+          <div><strong>{reliabilityLab?.score ?? 'WITHHELD'}</strong><br />Functional reliability</div>
+        </div>
+        <p className="text-xs text-[#777777]">{reliabilityLab?.lifecycle ?? 'NOT_RUN'}{reliabilityLab?.scoreWithheldReason ? ` — ${reliabilityLab.scoreWithheldReason}` : ''}</p>
+        {regressionState && <p className="text-xs text-[#777777]">{regressionState.status === 'unavailable' ? 'Regression unavailable:' : 'Regression evidence:'} {regressionState.message}</p>}
+      </section>
 
       {/* Bottom Navigation */}
       <div className="flex items-center justify-between pt-2">
