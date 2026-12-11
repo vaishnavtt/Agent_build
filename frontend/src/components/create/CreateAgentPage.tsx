@@ -25,6 +25,7 @@ export const CreateAgentPage: React.FC = () => {
     nodes,
     edges,
     generateAgentFromPrompt,
+    generateFromOfficialPlan,
     isGenerating,
     generationStep,
     setCurrentPage,
@@ -54,6 +55,8 @@ export const CreateAgentPage: React.FC = () => {
   ];
 
   const [prompt, setPrompt] = useState(activePrompt || examplePrompts[0].text);
+  const [officialPlan, setOfficialPlan] = useState('');
+  const [officialPlanError, setOfficialPlanError] = useState('');
   const [inputPref, setInputPref] = useState('PDF Documents');
   const [stylePref, setStylePref] = useState('High Precision');
 
@@ -66,6 +69,22 @@ export const CreateAgentPage: React.FC = () => {
   const handleGenerate = () => {
     const textToUse = prompt.trim() || examplePrompts[0].text;
     generateAgentFromPrompt(textToUse);
+  };
+
+  const submitOfficialPlan = () => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(officialPlan);
+    } catch {
+      setOfficialPlanError('Enter a valid Member 2 execution plan JSON object.');
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      setOfficialPlanError('Enter a valid Member 2 execution plan JSON object.');
+      return;
+    }
+    setOfficialPlanError('');
+    void generateFromOfficialPlan(parsed);
   };
 
   const handleClear = () => {
@@ -108,6 +127,14 @@ export const CreateAgentPage: React.FC = () => {
 
   return (
     <div className="max-w-4xl mx-auto space-y-8 pb-16 page-fade-in select-none">
+      <section className="rounded-lg border p-4" aria-label="Official execution plan">
+        <label htmlFor="official-plan" className="block text-sm font-medium">Official Member 2 execution plan</label>
+        <textarea id="official-plan" className="my-2 w-full rounded border p-2 font-mono text-sm"
+          rows={4} value={officialPlan} onChange={(event) => setOfficialPlan(event.target.value)} />
+        {officialPlanError && <p role="alert">{officialPlanError}</p>}
+        <button type="button" className="rounded border px-3 py-2" onClick={submitOfficialPlan}
+          disabled={isGenerating || !officialPlan.trim()}>Generate from official plan</button>
+      </section>
       {/* Friendly Guide Ribbon: Where am I? What can I do here? What should I do next? */}
       <div className="p-3.5 rounded-2xl bg-[#FAF5F1] border border-[#CF8047]/30 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 shadow-subtle">
         <div className="flex items-center gap-2">
@@ -115,7 +142,7 @@ export const CreateAgentPage: React.FC = () => {
             ?
           </span>
           <p className="text-xs text-[#111111]">
-            <strong className="text-[#B15F2C]">Step-by-step:</strong> Describe what you want your assistant to do below in plain words. We automatically connect the right tools for you!
+            <strong className="text-[#B15F2C]">Step-by-step:</strong> Paste an official Member 2 plan to generate a workflow. Prompt planning is unavailable in this deployment.
           </p>
         </div>
         <span className="text-[11px] font-semibold text-[#777777]">
@@ -227,7 +254,7 @@ export const CreateAgentPage: React.FC = () => {
             onClick={() => setCurrentPage('templates')}
             className="text-xs text-[#B15F2C] font-bold hover:underline flex items-center gap-1"
           >
-            <span>Or pick a ready-made template →</span>
+            <span>Or pick a ready-made template â†’</span>
           </button>
         </div>
 
@@ -304,7 +331,7 @@ export const CreateAgentPage: React.FC = () => {
                       <p className="text-[10px] text-[#777777] mt-0.5">{st.description}</p>
                       {isDone && (
                         <p className="text-[10px] text-emerald-700 font-semibold mt-1">
-                          ✓ {st.detail}
+                          âœ“ {st.detail}
                         </p>
                       )}
                     </div>
