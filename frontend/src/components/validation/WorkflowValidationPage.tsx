@@ -51,9 +51,23 @@ export const WorkflowValidationPage: React.FC = () => {
   const errorCount = validationIssues.filter((i) => i.severity === 'error').length;
   const warningCount = validationIssues.filter((i) => i.severity === 'warning').length;
 
+  // Structural validation is deliberately separate from execution-backed
+  // reliability.  In connected mode, demo-derived validation state must not
+  // claim that a workflow has been executed or is verified to run.
+  const isDemoMode = backendStatus === 'demo';
   const readinessPercent = validationMetrics?.overallReadiness ?? (errorCount > 0 ? 60 : warningCount > 0 ? 85 : 100);
   const isAllGood = errorCount === 0 && warningCount === 0;
   const hasErrors = errorCount > 0;
+  const hasCompleteExecutionEvidence = Boolean(
+    reliabilityLab &&
+    reliabilityLab.lifecycle === 'COMPLETE' &&
+    reliabilityLab.score !== null &&
+    reliabilityLab.executedScenarios > 0 &&
+    reliabilityLab.notRunScenarios === 0 &&
+    reliabilityLab.blockedScenarios === 0 &&
+    reliabilityLab.passedScenarios + reliabilityLab.failedScenarios === reliabilityLab.executedScenarios &&
+    reliabilityLab.executionMode === 'member4_engine',
+  );
 
   return (
     <div className="max-w-5xl mx-auto space-y-8 pb-12 select-none page-fade-in">
@@ -68,7 +82,7 @@ export const WorkflowValidationPage: React.FC = () => {
           </p>
         </div>
         <span className="text-[11px] font-bold text-[#B15F2C]">
-          Demo · Simulated checks
+          {isDemoMode ? 'Demo · Simulated structural checks' : 'Connected mode · structural checks only'}
         </span>
       </div>
 
@@ -120,8 +134,10 @@ export const WorkflowValidationPage: React.FC = () => {
                 {hasErrors
                   ? 'Something needs attention'
                   : warningCount > 0
-                  ? 'Ready with minor suggestions'
-                  : 'Your assistant is verified and ready to run'}
+                  ? 'Structural checks need review'
+                  : hasCompleteExecutionEvidence
+                  ? 'Structural checks and execution evidence are current'
+                  : 'Structural checks are complete; execution evidence is required'}
               </span>
               <span
                 className={`text-xs font-extrabold px-3 py-1 rounded-full ${
@@ -132,15 +148,17 @@ export const WorkflowValidationPage: React.FC = () => {
                     : 'bg-emerald-100 text-emerald-800'
                 }`}
               >
-                {readinessPercent}% Ready
+                Structural: {readinessPercent}%
               </span>
             </div>
             <p className="text-xs text-[#777777] mt-1.5 max-w-xl leading-relaxed">
               {hasErrors
-                ? 'One or more steps are missing instructions or links. Click "Fix Automatically" below and AgentForge AI will repair it instantly!'
+                ? 'One or more structural checks need attention. Review the workflow before relying on execution results.'
                 : warningCount > 0
-                ? 'Your assistant will execute, but you can review minor suggestions for maximum precision.'
-                : 'All building blocks, connections, and simulated scenarios passed with zero errors.'}
+                ? 'Review these structural suggestions. They are not execution-backed reliability evidence.'
+                : hasCompleteExecutionEvidence
+                ? 'The displayed reliability score is backed by complete, scope-matched controlled execution evidence.'
+                : 'Structural validation does not establish execution readiness. Generate and run scope-bound scenarios to obtain trusted reliability evidence.'}
             </p>
           </div>
         </div>

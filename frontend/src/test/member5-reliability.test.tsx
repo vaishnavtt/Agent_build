@@ -5,11 +5,18 @@ import { WorkflowProvider, useWorkflow } from '../context/WorkflowContext';
 import { WorkflowValidationPage } from '../components/validation/WorkflowValidationPage';
 
 const scenarioResponse = {
+  workflow_id: 'workflow-a',
   total_scenarios: 2,
-  scenarios_by_category: { normal: [], robustness: [], edge: [] },
+  scenarios_by_category: {
+    normal: [{ scenario_id: 'scenario-normal' }],
+    robustness: [],
+    edge: [{ scenario_id: 'scenario-edge' }],
+  },
 };
 
 const completedReport = {
+  workflow_id: 'workflow-a',
+  workflow_snapshot_id: 'revision-a',
   total_scenarios: 2,
   executed_scenarios: 2,
   not_run_scenarios: 0,
@@ -18,20 +25,31 @@ const completedReport = {
   failed_scenarios: 0,
   reliability_score: 92,
   score_withheld_reason: null,
-  execution_mode: 'mocked_frontend_boundary',
+  execution_mode: 'member4_engine',
+  score_breakdown: { is_complete: true },
+  scenario_results: [
+    { scenario_id: 'scenario-normal', status: 'PASSED', passed: true, execution_id: 'receipt-normal', duration_ms: 1, typed_assertions: [{ assertion_type: 'exact_match' }], assertion_results: [{ assertion_type: 'exact_match', passed: true }] },
+    { scenario_id: 'scenario-edge', status: 'PASSED', passed: true, execution_id: 'receipt-edge', duration_ms: 1, typed_assertions: [{ assertion_type: 'exact_match' }], assertion_results: [{ assertion_type: 'exact_match', passed: true }] },
+  ],
   summary: 'Mocked UI-boundary response only.',
 };
 
 const incompleteReport = {
+  workflow_id: 'workflow-a',
+  workflow_snapshot_id: 'revision-a',
   total_scenarios: 2,
-  executed_scenarios: 2,
+  executed_scenarios: 1,
   not_run_scenarios: 0,
   blocked_scenarios: 1,
   passed_scenarios: 0,
   failed_scenarios: 1,
   reliability_score: null,
   score_withheld_reason: 'Mocked incomplete evidence is withheld.',
-  execution_mode: 'mocked_frontend_boundary',
+  execution_mode: 'member4_engine',
+  score_breakdown: { is_complete: false },
+  scenario_results: [
+    { scenario_id: 'scenario-normal', status: 'FAILED', passed: false, execution_id: 'receipt-normal', duration_ms: 1, typed_assertions: [{ assertion_type: 'exact_match' }], assertion_results: [{ assertion_type: 'exact_match', passed: false }] },
+  ],
   summary: 'Mocked UI-boundary response only.',
 };
 
@@ -42,9 +60,26 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function Probe() {
+function Probe({ authorize = true }: { authorize?: boolean }) {
   const workflow = useWorkflow();
   const firstNode = workflow.nodes[0];
+  React.useEffect(() => {
+    if (!authorize) return;
+    workflow.loadAgent({
+      id: 'workflow-a',
+      name: workflow.activeAgentName,
+      description: 'Mocked test workflow scope.',
+      lastUpdated: 'now',
+      status: 'Ready',
+      runsCount: 0,
+      successRate: '0%',
+      nodesCount: workflow.nodes.length,
+      nodes: workflow.nodes,
+      edges: workflow.edges,
+    }, { workflow_id: 'workflow-a', workflow_revision_id: 'revision-a' });
+    // Test harness scope setup only: it models an already authorized saved revision.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   return (
     <>
       <button onClick={() => void workflow.generateReliabilityScenarios()}>probe-generate</button>
@@ -66,10 +101,10 @@ function Probe() {
   );
 }
 
-function renderHarness(withPage = false) {
+function renderHarness(withPage = false, authorize = true) {
   return render(
     <WorkflowProvider>
-      <Probe />
+      <Probe authorize={authorize} />
       {withPage ? <WorkflowValidationPage /> : null}
     </WorkflowProvider>,
   );
@@ -107,6 +142,25 @@ afterEach(() => {
 });
 
 describe('Member 5 frontend reliability safeguards', () => {
+  it('requires an authorized immutable revision and does not silently create a workflow', async () => {
+    installMember5Fetch({});
+    renderHarness(true, false);
+
+    fireEvent.click(screen.getByText('Generate Scenarios'));
+    await waitFor(() => expect(state().lifecycle).toBe('UNAVAILABLE'));
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url) === '/api/v1/workflows')).toBe(false);
+    expect(screen.getByText('WITHHELD')).toBeInTheDocument();
+  });
+
+  it('separates structural readiness from execution-backed reliability', () => {
+    installMember5Fetch({});
+    renderHarness(true);
+
+    expect(screen.getByText(/Structural checks are complete; execution evidence is required/)).toBeInTheDocument();
+    expect(screen.getByText(/Structural: 100%/)).toBeInTheDocument();
+    expect(screen.queryByText('Your assistant is verified and ready to run')).not.toBeInTheDocument();
+  });
+
   it('marks established evidence stale and clears the previous score after an edit', async () => {
     installMember5Fetch({ reliabilityRun: Promise.resolve(jsonResponse(completedReport)) });
     renderHarness(true);
@@ -149,6 +203,26 @@ describe('Member 5 frontend reliability safeguards', () => {
     });
   });
 
+  it('does not let a late failed request for snapshot A overwrite stale snapshot B evidence', async () => {
+    let resolveOldRun: ((value: Response) => void) | undefined;
+    const oldRun = new Promise<Response>((resolve) => { resolveOldRun = resolve; });
+    installMember5Fetch({ reliabilityRun: oldRun });
+    renderHarness();
+
+    fireEvent.click(screen.getByText('probe-generate'));
+    await waitFor(() => expect(state().lifecycle).toBe('NOT_RUN'));
+    fireEvent.click(screen.getByText('probe-run'));
+    await waitFor(() => expect(state().lifecycle).toBe('RUNNING'));
+    fireEvent.click(screen.getByText('probe-edit'));
+    await waitFor(() => expect(state().lifecycle).toBe('STALE'));
+    await act(async () => resolveOldRun?.(jsonResponse({ detail: 'old request failed' }, 503)));
+
+    await waitFor(() => {
+      expect(state().lifecycle).toBe('STALE');
+      expect(state().score).toBeNull();
+    });
+  });
+
   it('renders NOT_RUN definitions and WITHHELD incomplete evidence without turning unavailable into pass', async () => {
     installMember5Fetch({ reliabilityRun: Promise.resolve(jsonResponse(incompleteReport)) });
     renderHarness(true);
@@ -172,6 +246,30 @@ describe('Member 5 frontend reliability safeguards', () => {
     });
   });
 
+  it('keeps a completed failed assertion distinct from unavailable evidence', async () => {
+    const failedAssertionReport = {
+      ...completedReport,
+      passed_scenarios: 1,
+      failed_scenarios: 1,
+      reliability_score: 50,
+      scenario_results: [
+        completedReport.scenario_results[0],
+        { ...completedReport.scenario_results[1], status: 'FAILED', passed: false, assertion_results: [{ assertion_type: 'exact_match', passed: false }] },
+      ],
+    };
+    installMember5Fetch({ reliabilityRun: Promise.resolve(jsonResponse(failedAssertionReport)) });
+    renderHarness(true);
+
+    fireEvent.click(screen.getByText('Generate Scenarios'));
+    await waitFor(() => expect(state().lifecycle).toBe('NOT_RUN'));
+    fireEvent.click(screen.getByText('Run Generated Scenarios'));
+    await waitFor(() => {
+      expect(state().lifecycle).toBe('COMPLETE');
+      expect(state().failed).toBe(1);
+      expect(state().score).toBe(50);
+    });
+  });
+
   it('shows the regression 503 safeguard as unavailable rather than verified success', async () => {
     installMember5Fetch({});
     renderHarness(true);
@@ -183,5 +281,68 @@ describe('Member 5 frontend reliability safeguards', () => {
       expect(screen.getAllByText(/REGRESSION_EVIDENCE_UNAVAILABLE/).length).toBeGreaterThan(1);
       expect(screen.queryByText('Verified regression success')).not.toBeInTheDocument();
     });
+  });
+
+  it('withholds a fabricated numeric score with zero executions and blocked scenarios', async () => {
+    const fabricatedReport = {
+      ...completedReport,
+      executed_scenarios: 0,
+      blocked_scenarios: 2,
+      passed_scenarios: 0,
+      failed_scenarios: 0,
+      reliability_score: 99,
+      scenario_results: [],
+    };
+    installMember5Fetch({ reliabilityRun: Promise.resolve(jsonResponse(fabricatedReport)) });
+    renderHarness(true);
+
+    fireEvent.click(screen.getByText('Generate Scenarios'));
+    await waitFor(() => expect(state().lifecycle).toBe('NOT_RUN'));
+    fireEvent.click(screen.getByText('Run Generated Scenarios'));
+    await waitFor(() => {
+      expect(state().lifecycle).toBe('UNAVAILABLE');
+      expect(state().score).toBeNull();
+      expect(screen.getByText('WITHHELD')).toBeInTheDocument();
+    });
+  });
+
+  it('rejects a report for a different immutable revision', async () => {
+    installMember5Fetch({ reliabilityRun: Promise.resolve(jsonResponse({ ...completedReport, workflow_snapshot_id: 'revision-b' })) });
+    renderHarness(true);
+
+    fireEvent.click(screen.getByText('Generate Scenarios'));
+    await waitFor(() => expect(state().lifecycle).toBe('NOT_RUN'));
+    fireEvent.click(screen.getByText('Run Generated Scenarios'));
+    await waitFor(() => {
+      expect(state().lifecycle).toBe('UNAVAILABLE');
+      expect(state().score).toBeNull();
+    });
+  });
+
+  it('rejects missing assertion coverage even when a numeric score is present', async () => {
+    const incompleteAssertions = {
+      ...completedReport,
+      scenario_results: completedReport.scenario_results.map((result) => ({ ...result, assertion_results: [] })),
+    };
+    installMember5Fetch({ reliabilityRun: Promise.resolve(jsonResponse(incompleteAssertions)) });
+    renderHarness(true);
+
+    fireEvent.click(screen.getByText('Generate Scenarios'));
+    await waitFor(() => expect(state().lifecycle).toBe('NOT_RUN'));
+    fireEvent.click(screen.getByText('Run Generated Scenarios'));
+    await waitFor(() => {
+      expect(state().lifecycle).toBe('UNAVAILABLE');
+      expect(state().score).toBeNull();
+    });
+  });
+
+  it('shows a 404 regression response as unavailable rather than verified success', async () => {
+    installMember5Fetch({ regression: jsonResponse({ detail: 'not found' }, 404) });
+    renderHarness(true);
+
+    fireEvent.click(screen.getByText('Check Regression Evidence'));
+    await waitFor(() => expect(state().regression.status).toBe('unavailable'));
+    expect(screen.getByText(/Regression unavailable:.*not found/)).toBeInTheDocument();
+    expect(screen.queryByText('Verified regression success')).not.toBeInTheDocument();
   });
 });
