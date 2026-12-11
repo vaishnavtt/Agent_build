@@ -61,7 +61,39 @@ interface ValidationMetrics {
   overallReadiness: number;
 }
 
+interface ReliabilityLabState {
+  totalScenarios: number;
+  generatedScenarios: number;
+  executedScenarios: number;
+  blockedScenarios: number;
+  notRunScenarios: number;
+  passedScenarios: number;
+  failedScenarios: number;
+  score: number | null;
+  scoreWithheldReason?: string | null;
+  executionMode?: string;
+  summary?: string;
+  lifecycle: 'NOT_RUN' | 'RUNNING' | 'BLOCKED' | 'UNAVAILABLE' | 'COMPLETE' | 'STALE';
+  snapshotKey: string;
+  workflowId?: string;
+  workflowRevisionId?: string;
+  generatedScenarioIds?: string[];
+}
+
+interface RegressionState {
+  status: 'unavailable' | 'ready';
+  message: string;
+}
+
 type ActiveRevision = Pick<RepairScope, 'workflow_id' | 'workflow_revision_id'>;
+
+interface ReliabilityScope {
+  workflowId: string;
+  workflowRevisionId: string;
+  snapshotKey: string;
+  view: number;
+  sequence: number;
+}
 
 interface WorkflowContextType {
   currentPage: PageView;
@@ -103,6 +135,13 @@ interface WorkflowContextType {
   generateRequirementTests: () => void;
   runTestCases: () => Promise<void>;
   isTesting: boolean;
+  reliabilityLab: ReliabilityLabState | null;
+  isReliabilityGenerating: boolean;
+  generateReliabilityScenarios: () => Promise<void>;
+  isReliabilityRunning: boolean;
+  runReliabilityLab: () => Promise<void>;
+  regressionState: RegressionState | null;
+  checkRegressionAvailability: () => Promise<void>;
   validationIssues: ValidationIssue[];
   requirementCoverage: RequirementCoverageItem[];
   validationMetrics: ValidationMetrics;
@@ -249,6 +288,10 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [isValidating, setIsValidating] = useState<boolean>(false);
   const [testCases, setTestCases] = useState<TestCase[]>(MOCK_TEST_CASES);
   const [isTesting, setIsTesting] = useState<boolean>(false);
+  const [reliabilityLab, setReliabilityLab] = useState<ReliabilityLabState | null>(null);
+  const [isReliabilityGenerating, setIsReliabilityGenerating] = useState(false);
+  const [isReliabilityRunning, setIsReliabilityRunning] = useState(false);
+  const [regressionState, setRegressionState] = useState<RegressionState | null>(null);
 
   // Execution & Self-Repair
   // M4-25: NO seeded mock history in live mode.  History starts empty;
@@ -260,6 +303,8 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   currentExecutionIdRef.current = currentExecution?.id ?? null;
   const runSeqRef = useRef<number>(0);
   const workflowView = useRef(0);
+  const reliabilitySeqRef = useRef(0);
+  const reliabilityAbortRef = useRef<AbortController | null>(null);
   const [activeRevision, setActiveRevision] = useState<ActiveRevision | null>(null);
   const activeRunSeqRef = useRef<number | null>(null);
   const [executionError, setExecutionError] = useState<string | null>(null);
@@ -571,6 +616,206 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     showToast('Component Settings Saved', `Updated configuration for "${label}"`, 'success');
   }, [edges, setNodes, pushHistory, showToast]);
 
+  const reliabilitySnapshotKey = useCallback(() => JSON.stringify({
+    nodes: nodes.map((node) => ({ id: node.id, type: node.type, data: node.data })),
+    edges: edges.map((edge) => ({ id: edge.id, source: edge.source, target: edge.target, sourceHandle: edge.sourceHandle, targetHandle: edge.targetHandle })),
+  }), [nodes, edges]);
+
+  const unavailableReliability = useCallback((snapshotKey: string, reason: string): ReliabilityLabState => ({
+    totalScenarios: 0,
+    generatedScenarios: 0,
+    executedScenarios: 0,
+    blockedScenarios: 0,
+    notRunScenarios: 0,
+    passedScenarios: 0,
+    failedScenarios: 0,
+    score: null,
+    scoreWithheldReason: reason,
+    executionMode: 'unavailable',
+    summary: 'No trusted execution evidence is available.',
+    lifecycle: 'UNAVAILABLE',
+    snapshotKey,
+  }), []);
+
+  const beginReliabilityRequest = useCallback(() => {
+    reliabilityAbortRef.current?.abort();
+    const controller = new AbortController();
+    reliabilityAbortRef.current = controller;
+    return { controller, sequence: ++reliabilitySeqRef.current };
+  }, []);
+
+  const currentReliabilityScope = useCallback((sequence: number): ReliabilityScope | null => {
+    if (!activeRevision?.workflow_id || !activeRevision.workflow_revision_id) return null;
+    return {
+      workflowId: activeRevision.workflow_id,
+      workflowRevisionId: activeRevision.workflow_revision_id,
+      snapshotKey: reliabilitySnapshotKey(),
+      view: workflowView.current,
+      sequence,
+    };
+  }, [activeRevision, reliabilitySnapshotKey]);
+
+  const isCurrentReliabilityScope = useCallback((scope: ReliabilityScope) => (
+    reliabilitySeqRef.current === scope.sequence &&
+    workflowView.current === scope.view &&
+    reliabilitySnapshotKey() === scope.snapshotKey &&
+    activeRevision?.workflow_id === scope.workflowId &&
+    activeRevision?.workflow_revision_id === scope.workflowRevisionId
+  ), [activeRevision, reliabilitySnapshotKey]);
+
+  const reliabilityUnavailableReason = 'Save or open an authorized immutable workflow revision before requesting Reliability Lab evidence.';
+
+  const numericCount = (value: unknown) => typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
+
+  const validateReliabilityReport = useCallback((report: any, scope: ReliabilityScope, generatedScenarioIds: string[]) => {
+    if (!report || report.workflow_id !== scope.workflowId || report.workflow_snapshot_id !== scope.workflowRevisionId) {
+      return 'The reliability report does not match the active immutable workflow revision.';
+    }
+    if (report.execution_mode !== 'member4_engine') {
+      return 'The reliability report has no trusted Member 4 execution evidence.';
+    }
+    const total = numericCount(report.total_scenarios);
+    const executed = numericCount(report.executed_scenarios);
+    const notRun = numericCount(report.not_run_scenarios);
+    const blocked = numericCount(report.blocked_scenarios);
+    const passed = numericCount(report.passed_scenarios);
+    const failed = numericCount(report.failed_scenarios);
+    if ([total, executed, notRun, blocked, passed, failed].some((value) => value === null)) {
+      return 'The reliability report has invalid scenario counts.';
+    }
+    const countedTotal = total as number;
+    const countedExecuted = executed as number;
+    const countedNotRun = notRun as number;
+    const countedBlocked = blocked as number;
+    const countedPassed = passed as number;
+    const countedFailed = failed as number;
+    if (countedTotal !== countedExecuted + countedNotRun + countedBlocked || countedExecuted !== countedPassed + countedFailed || countedExecuted === 0) {
+      return 'The reliability report has incomplete or inconsistent execution coverage.';
+    }
+    if (!Array.isArray(report.scenario_results) || report.scenario_results.length !== executed) {
+      return 'The reliability report does not include one terminal result for every executed scenario.';
+    }
+    const receivedIds = new Set<string>();
+    for (const result of report.scenario_results) {
+      if (!result || typeof result.scenario_id !== 'string' || receivedIds.has(result.scenario_id)) {
+        return 'The reliability report contains missing or duplicate scenario identities.';
+      }
+      receivedIds.add(result.scenario_id);
+      if (!generatedScenarioIds.includes(result.scenario_id)) {
+        return 'The reliability report contains a scenario outside the generated definition set.';
+      }
+      const terminal = result.status === 'PASSED' || result.status === 'FAILED';
+      if (!terminal || typeof result.passed !== 'boolean' || result.passed !== (result.status === 'PASSED')) {
+        return 'The reliability report contains non-terminal or inconsistent assertion outcomes.';
+      }
+      if (typeof result.execution_id !== 'string' || !result.execution_id || typeof result.duration_ms !== 'number' || result.duration_ms < 0) {
+        return 'The reliability report is missing trusted execution receipt evidence.';
+      }
+      if (!Array.isArray(result.typed_assertions) || !Array.isArray(result.assertion_results) ||
+          result.typed_assertions.length === 0 || result.assertion_results.length !== result.typed_assertions.length) {
+        return 'The reliability report has incomplete assertion coverage.';
+      }
+      if (result.status === 'PASSED' && result.assertion_results.some((assertion: any) => assertion?.passed !== true)) {
+        return 'A passed scenario contains a failed or missing assertion.';
+      }
+      if (result.status === 'FAILED' && !result.assertion_results.some((assertion: any) => assertion?.passed === false)) {
+        return 'A failed scenario does not contain a failed assertion.';
+      }
+    }
+    if (generatedScenarioIds.length !== total) {
+      return 'The generated scenario definition set does not match the reported total.';
+    }
+    if (typeof report.reliability_score === 'number' && (!report.score_breakdown?.is_complete || blocked !== 0 || notRun !== 0)) {
+      return 'The reliability score is invalid because execution evidence is incomplete.';
+    }
+    return null;
+  }, []);
+
+  useEffect(() => {
+    const currentSnapshot = reliabilitySnapshotKey();
+    if (reliabilityLab && reliabilityLab.snapshotKey !== currentSnapshot && reliabilityLab.lifecycle !== 'STALE') {
+      reliabilitySeqRef.current += 1;
+      reliabilityAbortRef.current?.abort();
+      reliabilityAbortRef.current = null;
+      setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'STALE', score: null, scoreWithheldReason: 'Workflow changed after this Reliability Lab request. Generate scenarios again before treating any result as current evidence.' } : previous);
+    }
+  }, [reliabilityLab, reliabilitySnapshotKey]);
+
+  const generateReliabilityScenarios = useCallback(async () => {
+    const { controller, sequence } = beginReliabilityRequest();
+    const scope = currentReliabilityScope(sequence);
+    if (!scope) {
+      setReliabilityLab(unavailableReliability(reliabilitySnapshotKey(), reliabilityUnavailableReason));
+      return;
+    }
+    setIsReliabilityGenerating(true);
+    try {
+      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/reliability/scenarios`, { method: 'POST', signal: controller.signal });
+      if (!response.ok) throw new Error(`Reliability scenario generation is unavailable (${response.status}).`);
+      const scenarios = await response.json();
+      if (!isCurrentReliabilityScope(scope)) return;
+      if (scenarios?.workflow_id !== scope.workflowId) throw new Error('Scenario definitions do not match the active workflow.');
+      const total = Number(scenarios.total_scenarios || 0);
+      const generatedScenarioIds = Object.values(scenarios.scenarios_by_category || {}).flat().map((scenario: any) => scenario?.scenario_id).filter((id: unknown): id is string => typeof id === 'string');
+      if (!Number.isInteger(total) || total < 1 || generatedScenarioIds.length !== total || new Set(generatedScenarioIds).size !== total) {
+        throw new Error('Scenario generation did not return a complete, uniquely identified definition set.');
+      }
+      setReliabilityLab({ totalScenarios: total, generatedScenarios: total, executedScenarios: 0, blockedScenarios: 0, notRunScenarios: total, passedScenarios: 0, failedScenarios: 0, score: null, scoreWithheldReason: 'Scenarios are generated with NOT_RUN status. Execution requires a separate explicit request.', executionMode: 'unavailable', summary: 'Definitions generated; no execution observations are available.', lifecycle: 'NOT_RUN', snapshotKey: scope.snapshotKey, workflowId: scope.workflowId, workflowRevisionId: scope.workflowRevisionId, generatedScenarioIds });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Reliability scenario generation is unavailable.';
+      if (isCurrentReliabilityScope(scope) && error instanceof Error && error.name !== 'AbortError') setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'UNAVAILABLE', score: null, scoreWithheldReason: message } : unavailableReliability(scope.snapshotKey, message));
+    } finally { if (reliabilitySeqRef.current === sequence) setIsReliabilityGenerating(false); }
+  }, [beginReliabilityRequest, currentReliabilityScope, isCurrentReliabilityScope, reliabilitySnapshotKey, unavailableReliability]);
+
+  const runReliabilityLab = useCallback(async () => {
+    const { controller, sequence } = beginReliabilityRequest();
+    const scope = currentReliabilityScope(sequence);
+    if (!scope) {
+      setReliabilityLab(unavailableReliability(reliabilitySnapshotKey(), reliabilityUnavailableReason));
+      return;
+    }
+    if (!reliabilityLab || reliabilityLab.snapshotKey !== scope.snapshotKey ||
+        reliabilityLab.workflowId !== scope.workflowId || reliabilityLab.workflowRevisionId !== scope.workflowRevisionId) return;
+    setIsReliabilityRunning(true);
+    setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'RUNNING', score: null, scoreWithheldReason: 'RUNNING — awaiting controlled server-side execution evidence.' } : previous);
+    try {
+      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/reliability/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: controller.signal });
+      if (!response.ok) throw new Error(`Reliability execution is unavailable (${response.status}).`);
+      const report = await response.json();
+      if (!isCurrentReliabilityScope(scope)) return;
+      const evidenceProblem = validateReliabilityReport(report, scope, reliabilityLab.generatedScenarioIds || []);
+      if (evidenceProblem) throw new Error(evidenceProblem);
+      const blocked = Number(report.blocked_scenarios);
+      const notRun = Number(report.not_run_scenarios);
+      setReliabilityLab({ totalScenarios: Number(report.total_scenarios), generatedScenarios: reliabilityLab.generatedScenarios, executedScenarios: Number(report.executed_scenarios), blockedScenarios: blocked, notRunScenarios: notRun, passedScenarios: Number(report.passed_scenarios), failedScenarios: Number(report.failed_scenarios), score: typeof report.reliability_score === 'number' && blocked === 0 && notRun === 0 ? report.reliability_score : null, scoreWithheldReason: report.score_withheld_reason || (typeof report.reliability_score === 'number' ? null : 'The server withheld the reliability score.'), executionMode: report.execution_mode, summary: report.summary, lifecycle: blocked > 0 ? 'BLOCKED' : notRun > 0 ? 'UNAVAILABLE' : 'COMPLETE', snapshotKey: scope.snapshotKey, workflowId: scope.workflowId, workflowRevisionId: scope.workflowRevisionId, generatedScenarioIds: reliabilityLab.generatedScenarioIds });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Reliability execution is unavailable.';
+      if (isCurrentReliabilityScope(scope) && error instanceof Error && error.name !== 'AbortError') setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'UNAVAILABLE', score: null, scoreWithheldReason: message } : unavailableReliability(scope.snapshotKey, message));
+    } finally { if (reliabilitySeqRef.current === sequence) setIsReliabilityRunning(false); }
+  }, [beginReliabilityRequest, currentReliabilityScope, isCurrentReliabilityScope, reliabilityLab, reliabilitySnapshotKey, unavailableReliability, validateReliabilityReport]);
+
+  const checkRegressionAvailability = useCallback(async () => {
+    const { controller, sequence } = beginReliabilityRequest();
+    const scope = currentReliabilityScope(sequence);
+    if (!scope) {
+      setRegressionState({ status: 'unavailable', message: reliabilityUnavailableReason });
+      return;
+    }
+    try {
+      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/regression/compare`, { method: 'POST', signal: controller.signal });
+      const body = await response.json().catch(() => ({}));
+      const message = String(body.detail || body.message || `HTTP ${response.status}`);
+      if (!isCurrentReliabilityScope(scope)) return;
+      if (!response.ok) {
+        setRegressionState({ status: 'unavailable', message: `${response.status === 503 ? 'REGRESSION_EVIDENCE_UNAVAILABLE — ' : ''}${message}` });
+        return;
+      }
+      setRegressionState({ status: 'unavailable', message: 'Regression response was not accepted: no approved scope-bound regression evidence contract is available.' });
+    } catch (error) {
+      if (isCurrentReliabilityScope(scope) && !(error instanceof Error && error.name === 'AbortError')) setRegressionState({ status: 'unavailable', message: error instanceof Error ? error.message : 'Regression verification is unavailable.' });
+    }
+  }, [beginReliabilityRequest, currentReliabilityScope, isCurrentReliabilityScope]);
+
   const addNode = useCallback((type: ComponentType, customPos?: { x: number; y: number }) => {
     const def = COMPONENT_DEFINITIONS.find((d) => d.type === type);
     const newId = `node-${Date.now().toString().slice(-4)}`;
@@ -638,12 +883,19 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const changeExecutionView = useCallback((revision: ActiveRevision | null = null) => {
     workflowView.current += 1;
+    reliabilitySeqRef.current += 1;
+    reliabilityAbortRef.current?.abort();
+    reliabilityAbortRef.current = null;
     currentExecutionIdRef.current = null;
     setCurrentExecution(null);
     setExecutionError(null);
     setIsExecuting(false);
     setRepairState(INITIAL_REPAIR_STATE);
     setRepairReport(null);
+    setReliabilityLab(null);
+    setRegressionState(null);
+    setIsReliabilityGenerating(false);
+    setIsReliabilityRunning(false);
     setActiveRevision(revision);
     localStorage.removeItem('agentforge_last_exec');
   }, []);
@@ -1742,6 +1994,13 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         generateRequirementTests,
         runTestCases,
         isTesting,
+        reliabilityLab,
+        isReliabilityGenerating,
+        generateReliabilityScenarios,
+        isReliabilityRunning,
+        runReliabilityLab,
+        regressionState,
+        checkRegressionAvailability,
         validationIssues,
         requirementCoverage,
         validationMetrics,
