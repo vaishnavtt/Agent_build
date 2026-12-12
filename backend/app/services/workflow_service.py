@@ -1,57 +1,246 @@
-from typing import List, Optional, Dict, Any
+"""Service layer for workflow persistence, ownership, immutable revisions, and executions."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import uuid
 from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from fastapi import HTTPException, status as http_status
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
-from app.models.workflow import WorkflowModel, WorkflowExecutionModel
-from app.schemas.workflow import WorkflowCreate, WorkflowUpdate, WorkflowExecutionCreate
+
+from app.core.security import VerifiedPrincipal, authorize_workflow_owner
+from app.models.workflow import (
+    WorkflowExecutionModel,
+    WorkflowModel,
+    WorkflowRevisionModel,
+    normalize_workflow_snapshot,
+)
+from app.schemas.workflow import (
+    ExecutionClaimOutcome,
+    ExecutionClaimRequest,
+    ExecutionClaimResponse,
+    WorkflowCreate,
+    WorkflowExecutionCreate,
+    WorkflowExecutionRead,
+    WorkflowExecutionUpdate,
+    WorkflowUpdate,
+)
+
+from app.services.member4_execution_adapter import _input_digest
+
+logger = logging.getLogger(__name__)
+
+_RECOGNIZED_EXECUTION_STATUSES: Dict[str, str] = {
+    "PENDING": "pending",
+    "pending": "pending",
+    "RUNNING": "running",
+    "running": "running",
+    "COMPLETED": "completed",
+    "completed": "completed",
+    "SUCCEEDED": "completed",
+    "succeeded": "completed",
+    "SUCCESS": "completed",
+    "success": "completed",
+    "FAILED": "failed",
+    "failed": "failed",
+    "ERROR": "failed",
+    "error": "failed",
+    "REPAIRED": "repaired",
+    "repaired": "repaired",
+    "CANCELLED": "cancelled",
+    "cancelled": "cancelled",
+    "CANCELED": "cancelled",
+    "canceled": "cancelled",
+}
+
+
+def normalize_execution_status(raw_status: Optional[str]) -> str:
+    """Normalize recognized statuses while preserving unknown legacy statuses verbatim."""
+    if not raw_status:
+        return "pending"
+    return _RECOGNIZED_EXECUTION_STATUSES.get(raw_status, raw_status)
+
+
+def compute_input_digest(input_payload: Optional[Dict[str, Any]]) -> str:
+    """Use the shared execution digest for stored inputs and legacy null payloads."""
+    return _input_digest(input_payload if input_payload is not None else {})
+
+
+def compute_graph_digest(snapshot: Optional[Dict[str, Any]]) -> str:
+    """Compute a deterministic SHA-256 hex digest for an immutable workflow graph snapshot."""
+    data = snapshot if isinstance(snapshot, dict) else {}
+    graph_payload = {
+        "nodes": data.get("nodes") or [],
+        "edges": data.get("edges") or [],
+        "configuration": data.get("configuration") or {},
+    }
+    canonical = json.dumps(
+        graph_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class DigestMismatchError(Exception):
+    """Raised when an execution input or graph digest does not match authoritative data."""
+
+
+class RevisionConflictError(Exception):
+    """Raised when an expected active revision ID no longer matches the stored workflow."""
+
+
+class RevisionEligibilityError(Exception):
+    """Raised when a revision lacks valid passing execution evidence for promotion/restoration."""
+
+
+class IdempotencyConflictError(Exception):
+    """Raised when an idempotency key is reused with a different revision or input payload."""
+
+    def __init__(self, message: str, *, existing_execution: Optional[WorkflowExecutionModel] = None):
+        super().__init__(message)
+        self.existing_execution = existing_execution
 
 
 class WorkflowService:
-    """Service layer for workflow persistence, retrieval, execution recording, and validation."""
+    """Service layer for workflow persistence, revisions, ownership, and executions."""
 
     def __init__(self, db: Session):
         self.db = db
 
-    def get_workflow(self, workflow_id: str) -> Optional[WorkflowModel]:
+    def get_workflow(
+        self, workflow_id: str, include_inactive: bool = False
+    ) -> Optional[WorkflowModel]:
         """Fetch workflow by ID."""
-        return (
-            self.db.query(WorkflowModel)
-            .filter(WorkflowModel.id == workflow_id, WorkflowModel.is_active == True)
-            .first()
-        )
+        query = self.db.query(WorkflowModel).filter(WorkflowModel.id == workflow_id)
+        if not include_inactive:
+            query = query.filter(
+                WorkflowModel.is_active == True,
+                WorkflowModel.status != "deleted",
+            )
+        return query.first()
 
-    def list_workflows(self, skip: int = 0, limit: int = 50) -> List[WorkflowModel]:
-        """List active workflows ordered by creation date."""
+    def authorize_workflow(
+        self,
+        workflow_id: str,
+        principal: VerifiedPrincipal,
+        *,
+        include_inactive: bool = False,
+    ) -> WorkflowModel:
+        """Fetch workflow (404 if missing) and enforce ownership/admin/service access (403 if denied)."""
+        wf = self.get_workflow(workflow_id, include_inactive=include_inactive)
+        if not wf:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Workflow with ID '{workflow_id}' not found.",
+            )
+        authorize_workflow_owner(wf, principal)
+        return wf
+
+    def list_workflows(
+        self,
+        skip: int = 0,
+        limit: int = 50,
+        status: Optional[str] = None,
+        owner_id: Optional[str] = None,
+        include_inactive: bool = False,
+        include_all_owners: bool = False,
+    ) -> List[WorkflowModel]:
+        """List workflows scoped to the verified owner unless include_all_owners is True."""
+        query = self.db.query(WorkflowModel)
+        if not include_inactive:
+            query = query.filter(
+                WorkflowModel.is_active == True,
+                WorkflowModel.status != "deleted",
+            )
+        if status:
+            query = query.filter(WorkflowModel.status == status.lower())
+        if not include_all_owners:
+            if not owner_id:
+                return []
+            query = query.filter(WorkflowModel.owner_id == owner_id)
+
         return (
-            self.db.query(WorkflowModel)
-            .filter(WorkflowModel.is_active == True)
-            .order_by(WorkflowModel.created_at.desc())
+            query.order_by(WorkflowModel.created_at.desc())
             .offset(skip)
             .limit(limit)
             .all()
         )
 
-    def create_workflow(self, workflow_in: WorkflowCreate) -> WorkflowModel:
-        """Create and persist a new workflow graph in SQLite."""
+    def create_workflow(
+        self, workflow_in: WorkflowCreate, creator_id: str = "default-owner"
+    ) -> WorkflowModel:
+        """Create a workflow with an authoritative ID and atomic initial immutable Revision 1."""
+        authoritative_id = str(uuid.uuid4())
+        rev_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc)
+
+        config_dict = (
+            workflow_in.configuration.model_dump()
+            if hasattr(workflow_in.configuration, "model_dump")
+            else dict(workflow_in.configuration or {})
+        )
+
         db_obj = WorkflowModel(
+            id=authoritative_id,
             name=workflow_in.name,
             description=workflow_in.description,
-            version=workflow_in.version,
-            nodes=workflow_in.nodes,
-            edges=workflow_in.edges,
-            configuration=workflow_in.configuration.model_dump()
-            if hasattr(workflow_in.configuration, "model_dump")
-            else dict(workflow_in.configuration),
-            tags=workflow_in.tags,
+            status="active",
+            version=workflow_in.version or "1.0.0",
+            is_active=True,
+            owner_id=creator_id,
+            active_revision_id=rev_id,
+            current_revision_number=1,
+            nodes=workflow_in.nodes or [],
+            edges=workflow_in.edges or [],
+            configuration=config_dict,
+            tags=workflow_in.tags or [],
+            created_at=now,
+            updated_at=now,
         )
-        self.db.add(db_obj)
-        self.db.commit()
-        self.db.refresh(db_obj)
-        return db_obj
+        db_obj.workflow_json = db_obj.to_canonical_dict()
+
+        rev_obj = WorkflowRevisionModel(
+            id=rev_id,
+            workflow_id=authoritative_id,
+            revision_number=1,
+            version=db_obj.version,
+            snapshot=db_obj.workflow_json,
+            change_summary="Initial workflow creation",
+            created_by=creator_id,
+            is_active=True,
+            is_verified=False,
+            created_at=now,
+        )
+
+        try:
+            self.db.add(db_obj)
+            self.db.flush()
+            self.db.add(rev_obj)
+            self.db.commit()
+            self.db.refresh(db_obj)
+            return db_obj
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            logger.error("Failed to create workflow: %s", type(exc).__name__)
+            raise
 
     def update_workflow(
-        self, workflow_id: str, workflow_in: WorkflowUpdate
+        self,
+        workflow_id: str,
+        workflow_in: WorkflowUpdate,
+        modifier_id: str = "default-owner",
+        change_summary: Optional[str] = None,
     ) -> Optional[WorkflowModel]:
-        """Update an existing workflow graph."""
+        """Update workflow fields and append a new immutable revision atomically."""
         db_obj = self.get_workflow(workflow_id)
         if not db_obj:
             return None
@@ -65,47 +254,757 @@ class WorkflowService:
             else:
                 setattr(db_obj, field, value)
 
-        db_obj.updated_at = datetime.now(timezone.utc)
-        self.db.commit()
-        self.db.refresh(db_obj)
-        return db_obj
+        now = datetime.now(timezone.utc)
+        next_rev_num = (db_obj.current_revision_number or 0) + 1
+        new_rev_id = str(uuid.uuid4())
 
-    def delete_workflow(self, workflow_id: str) -> bool:
-        """Soft-delete a workflow by setting is_active=False."""
-        db_obj = self.get_workflow(workflow_id)
+        db_obj.current_revision_number = next_rev_num
+        db_obj.active_revision_id = new_rev_id
+        db_obj.updated_at = now
+        db_obj.workflow_json = db_obj.to_canonical_dict()
+
+        # Mark prior revisions inactive without mutating their immutable snapshots
+        self.db.query(WorkflowRevisionModel).filter(
+            WorkflowRevisionModel.workflow_id == workflow_id,
+            WorkflowRevisionModel.is_active == True,
+        ).update({"is_active": False}, synchronize_session=False)
+
+        new_rev = WorkflowRevisionModel(
+            id=new_rev_id,
+            workflow_id=workflow_id,
+            revision_number=next_rev_num,
+            version=db_obj.version,
+            snapshot=db_obj.workflow_json,
+            change_summary=change_summary or "Workflow updated",
+            created_by=modifier_id,
+            is_active=True,
+            is_verified=False,
+            created_at=now,
+        )
+
+        try:
+            self.db.add(new_rev)
+            self.db.commit()
+            self.db.refresh(db_obj)
+            return db_obj
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            logger.error("Failed to update workflow id=%s: %s", workflow_id, type(exc).__name__)
+            raise
+
+    def delete_workflow(self, workflow_id: str, hard_delete: bool = False) -> bool:
+        """Soft-delete (or optionally hard-delete) a workflow."""
+        db_obj = self.get_workflow(workflow_id, include_inactive=hard_delete)
         if not db_obj:
             return False
 
-        db_obj.is_active = False
-        db_obj.updated_at = datetime.now(timezone.utc)
+        try:
+            if hard_delete:
+                self.db.delete(db_obj)
+            else:
+                db_obj.is_active = False
+                db_obj.status = "deleted"
+                db_obj.updated_at = datetime.now(timezone.utc)
+            self.db.commit()
+            return True
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            logger.error("Failed to delete workflow id=%s: %s", workflow_id, type(exc).__name__)
+            raise
+
+    # ------------------------------------------------------------------
+    # Immutable Workflow Revisions
+    # ------------------------------------------------------------------
+
+    def list_revisions(self, workflow_id: str) -> List[WorkflowRevisionModel]:
+        """Return immutable revisions for a workflow, newest first."""
+        return (
+            self.db.query(WorkflowRevisionModel)
+            .filter(WorkflowRevisionModel.workflow_id == workflow_id)
+            .order_by(WorkflowRevisionModel.revision_number.desc())
+            .all()
+        )
+
+    def get_revision(
+        self, workflow_id: str, revision_id: str
+    ) -> Optional[WorkflowRevisionModel]:
+        """Retrieve a specific immutable revision belonging to workflow_id."""
+        return (
+            self.db.query(WorkflowRevisionModel)
+            .filter(
+                WorkflowRevisionModel.workflow_id == workflow_id,
+                WorkflowRevisionModel.id == revision_id,
+            )
+            .first()
+        )
+
+    def get_authorized_revision(
+        self,
+        workflow_id: str,
+        revision_id: str,
+        principal: VerifiedPrincipal,
+        *,
+        include_inactive: bool = True,
+    ) -> WorkflowRevisionModel:
+        """Verify principal + workflow ownership and return a normalized immutable revision."""
+        wf = self.authorize_workflow(
+            workflow_id, principal, include_inactive=include_inactive
+        )
+        rev = self.get_revision(workflow_id, revision_id)
+        if not rev:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Revision '{revision_id}' not found for workflow '{workflow_id}'.",
+            )
+        normalized = normalize_workflow_snapshot(
+            rev.snapshot, workflow_id=rev.workflow_id
+        )
+        if normalized != rev.snapshot:
+            self.db.expunge(rev)
+            rev.snapshot = normalized
+        return rev
+
+    def get_last_working_revision(
+        self, workflow_id: str
+    ) -> Optional[WorkflowRevisionModel]:
+        """Return the most recent verified (passing execution evidence) revision."""
+        return (
+            self.db.query(WorkflowRevisionModel)
+            .filter(
+                WorkflowRevisionModel.workflow_id == workflow_id,
+                WorkflowRevisionModel.is_verified == True,
+            )
+            .order_by(WorkflowRevisionModel.revision_number.desc())
+            .first()
+        )
+
+    def promote_revision(
+        self,
+        workflow_id: str,
+        revision_id: str,
+        *,
+        expected_active_revision_id: Optional[str] = None,
+        expected_revision_id: Optional[str] = None,
+        execution_id: Optional[str] = None,
+    ) -> WorkflowRevisionModel:
+        """Promote a revision atomically after verifying trusted exact-revision execution evidence."""
+        expected_id = (
+            expected_active_revision_id
+            if expected_active_revision_id is not None
+            else expected_revision_id
+        )
+        if not isinstance(expected_id, str) or not expected_id.strip():
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="expected_active_revision_id is required and cannot be null or empty.",
+            )
+        expected_id = expected_id.strip()
+
+        wf = self.get_workflow(workflow_id, include_inactive=True)
+        if not wf:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Workflow '{workflow_id}' not found.",
+            )
+
+        target_rev = self.get_revision(workflow_id, revision_id)
+        if not target_rev:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Revision '{revision_id}' not found for workflow '{workflow_id}'.",
+            )
+
+        if wf.active_revision_id != expected_id:
+            raise RevisionConflictError(
+                f"Active revision mismatch: expected '{expected_id}', found '{wf.active_revision_id}'."
+            )
+
+        # Require trusted passing terminal execution evidence bound to this exact workflow & revision
+        exec_query = self.db.query(WorkflowExecutionModel).filter(
+            WorkflowExecutionModel.workflow_id == workflow_id,
+            WorkflowExecutionModel.revision_id == revision_id,
+            WorkflowExecutionModel.revision_id.isnot(None),
+            WorkflowExecutionModel.is_trusted == True,
+            func.lower(WorkflowExecutionModel.status).in_(("completed", "succeeded", "success")),
+        )
+        if execution_id:
+            exec_query = exec_query.filter(WorkflowExecutionModel.id == execution_id)
+
+        passing_exec = exec_query.order_by(WorkflowExecutionModel.started_at.desc()).first()
+        if not passing_exec:
+            raise RevisionEligibilityError(
+                f"Revision '{revision_id}' cannot be promoted without trusted passing 'completed' execution evidence for that exact revision."
+            )
+
+        # Transactionally update active pointer with atomic expected_active_revision_id guard
+        wf_update_query = self.db.query(WorkflowModel).filter(
+            WorkflowModel.id == workflow_id,
+            WorkflowModel.active_revision_id == expected_id,
+        )
+
+        snapshot = target_rev.snapshot or {}
+        now = datetime.now(timezone.utc)
+        rows_updated = wf_update_query.update(
+            {
+                "active_revision_id": target_rev.id,
+                "nodes": snapshot.get("nodes", wf.nodes),
+                "edges": snapshot.get("edges", wf.edges),
+                "configuration": snapshot.get("configuration", wf.configuration),
+                "version": target_rev.version,
+                "updated_at": now,
+            },
+            synchronize_session=False,
+        )
+        if rows_updated == 0:
+            self.db.rollback()
+            raise RevisionConflictError("Concurrent modification prevented revision promotion.")
+
+        self.db.query(WorkflowRevisionModel).filter(
+            WorkflowRevisionModel.workflow_id == workflow_id,
+            WorkflowRevisionModel.is_active == True,
+        ).update({"is_active": False}, synchronize_session=False)
+
+        rev_updates: Dict[str, Any] = {
+            "is_active": True,
+            "is_verified": True,
+            "last_execution_id": passing_exec.id,
+        }
+        self.db.query(WorkflowRevisionModel).filter(
+            WorkflowRevisionModel.id == target_rev.id
+        ).update(rev_updates, synchronize_session=False)
+
         self.db.commit()
-        return True
+        self.db.refresh(target_rev)
+        return target_rev
+
+    def restore_revision(
+        self,
+        workflow_id: str,
+        revision_id: str,
+        *,
+        modifier_id: str = "default-owner",
+        expected_active_revision_id: Optional[str] = None,
+        expected_revision_id: Optional[str] = None,
+        summary: Optional[str] = None,
+    ) -> WorkflowRevisionModel:
+        """Restore a verified historical revision by appending a new immutable revision."""
+        expected_id = (
+            expected_active_revision_id
+            if expected_active_revision_id is not None
+            else expected_revision_id
+        )
+        if not isinstance(expected_id, str) or not expected_id.strip():
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="expected_active_revision_id is required and cannot be null or empty.",
+            )
+        expected_id = expected_id.strip()
+
+        wf = self.get_workflow(workflow_id, include_inactive=True)
+        if not wf:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Workflow '{workflow_id}' not found.",
+            )
+
+        target_rev = self.get_revision(workflow_id, revision_id)
+        if not target_rev:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Revision '{revision_id}' not found for workflow '{workflow_id}'.",
+            )
+
+        if not target_rev.is_verified:
+            raise RevisionEligibilityError(
+                f"Revision '{revision_id}' is not verified and cannot be restored as a working revision."
+            )
+
+        if wf.active_revision_id != expected_id:
+            raise RevisionConflictError(
+                f"Active revision mismatch: expected '{expected_id}', found '{wf.active_revision_id}'."
+            )
+
+        now = datetime.now(timezone.utc)
+        next_rev_num = (wf.current_revision_number or 0) + 1
+        restored_rev_id = str(uuid.uuid4())
+        snapshot = dict(target_rev.snapshot or {})
+
+        wf_update_query = self.db.query(WorkflowModel).filter(
+            WorkflowModel.id == workflow_id,
+            WorkflowModel.active_revision_id == expected_id,
+        )
+
+        rows_updated = wf_update_query.update(
+            {
+                "active_revision_id": restored_rev_id,
+                "current_revision_number": next_rev_num,
+                "nodes": snapshot.get("nodes", wf.nodes),
+                "edges": snapshot.get("edges", wf.edges),
+                "configuration": snapshot.get("configuration", wf.configuration),
+                "version": target_rev.version,
+                "updated_at": now,
+            },
+            synchronize_session=False,
+        )
+        if rows_updated == 0:
+            self.db.rollback()
+            raise RevisionConflictError("Concurrent modification prevented revision restoration.")
+
+        self.db.query(WorkflowRevisionModel).filter(
+            WorkflowRevisionModel.workflow_id == workflow_id,
+            WorkflowRevisionModel.is_active == True,
+        ).update({"is_active": False}, synchronize_session=False)
+
+        restored_rev = WorkflowRevisionModel(
+            id=restored_rev_id,
+            workflow_id=workflow_id,
+            revision_number=next_rev_num,
+            version=target_rev.version,
+            snapshot=snapshot,
+            change_summary=summary or f"Restored from revision {target_rev.revision_number}",
+            created_by=modifier_id,
+            is_active=True,
+            is_verified=True,
+            last_execution_id=target_rev.last_execution_id,
+            created_at=now,
+        )
+        self.db.add(restored_rev)
+        self.db.commit()
+        self.db.refresh(restored_rev)
+        return restored_rev
+
+    # ------------------------------------------------------------------
+    # Durable Execution Persistence & Atomic Claim
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _evaluate_idempotency_match(
+        existing: WorkflowExecutionModel,
+        *,
+        revision_id: Optional[str],
+        input_digest: str,
+    ) -> Optional[str]:
+        """Return None when existing execution matches revision_id & input_digest, else a conflict reason."""
+        if existing.revision_id != revision_id:
+            return (
+                f"Idempotency key '{existing.idempotency_key}' was already used with "
+                f"revision '{existing.revision_id}', cannot reuse with revision '{revision_id}'."
+            )
+        existing_digest = existing.input_digest or compute_input_digest(existing.input_data)
+        if existing_digest != input_digest:
+            return (
+                f"Idempotency key '{existing.idempotency_key}' was already used with "
+                f"a different input payload (digest mismatch)."
+            )
+        return None
+
+    def _classify_existing_claim(
+        self,
+        existing: WorkflowExecutionModel,
+        *,
+        clean_idem: str,
+        revision_id: Optional[str],
+        input_digest: str,
+    ) -> ExecutionClaimResponse:
+        conflict_reason = self._evaluate_idempotency_match(
+            existing, revision_id=revision_id, input_digest=input_digest
+        )
+        exec_read = WorkflowExecutionRead.model_validate(existing)
+        if conflict_reason is not None:
+            return ExecutionClaimResponse(
+                outcome=ExecutionClaimOutcome.CONFLICT,
+                should_dispatch=False,
+                execution_id=existing.id,
+                execution=exec_read,
+                idempotency_key=clean_idem,
+                input_digest=input_digest,
+                revision_id=revision_id,
+                conflict_reason=conflict_reason,
+            )
+
+        norm_status = normalize_execution_status(existing.status)
+        outcome = (
+            ExecutionClaimOutcome.IN_PROGRESS
+            if norm_status in ("pending", "running")
+            else ExecutionClaimOutcome.COMPLETED
+        )
+        return ExecutionClaimResponse(
+            outcome=outcome,
+            should_dispatch=False,
+            execution_id=existing.id,
+            execution=exec_read,
+            idempotency_key=clean_idem,
+            input_digest=input_digest,
+            revision_id=revision_id,
+        )
+
+    def claim_execution(
+        self,
+        workflow_id: str,
+        claim_in: ExecutionClaimRequest,
+    ) -> ExecutionClaimResponse:
+        """Atomically claim an execution slot for (workflow_id, idempotency_key)."""
+        wf = self.get_workflow(workflow_id, include_inactive=True)
+        if not wf:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Workflow '{workflow_id}' not found.",
+            )
+
+        clean_idem = claim_in.idempotency_key.strip() if claim_in.idempotency_key else ""
+        if not clean_idem:
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="idempotency_key must be a non-empty string.",
+            )
+
+        rev_id = claim_in.revision_id
+        if rev_id is not None:
+            rev = self.get_revision(workflow_id, rev_id)
+            if not rev:
+                raise HTTPException(
+                    status_code=http_status.HTTP_404_NOT_FOUND,
+                    detail=f"Revision '{rev_id}' not found for workflow '{workflow_id}'.",
+                )
+
+        input_digest = compute_input_digest(claim_in.input_payload)
+
+        existing = (
+            self.db.query(WorkflowExecutionModel)
+            .filter(
+                WorkflowExecutionModel.workflow_id == workflow_id,
+                WorkflowExecutionModel.idempotency_key == clean_idem,
+            )
+            .first()
+        )
+        if existing:
+            return self._classify_existing_claim(
+                existing,
+                clean_idem=clean_idem,
+                revision_id=rev_id,
+                input_digest=input_digest,
+            )
+
+        exec_obj = WorkflowExecutionModel(
+            workflow_id=workflow_id,
+            revision_id=rev_id,
+            idempotency_key=clean_idem,
+            input_digest=input_digest,
+            status=claim_in.initial_status or "running",
+            input_data=claim_in.input_payload,
+            ai_provider=claim_in.ai_provider,
+            ai_model=claim_in.ai_model,
+        )
+
+        try:
+            self.db.add(exec_obj)
+            self.db.commit()
+            self.db.refresh(exec_obj)
+            return ExecutionClaimResponse(
+                outcome=ExecutionClaimOutcome.NEWLY_CLAIMED,
+                should_dispatch=True,
+                execution_id=exec_obj.id,
+                execution=WorkflowExecutionRead.model_validate(exec_obj),
+                idempotency_key=clean_idem,
+                input_digest=input_digest,
+                revision_id=rev_id,
+            )
+        except IntegrityError:
+            self.db.rollback()
+            winner = (
+                self.db.query(WorkflowExecutionModel)
+                .filter(
+                    WorkflowExecutionModel.workflow_id == workflow_id,
+                    WorkflowExecutionModel.idempotency_key == clean_idem,
+                )
+                .first()
+            )
+            if winner:
+                return self._classify_existing_claim(
+                    winner,
+                    clean_idem=clean_idem,
+                    revision_id=rev_id,
+                    input_digest=input_digest,
+                )
+            raise
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            logger.error("Failed to claim execution: %s", type(exc).__name__)
+            raise
+
+    def verify_execution_digests(
+        self,
+        execution_id: str,
+        *,
+        expected_input_payload: Optional[Dict[str, Any]] = None,
+        expected_graph_digest: Optional[str] = None,
+    ) -> WorkflowExecutionModel:
+        """Verify stored input_digest, revision graph digest, and execution receipt linkage."""
+        record = self.get_execution(execution_id)
+        if not record:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Execution record with ID '{execution_id}' not found.",
+            )
+        stored_input_digest = compute_input_digest(record.input_data)
+        if record.input_digest and record.input_digest != stored_input_digest:
+            raise DigestMismatchError(
+                f"Execution '{execution_id}' stored input_digest does not match stored input_data."
+            )
+        if expected_input_payload is not None:
+            expected_digest = compute_input_digest(expected_input_payload)
+            if (record.input_digest or stored_input_digest) != expected_digest:
+                raise DigestMismatchError(
+                    f"Execution '{execution_id}' input_digest does not match expected input payload."
+                )
+        if expected_graph_digest is not None:
+            if not record.revision_id:
+                raise DigestMismatchError(
+                    f"Execution '{execution_id}' has no revision_id to verify graph digest."
+                )
+            rev = self.get_revision(record.workflow_id, record.revision_id)
+            if not rev:
+                raise DigestMismatchError(
+                    f"Revision '{record.revision_id}' for execution '{execution_id}' not found."
+                )
+            actual_graph_digest = compute_graph_digest(rev.snapshot)
+            if actual_graph_digest != expected_graph_digest:
+                raise DigestMismatchError(
+                    f"Revision '{record.revision_id}' graph digest mismatch."
+                )
+        return record
 
     def create_execution(
-        self, execution_in: WorkflowExecutionCreate
+        self,
+        execution_in: WorkflowExecutionCreate,
+        workflow_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        *,
+        trusted_runner: bool = False,
     ) -> WorkflowExecutionModel:
-        """Record an execution run and its repair attempts in SQLite."""
-        exec_obj = WorkflowExecutionModel(
-            workflow_id=execution_in.workflow_id,
-            status=execution_in.status,
-            input_payload=execution_in.input_payload,
-            output_result=execution_in.output_result,
-            error_message=execution_in.error_message,
-            repair_attempts=execution_in.repair_attempts,
-            completed_at=datetime.now(timezone.utc),
+        """Persist an execution record atomically, validating (workflow_id, idempotency_key, revision_id, input_digest)."""
+        target_wf_id = workflow_id or execution_in.workflow_id
+        if not target_wf_id:
+            raise ValueError("workflow_id is required to create an execution record.")
+
+        wf = self.get_workflow(target_wf_id, include_inactive=True)
+        if not wf:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Workflow '{target_wf_id}' not found.",
+            )
+
+        rev_id = execution_in.revision_id
+        if rev_id is not None:
+            rev = self.get_revision(target_wf_id, rev_id)
+            if not rev:
+                raise HTTPException(
+                    status_code=http_status.HTTP_404_NOT_FOUND,
+                    detail=f"Revision '{rev_id}' not found for workflow '{target_wf_id}'.",
+                )
+
+        raw_idem = idempotency_key if idempotency_key is not None else execution_in.idempotency_key
+        clean_idem = raw_idem.strip() if isinstance(raw_idem, str) and raw_idem.strip() else None
+        input_digest = compute_input_digest(execution_in.input_payload)
+
+        if clean_idem is not None:
+            existing = (
+                self.db.query(WorkflowExecutionModel)
+                .filter(
+                    WorkflowExecutionModel.workflow_id == target_wf_id,
+                    WorkflowExecutionModel.idempotency_key == clean_idem,
+                )
+                .first()
+            )
+            if existing:
+                conflict_reason = self._evaluate_idempotency_match(
+                    existing, revision_id=rev_id, input_digest=input_digest
+                )
+                if conflict_reason is not None:
+                    raise IdempotencyConflictError(conflict_reason, existing_execution=existing)
+                return existing
+
+        normalized_status = normalize_execution_status(execution_in.status)
+        stored_status = execution_in.status if execution_in.status else normalized_status
+        completed_at = (
+            datetime.now(timezone.utc)
+            if normalized_status in ("completed", "failed", "repaired", "cancelled")
+            else None
         )
-        self.db.add(exec_obj)
-        self.db.commit()
-        self.db.refresh(exec_obj)
-        return exec_obj
+
+        exec_obj = WorkflowExecutionModel(
+            workflow_id=target_wf_id,
+            revision_id=rev_id,
+            idempotency_key=clean_idem,
+            input_digest=input_digest,
+            is_trusted=bool(trusted_runner),
+            status=stored_status,
+            input_data=execution_in.input_payload,
+            output_data=execution_in.output_result,
+            error_message=execution_in.error_message,
+            error_code=execution_in.error_code,
+            failed_node_id=execution_in.failed_node_id,
+            execution_duration=execution_in.execution_duration,
+            repair_attempts=execution_in.repair_attempts,
+            node_logs=execution_in.node_logs,
+            metrics=execution_in.metrics,
+            token_usage=execution_in.token_usage,
+            ai_provider=execution_in.ai_provider,
+            ai_model=execution_in.ai_model,
+            estimated_cost=execution_in.estimated_cost,
+            completed_at=completed_at,
+        )
+
+        try:
+            self.db.add(exec_obj)
+            self.db.commit()
+            self.db.refresh(exec_obj)
+            return exec_obj
+        except IntegrityError as exc:
+            self.db.rollback()
+            if clean_idem is not None:
+                winner = (
+                    self.db.query(WorkflowExecutionModel)
+                    .filter(
+                        WorkflowExecutionModel.workflow_id == target_wf_id,
+                        WorkflowExecutionModel.idempotency_key == clean_idem,
+                    )
+                    .first()
+                )
+                if winner:
+                    conflict_reason = self._evaluate_idempotency_match(
+                        winner, revision_id=rev_id, input_digest=input_digest
+                    )
+                    if conflict_reason is not None:
+                        raise IdempotencyConflictError(conflict_reason, existing_execution=winner)
+                    return winner
+            logger.error("Failed to create execution record: %s", type(exc).__name__)
+            raise
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            logger.error("Failed to create execution record: %s", type(exc).__name__)
+            raise
+
+    def get_execution(self, execution_id: str) -> Optional[WorkflowExecutionModel]:
+        """Fetch an execution record by ID."""
+        return (
+            self.db.query(WorkflowExecutionModel)
+            .filter(WorkflowExecutionModel.id == execution_id)
+            .first()
+        )
+
+    def get_authorized_execution_receipt(
+        self, execution_id: str, principal: VerifiedPrincipal
+    ) -> WorkflowExecutionModel:
+        """Fetch an execution receipt (404 if missing) and verify workflow ownership (403 if denied)."""
+        record = self.get_execution(execution_id)
+        if not record:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Execution record with ID '{execution_id}' not found.",
+            )
+        if record.workflow:
+            authorize_workflow_owner(record.workflow, principal)
+        elif not (principal.is_admin or principal.is_service_principal):
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied: execution '{execution_id}' has no accessible workflow owner.",
+            )
+        return record
+
+    def update_execution(
+        self,
+        execution_id: str,
+        execution_in: WorkflowExecutionUpdate,
+        *,
+        principal: Optional[VerifiedPrincipal] = None,
+        trusted_runner: Optional[bool] = None,
+    ) -> Optional[WorkflowExecutionModel]:
+        """Update execution status, outputs, errors, and telemetry.
+
+        Only the trusted server-side runner (in-process ``trusted_runner=True`` or
+        a server-verified ``service_principal`` / ``admin``) may write execution
+        receipt evidence. Ordinary workflow owners are rejected with HTTP 403.
+        """
+        if principal is not None:
+            is_trusted_actor = bool(principal.is_service_principal or principal.is_admin)
+        else:
+            is_trusted_actor = True if trusted_runner is None else bool(trusted_runner)
+
+        if not is_trusted_actor:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="Only the trusted execution runner may modify terminal execution evidence.",
+            )
+
+        exec_obj = self.get_execution(execution_id)
+        if not exec_obj:
+            return None
+
+        update_data = execution_in.model_dump(exclude_unset=True)
+        update_data.pop("output", None)
+        for field, value in update_data.items():
+            if field == "status" and value is not None:
+                exec_obj.status = value
+                if normalize_execution_status(value) in ("completed", "failed", "repaired", "cancelled") and not exec_obj.completed_at:
+                    exec_obj.completed_at = datetime.now(timezone.utc)
+            elif field == "output_result":
+                exec_obj.output_data = value
+            else:
+                setattr(exec_obj, field, value)
+        exec_obj.is_trusted = True
+
+        try:
+            self.db.commit()
+            self.db.refresh(exec_obj)
+            return exec_obj
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            logger.error("Failed to update execution id=%s: %s", execution_id, type(exc).__name__)
+            raise
 
     def list_executions(
-        self, workflow_id: Optional[str] = None, skip: int = 0, limit: int = 50
+        self,
+        workflow_id: Optional[str] = None,
+        revision_id: Optional[str] = None,
+        skip: int = 0,
+        limit: int = 50,
+        status: Optional[str] = None,
+        owner_id: Optional[str] = None,
+        include_all_owners: bool = False,
     ) -> List[WorkflowExecutionModel]:
-        """Fetch execution history records."""
+        """Fetch execution history records scoped to the verified owner."""
         query = self.db.query(WorkflowExecutionModel)
+        if not include_all_owners:
+            if not owner_id:
+                return []
+            query = query.join(
+                WorkflowModel, WorkflowExecutionModel.workflow_id == WorkflowModel.id
+            ).filter(WorkflowModel.owner_id == owner_id)
         if workflow_id:
             query = query.filter(WorkflowExecutionModel.workflow_id == workflow_id)
+        if revision_id:
+            query = query.filter(WorkflowExecutionModel.revision_id == revision_id)
+        if status:
+            target = normalize_execution_status(status)
+            if target == "completed":
+                query = query.filter(
+                    func.lower(WorkflowExecutionModel.status).in_(("completed", "succeeded", "success"))
+                )
+            elif target == "failed":
+                query = query.filter(
+                    func.lower(WorkflowExecutionModel.status).in_(("failed", "error"))
+                )
+            elif target == "cancelled":
+                query = query.filter(
+                    func.lower(WorkflowExecutionModel.status).in_(("cancelled", "canceled"))
+                )
+            else:
+                query = query.filter(
+                    (func.lower(WorkflowExecutionModel.status) == target.lower())
+                    | (WorkflowExecutionModel.status == status)
+                )
+
         return (
             query.order_by(WorkflowExecutionModel.started_at.desc())
             .offset(skip)
