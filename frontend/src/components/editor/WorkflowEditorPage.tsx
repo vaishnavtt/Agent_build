@@ -48,6 +48,11 @@ const WorkflowEditorContent: React.FC = () => {
     runValidation,
     isValidating,
     runAgentExecution,
+    openAuthorizedWorkflow,
+    runAuthorizedWorkflow,
+    canRunSavedRevision,
+    authorizedInputs: executionInputs,
+    setAuthorizedInputs: setExecutionInputs,
     isExecuting,
     canUndo,
     canRedo,
@@ -58,6 +63,7 @@ const WorkflowEditorContent: React.FC = () => {
     setCurrentPage,
   } = useWorkflow();
 
+  const [savedWorkflowId, setSavedWorkflowId] = useState('');
   const reactFlowWrapper = useRef<HTMLDivElement>(null);
   const [reactFlowInstance, setReactFlowInstance] = useState<any>(null);
 
@@ -230,7 +236,7 @@ const WorkflowEditorContent: React.FC = () => {
           <ElevatedButton
             variant="primary"
             size="sm"
-            onClick={() => runAgentExecution()}
+            onClick={() => backendStatus === 'demo' ? runAgentExecution(true) : runAuthorizedWorkflow(executionInputs)}
             loading={isExecuting}
             loadingText="Running..."
             icon={<Play className="w-3.5 h-3.5 fill-white" />}
@@ -239,6 +245,18 @@ const WorkflowEditorContent: React.FC = () => {
             Run My Agent
           </ElevatedButton>
         </div>
+      </div>
+
+      <div className="flex flex-wrap items-end gap-3 px-4 py-2 border-b border-[#EAE8E5]">
+        <label className="text-xs">Saved workflow ID
+          <input className="block border rounded px-2 py-1" value={savedWorkflowId} onChange={event => setSavedWorkflowId(event.target.value)} />
+        </label>
+        <ElevatedButton size="sm" variant="secondary" onClick={() => void openAuthorizedWorkflow(savedWorkflowId)}>Open saved workflow</ElevatedButton>
+        <label className="text-xs">Execution inputs (JSON)
+          <input className="block border rounded px-2 py-1" value={executionInputs} onChange={event => setExecutionInputs(event.target.value)} />
+        </label>
+        <ElevatedButton size="sm" variant="secondary" onClick={() => void runAuthorizedWorkflow(executionInputs, true)}>Retry same run</ElevatedButton>
+        {backendStatus !== 'demo' && !canRunSavedRevision && <p className="text-xs">Open a saved revision before running. Unsaved edits cannot be executed.</p>}
       </div>
 
       {/* 2. Instruction Banner (Strictly Phase 7 Requirement) */}

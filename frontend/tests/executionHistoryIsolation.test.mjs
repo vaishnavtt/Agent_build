@@ -305,3 +305,120 @@ test('preserves genuine server-fetched history when a subsequent live refresh fa
     await harness.unmount();
   }
 });
+
+const health = () => Response.json({status: 'ok'});
+const record = (id) => ({id, workflow_id: 'workflow', status: 'completed', metrics: {total_duration_ms: 123}});
+
+test('history distinguishes loading, authorized records, empty success and every protected failure; retries recover', async () => {
+  let respond = () => Response.json([record('protected-one')]);
+  const harness = await mountProvider(async (url) => String(url).includes('/health') ? health() : respond());
+  try {
+    assert.equal(harness.latest.executionHistoryStatus, 'ready');
+    assert.equal(harness.latest.executionHistory[0].id, 'protected-one');
+    assert.equal(harness.latest.executionHistory[0].status, 'completed');
+
+    for (const [status, detail, state] of [
+      [401, 'Missing bearer authentication token.', 'sign-in'],
+      [403, 'Access denied.', 'denied'],
+      [503, 'Authentication service is not configured.', 'auth-unavailable'],
+      [503, 'Another service is unavailable.', 'unavailable'],
+      [500, 'Internal error.', 'failed'],
+      [0, '', 'unreachable'],
+    ]) {
+      respond = () => Response.json([record('protected-one')]);
+      await React.act(() => harness.latest.refreshExecutionHistory());
+      respond = () => {
+        if (!status) throw new TypeError('offline');
+        return Response.json({detail}, {status});
+      };
+      await React.act(() => harness.latest.refreshExecutionHistory());
+      assert.equal(harness.latest.backendStatus, 'connected');
+      assert.equal(harness.latest.executionHistoryStatus, state);
+      if (['sign-in', 'denied', 'auth-unavailable'].includes(state)) {
+        assert.deepEqual(harness.latest.executionHistory, []);
+      }
+    }
+    let fulfill;
+    respond = () => new Promise(resolve => { fulfill = resolve; });
+    let pending;
+    await React.act(async () => { pending = harness.latest.refreshExecutionHistory(); });
+    assert.equal(harness.latest.executionHistoryStatus, 'loading');
+    await React.act(async () => { fulfill(Response.json([])); await pending; });
+    assert.equal(harness.latest.executionHistoryStatus, 'ready');
+    assert.deepEqual(harness.latest.executionHistory, []);
+  } finally {
+    await harness.unmount();
+  }
+});
+
+test('switching workflow invalidates late history even when abort is ignored', async () => {
+  const pending = [];
+  let initial = true;
+  const harness = await mountProvider(async (url, init) => {
+    if (String(url).includes('/health')) return health();
+    if (initial) return Response.json([]);
+    return new Promise(resolve => pending.push({resolve, signal: init.signal}));
+  });
+  try {
+    initial = false;
+    let old;
+    await React.act(async () => { old = harness.latest.refreshExecutionHistory(); });
+    await React.act(async () => { harness.latest.resetWorkflow(); });
+    assert.equal(pending[0].signal.aborted, true);
+    assert.equal(harness.latest.executionHistoryStatus, 'loading');
+    await React.act(async () => {
+      pending[1].resolve(Response.json({detail:'Access denied.'}, {status:403}));
+    });
+    await React.act(async () => {
+      pending[0].resolve(Response.json([record('previous-context')]));
+      await old;
+    });
+    assert.equal(harness.latest.executionHistoryStatus, 'denied');
+    assert.deepEqual(harness.latest.executionHistory, []);
+  } finally {
+    await harness.unmount();
+  }
+});
+
+test('saved revision execution rejects edits and retries only the exact authorized intent', async () => {
+  const id = 'saved-one';
+  const calls = [];
+  const snapshot = { id, name: 'Saved Echo', nodes: [{id:'in1', type:'Input', name:'Input', position:{x:0,y:0}, config:{}}], edges:[] };
+  const harness = await mountProvider(async (url, init) => {
+    const path = String(url);
+    if (path.endsWith('/health')) return health();
+    if (path.includes('executions?')) return Response.json([]);
+    if (path.endsWith('/workflows/' + id)) return Response.json({id, active_revision_id:'rev-one'});
+    if (path.endsWith('/revisions/rev-one')) return Response.json({
+      id:'rev-one', workflow_id:id, is_active:true, is_candidate:false, graph_digest:'a'.repeat(64), snapshot,
+    });
+    if (path.endsWith('/workflows/' + id + '/executions')) {
+      const request = JSON.parse(init.body);
+      calls.push(request);
+      return Response.json({execution_id:'run-one', status:'SUCCESS', receipt:{
+        workflow_id:id, workflow_revision_id:request.workflow_revision_id, idempotency_key:request.idempotency_key,
+        execution_id:'run-one', status:'SUCCESS', node_logs:[], metrics:{total_duration_ms:200}, output_result:request.inputs,
+      }});
+    }
+    throw new Error('Unexpected API request');
+  });
+  try {
+    await React.act(() => harness.latest.runAuthorizedWorkflow('{}'));
+    assert.equal(calls.length, 0);
+    await React.act(() => harness.latest.openAuthorizedWorkflow(id));
+    assert.equal(harness.latest.canRunSavedRevision, true);
+    await React.act(() => harness.latest.runAuthorizedWorkflow('{"in1":"മലയാളം 🚀","empty":null}'));
+    assert.deepEqual(Object.keys(calls[0]).sort(), ['idempotency_key','inputs','workflow_revision_id']);
+    assert.equal(calls[0].workflow_revision_id, 'rev-one');
+    assert.equal(harness.latest.currentExecution.output.in1, 'മലയാളം 🚀');
+    await React.act(() => harness.latest.runAuthorizedWorkflow('{"empty":null,"in1":"മലയാളം 🚀"}', true));
+    assert.equal(calls[1].idempotency_key, calls[0].idempotency_key);
+    await React.act(() => harness.latest.runAuthorizedWorkflow('{"in1":"different"}', true));
+    assert.equal(calls.length, 2);
+    await React.act(async () => harness.latest.setActiveAgentName('unsaved edit'));
+    await React.act(() => harness.latest.runAuthorizedWorkflow('{}'));
+    assert.equal(calls.length, 2);
+  } finally {
+    await harness.unmount();
+  }
+});

@@ -1,4 +1,4 @@
-﻿"""Regression test suite for BRIEF-2-02: Modernize Gemini API Boundary.
+"""Regression test suite for BRIEF-2-02: Modernize Gemini API Boundary.
 
 Uses mocked `google.genai` SDK transport and synthetic credentials to verify:
 1. Missing credentials handling
@@ -281,14 +281,15 @@ def test_gemini_successful_mocked_response():
 # ---------------------------------------------------------------------------
 def test_gemini_sensitive_redaction():
     """Verify redaction utility masks API keys and authorization headers."""
+    synthetic_key = "AIza" + "X" * 35
     raw_log = (
         "Failed request to https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash"
-        "?key=AIzaSyD-FakeSecretKeyForTesting12345678 with Bearer secret_token_xyz987654 and "
+        f"?key={synthetic_key} with Bearer secret_token_xyz987654 and "
         "header x-goog-api-key: my_google_api_key_value"
     )
     redacted = redact_sensitive(raw_log)
 
-    assert "AIzaSyD-FakeSecretKeyForTesting12345678" not in redacted
+    assert synthetic_key not in redacted
     assert "secret_token_xyz987654" not in redacted
     assert "my_google_api_key_value" not in redacted
     assert "[REDACTED]" in redacted or "[REDACTED_API_KEY]" in redacted

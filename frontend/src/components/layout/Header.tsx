@@ -148,7 +148,7 @@ export const Header: React.FC = () => {
                 backendStatus === 'connected' ? 'bg-emerald-600 animate-pulse' : 'bg-[#B15F2C]'
               }`}
             />
-            <span>{backendStatus === 'connected' ? 'Live Backend Connected' : 'Simulated Runtime Mode'}</span>
+            <span>{backendStatus === 'connected' ? 'Backend reachable' : 'Simulated Runtime Mode'}</span>
             <Info className="w-3 h-3 text-[#777777]" />
           </button>
 
@@ -171,12 +171,12 @@ export const Header: React.FC = () => {
                 <div className="flex justify-between">
                   <span className="text-[#777777]">Backend API:</span>
                   <span className={backendStatus === 'connected' ? 'text-emerald-700 font-bold' : 'text-[#B15F2C] font-bold'}>
-                    {backendStatus === 'connected' ? 'ONLINE (Port 8000)' : 'STANDALONE (Port 5173)'}
+                    {backendStatus === 'connected' ? 'Reachable' : 'STANDALONE (Port 5173)'}
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-[#777777]">AI Reasoning:</span>
-                  <span className="text-emerald-700 font-bold">Google Gemini API</span>
+                  <span className="text-[#777777]">Protected services:</span>
+                  <span>Availability checked separately</span>
                 </div>
               </div>
               <button
