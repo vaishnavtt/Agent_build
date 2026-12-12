@@ -67,6 +67,7 @@ let WorkflowProvider;
 let useWorkflow;
 let serializeWorkflowEdge;
 let CustomWorkflowNode;
+let EditorBottomPanel;
 
 test.before(async () => {
   installDomShims();
@@ -77,6 +78,7 @@ test.before(async () => {
   ({ WorkflowProvider, useWorkflow } = await server.ssrLoadModule('/src/context/WorkflowContext.tsx'));
   ({ serializeWorkflowEdge } = await server.ssrLoadModule('/src/utils/workflowGeneration.ts'));
   ({ CustomWorkflowNode } = await server.ssrLoadModule('/src/components/editor/CustomWorkflowNode.tsx'));
+  ({ EditorBottomPanel } = await server.ssrLoadModule('/src/components/editor/EditorBottomPanel.tsx'));
 });
 test.after(async () => server?.close());
 
@@ -312,4 +314,13 @@ test('loadAgent restores selected metadata and legacy connections do not inherit
   assert.ok(historical.edges.every((edge) => edge.sourceHandle === undefined && edge.targetHandle === undefined));
   await React.act(async () => harness.current().undo());
   assert.deepEqual((await saved(harness)).requirements_baseline, pair);
+});
+
+
+test('editor Results does not present a demo score or a fabricated delivery', () => {
+  const markup = renderToStaticMarkup(React.createElement(WorkflowProvider, null,
+    React.createElement(EditorBottomPanel)));
+  assert.match(markup, /Execution results unavailable/);
+  assert.match(markup, /verified execution receipt for this workflow revision/);
+  assert.doesNotMatch(markup, /Sarah Jenkins|Score: 8.5|Interview invitation dispatched/);
 });

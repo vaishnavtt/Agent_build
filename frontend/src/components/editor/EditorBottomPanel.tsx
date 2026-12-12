@@ -146,39 +146,16 @@ export const EditorBottomPanel: React.FC = () => {
         <div className="h-56 overflow-y-auto p-4 bg-white text-xs">
           {/* Results Tab */}
           {activeTab === 'results' && (
-            <div className="space-y-3">
-              <div className="flex items-center justify-between pb-2 border-b border-[#EAE8E5]">
-                <div className="flex items-center gap-2">
-                  <span className="font-extrabold text-[#111111]">Candidate Evaluation Summary</span>
-                  <span className="px-2.5 py-0.5 rounded-full text-[10px] bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold">
-                    Score: 8.5 / 10 (Recommended)
-                  </span>
-                </div>
-                <span className="text-[11px] text-[#777777]">Delivered by: Output Step</span>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div className="p-3.5 rounded-2xl bg-[#F7F6F4] border border-[#EAE8E5] space-y-1 shadow-subtle">
-                  <p className="font-bold text-[#777777] text-[10px] uppercase tracking-wider">Candidate Profile</p>
-                  <p className="font-extrabold text-sm text-[#111111]">Sarah Jenkins</p>
-                  <p className="text-[11px] text-[#777777]">Senior Fullstack Engineer (7 yrs exp)</p>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-[#F7F6F4] border border-[#EAE8E5] space-y-1 shadow-subtle">
-                  <p className="font-bold text-[#777777] text-[10px] uppercase tracking-wider">Matched Skills</p>
-                  <p className="text-[11px] text-[#111111] leading-relaxed font-medium">React 19, TypeScript, Python 3.11, FastAPI, System Architecture</p>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200 space-y-1 shadow-subtle">
-                  <p className="font-bold text-emerald-800 text-[10px] uppercase tracking-wider">Next Action</p>
-                  <p className="font-extrabold text-emerald-900">Score &gt;= 7.0 & Lead Approved</p>
-                  <p className="text-[11px] text-emerald-700">Interview invitation dispatched via email.</p>
-                </div>
-              </div>
+            <div role="status" className="rounded-2xl border border-[#EAE8E5] bg-[#F7F6F4] p-4">
+              <p className="font-extrabold text-[#111111]">Execution results unavailable</p>
+              <p className="mt-1 text-[#777777]">Results require a verified execution receipt for this workflow revision.</p>
             </div>
           )}
 
           {/* Test Cases Tab */}
           {activeTab === 'tests' && (
             <div className="space-y-2">
+              <p className="text-[#777777]">Demo test cases and outcomes. Verified reliability assertions are unavailable here.</p>
               <table className="w-full text-left text-xs">
                 <thead>
                   <tr className="border-b border-[#EAE8E5] text-[#777777] text-[11px]">

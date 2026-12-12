@@ -395,7 +395,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         id: item.id ?? item.execution_id,
         agentId: item.workflow_id,
         agentName: item.workflow_id,
-        startedAt: item.started_at ? new Date(item.started_at).toLocaleString() : 'â€”',
+        startedAt: item.started_at ? new Date(item.started_at).toLocaleString() : '—',
         duration: `${((m.total_duration_ms || 0) / 1000).toFixed(2)}s`,
         status: statusMap[item.status] || 'running',
         triggerType: 'Live Backend Execution (FastAPI)',
