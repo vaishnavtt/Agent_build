@@ -55,3 +55,13 @@
 ## 4. December 14 Authorized Echo Milestone Status
 - **Verified on `integration/member2-fixes`:** Official Echo `1.1.0` plan (`REQ-01`/`REQ-02`, `AC1`/`AC2`), canonical UTF-8 SHA-256 `1.0.0` baseline (`bl-cfcce7d439f725a5`), Member 3 two-node `Input -> Output` graph generation with `output -> input` and `raw_text`, fail-closed `422`/`503` protections, and harness-simulated `AuthorizedPlanSource` readback (`201`, repeat reads, restart-safe SQLite readback, `403` denial, `409` tamper).
 - **Still Blocked Upstream:** True end-to-end production milestone (M1 persisted workflow + immutable revision + baseline DB binding, M4 durable server-issued execution receipt, and M5 persisted assertions tied to that run) remains **BLOCKED** pending Member 1, Member 3 save integration, Member 4, and Member 5 upstream merges into `integration/assembly-dec10`.
+
+---
+
+### Final Verification Results
+
+- **Focused Member 2 & Integration Suite:** `48 passed in 7.32s` (exit code `0`)
+- **Full Backend Suite:** `479 passed, 2 skipped in 12.23s` (exit code `0`)
+- **Verification Branch:** `integration/member2-fixes`
+- **Verified Commit:** `9ad42ee` (`9ad42ee01f6415d04f3de875fabdef8b9da3e2bf`)
+- **Skipped Tests Note:** The two skipped tests are the existing upstream skips in `backend/tests/test_member6_evidence_preparation.py` (`test_published_failed_receipt_scope_and_non_equivalent_code` and `test_published_rerun_evidence_requires_exact_snapshot_case_and_definition`).
