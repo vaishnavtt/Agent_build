@@ -68,6 +68,7 @@ export async function readExecutionHistory(signal: AbortSignal): Promise<History
       records.push({
         id,
         agentId: item.workflow_id,
+        revisionId: item.revision_id ?? item.workflow_revision_id,
         agentName: item.workflow_id,
         startedAt: typeof item.started_at === 'string' ? new Date(item.started_at).toLocaleString() : '—',
         duration: typeof milliseconds === 'number' ? `${(milliseconds / 1000).toFixed(2)}s` : '—',
