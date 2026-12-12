@@ -53,3 +53,13 @@ The receipt-to-assertion integration test uses Member4's authorized receipt stor
 | Repair recording | Durable authorized repair attempt, result and rollback records remain unavailable. |
 
 Authorized repair history remains unmounted. No production recovery providers were activated.
+
+## Authoritative recovery verification handoff
+
+RegisteredCandidateReader can use the accepted WorkflowService authorized immutable-revision lookup and the protected M4 terminal receipt reader. It requires a trusted failed run, exact original/candidate relationship, independently stored graph digests and a matching authoritative baseline reference. It remains unbound while the baseline provider and durable protected candidate receipts are unavailable.
+
+M1 and M5 need a scoped append/read provider for verification evidence. Its immutable record key must include the verified subject, workflow ID, original revision and run ID, attempt identity, and candidate revision ID. Each record must carry the original baseline ID and digest, complete immutable required test references and definition digests, independently stored candidate graph digest, structural validation evidence, and authorized trusted candidate receipt associations for each canonical input digest. Include evaluated failed-test and regression outcomes and exact coverage. A missing or mismatched association must withhold verification.
+
+Consumers should reuse VerificationBaseline, CandidateEvidence, RegisteredCaseExecution and VerificationResult. Promotion must resolve that evidence through an authorized read and atomically compare the expected active revision. A single passing execution or a caller-supplied success flag cannot authorize promotion. No production promotion, rollback or recovery binding is enabled.
+
+The editor's saved-workflow path uses same-origin protected requests and the existing bearer verifier. Live deployment still needs an authorized sign-in/session owner, issuer and JWKS URL (or SUPABASE_URL), audience and algorithm configuration, and a same-origin session transport to the existing bearer dependency. No test credential is stored in the frontend.
