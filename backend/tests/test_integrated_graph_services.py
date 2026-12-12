@@ -1,6 +1,8 @@
 from fastapi.testclient import TestClient
 
+from app.core.security import get_current_principal
 from app.main import create_app
+from tests.conftest import make_test_principal
 from app.schemas.canonical_workflow import WorkflowConfigurationSchema
 from app.services.workflow import (
     compare_workflows,
@@ -39,7 +41,10 @@ def test_comparison_reports_layout_change_without_mutating_original():
 
 
 def test_baseline_legacy_graph_round_trips_without_mounting_batch_routes():
-    with TestClient(create_app(assembly_routes=False)) as client:
+    legacy_app = create_app(assembly_routes=False)
+    principal = make_test_principal()
+    legacy_app.dependency_overrides[get_current_principal] = lambda: principal
+    with TestClient(legacy_app) as client:
         routes = client.get("/openapi.json").json()["paths"]
         assert "/api/v1/workflows/generate" not in routes
         assert "/api/v1/workflows/{workflow_id}/validate-full" not in routes
