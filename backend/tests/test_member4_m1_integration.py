@@ -46,9 +46,14 @@ from app.models.workflow import WorkflowExecutionModel
 from app.schemas.workflow import WorkflowCreate, WorkflowUpdate
 from app.services.member4_execution_adapter import (
     IdempotencyConflict,
+    Member4AuthorizedExecutionAdapter,
+    ReceiptIntegrityError,
     _input_digest,
 )
-from app.services.member4_execution_bindings import build_authorized_execution_adapter
+from app.services.member4_execution_bindings import (
+    M1ExecutionReceiptStore,
+    build_authorized_execution_adapter,
+)
 from app.services.workflow_service import WorkflowService
 
 ISSUER = "https://test-project.supabase.co/auth/v1"
@@ -526,3 +531,145 @@ def test_owner_cannot_alter_terminal_evidence_via_m1_patch(http_env, db_env):
 
     row = fetch_row(SessionLocal, result.execution_id)
     assert row.output_data != {"forged": True}
+
+
+# ---------------------------------------------------------------------------
+# Input-digest integrity: stored digest verified, never blindly recomputed
+# ---------------------------------------------------------------------------
+
+def test_stored_input_digest_matches_canonical_nonascii_nested(db_env):
+    _engine, SessionLocal = db_env
+    alice = make_principal("alice")
+    workflow_id, revision_id = seed_workflow(SessionLocal, alice)
+    inputs = {"in1": "héllo-₹", "nested": {"deep": [1, 2, {"x": "✓"}], "n": 3.5}}
+
+    result = run_execute(SessionLocal, alice, workflow_id, revision_id, "digest-key", inputs)
+
+    assert result.status == "SUCCESS"
+    row = fetch_row(SessionLocal, result.execution_id)
+    # Stored digest (written by M1's claim) equals the single canonical
+    # digest of the actual request input — including non-ASCII/nested.
+    assert row.input_digest == _input_digest(inputs)
+    assert result.receipt.input_digest == row.input_digest
+
+
+def test_tampered_stored_input_digest_fails_closed_on_readback(db_env):
+    _engine, SessionLocal = db_env
+    alice = make_principal("alice")
+    workflow_id, revision_id = seed_workflow(SessionLocal, alice)
+    inputs = {"in1": "digest-tamper"}
+    result = run_execute(SessionLocal, alice, workflow_id, revision_id, "dt-key", inputs)
+
+    session = SessionLocal()
+    try:
+        row = session.query(WorkflowExecutionModel).filter_by(id=result.execution_id).one()
+        row.input_digest = "0" * 64
+        session.commit()
+    finally:
+        session.close()
+
+    session = SessionLocal()
+    try:
+        adapter = build_authorized_execution_adapter(session, inputs={})
+        with pytest.raises(ReceiptIntegrityError):
+            adapter.get_receipt(principal=alice, execution_id=result.execution_id)
+    finally:
+        session.close()
+
+
+def test_tampered_persisted_input_fails_closed_on_readback(db_env):
+    _engine, SessionLocal = db_env
+    alice = make_principal("alice")
+    workflow_id, revision_id = seed_workflow(SessionLocal, alice)
+    inputs = {"in1": "input-tamper"}
+    result = run_execute(SessionLocal, alice, workflow_id, revision_id, "it-key", inputs)
+
+    session = SessionLocal()
+    try:
+        row = session.query(WorkflowExecutionModel).filter_by(id=result.execution_id).one()
+        row.input_data = {"in1": "swapped"}
+        session.commit()
+    finally:
+        session.close()
+
+    session = SessionLocal()
+    try:
+        adapter = build_authorized_execution_adapter(session, inputs={})
+        with pytest.raises(ReceiptIntegrityError):
+            adapter.get_receipt(principal=alice, execution_id=result.execution_id)
+    finally:
+        session.close()
+
+
+def test_claim_with_mismatched_stored_digest_never_dispatches():
+    """Binding store rejects a claim whose stored digest != canonical digest."""
+    from types import SimpleNamespace
+
+    from app.schemas.workflow import ExecutionClaimOutcome, ExecutionClaimResponse
+
+    alice = make_principal("alice")
+    inputs = {"in1": "unit-digest"}
+
+    class StubService:
+        def get_workflow(self, workflow_id, include_inactive=False):
+            return SimpleNamespace(owner_id=alice.principal_id)
+
+        def claim_execution(self, workflow_id, claim_in):
+            return ExecutionClaimResponse(
+                outcome=ExecutionClaimOutcome.NEWLY_CLAIMED,
+                should_dispatch=True,
+                execution_id="claimed-id",
+                execution=None,
+                idempotency_key=claim_in.idempotency_key,
+                input_digest="f" * 64,  # wrong: not the canonical digest
+                revision_id=claim_in.revision_id,
+            )
+
+    store = M1ExecutionReceiptStore(StubService(), inputs=inputs)
+    with pytest.raises(ReceiptIntegrityError):
+        store.claim(
+            owner_id=alice.principal_id,
+            workflow_id="wf-1",
+            workflow_revision_id="rev-1",
+            idempotency_key="k",
+            input_digest=_input_digest(inputs),
+        )
+
+
+# ---------------------------------------------------------------------------
+# M6 read-only receipt entry point (preserved accepted adapter API)
+# ---------------------------------------------------------------------------
+
+def test_m6_readonly_receipt_entry_point(db_env):
+    _engine, SessionLocal = db_env
+    alice = make_principal("alice")
+    bob = make_principal("bob")
+    workflow_id, revision_id = seed_workflow(SessionLocal, alice)
+    inputs = {"in1": "m6-read"}
+    result = run_execute(SessionLocal, alice, workflow_id, revision_id, "m6-key", inputs)
+
+    session = SessionLocal()
+    try:
+        adapter = build_authorized_execution_adapter(session, inputs={})
+        # Reader-only view: no claim/persist surface exists on this object.
+        reader = type(
+            "ReadOnlyReader",
+            (),
+            {"get_authorized_receipt": lambda _s, p, e: adapter._receipts.get_authorized_receipt(p, e)},
+        )()
+        assert not hasattr(reader, "claim")
+        assert not hasattr(reader, "persist_terminal")
+
+        receipt = Member4AuthorizedExecutionAdapter.read_terminal_receipt(
+            reader, principal=alice, execution_id=result.execution_id
+        )
+        assert receipt.execution_id == result.execution_id
+        assert receipt.owner_id == alice.principal_id
+        assert receipt.output_result == result.receipt.output_result
+
+        with pytest.raises(PermissionError):
+            Member4AuthorizedExecutionAdapter.read_terminal_receipt(
+                reader, principal=bob, execution_id=result.execution_id
+            )
+    finally:
+        session.close()

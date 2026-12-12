@@ -122,7 +122,17 @@ class PersistedExecutionReceipt(Protocol):
     metrics: Any
 
 
-class ExecutionReceiptStore(Protocol):
+class AuthorizedReceiptReader(Protocol):
+    """Owner-authorized terminal receipt reads without execution or writes."""
+
+    def get_authorized_receipt(
+        self,
+        principal: HostPrincipal,
+        execution_id: str,
+    ) -> PersistedExecutionReceipt | None: ...
+
+
+class ExecutionReceiptStore(AuthorizedReceiptReader, Protocol):
     """M4 adapter over the host's existing durable execution store.
 
     Implementations must make `claim` atomic across workers and persist/read
@@ -144,12 +154,6 @@ class ExecutionReceiptStore(Protocol):
         claim: ExecutionClaim,
         report: RunnerReport,
     ) -> None: ...
-
-    def get_authorized_receipt(
-        self,
-        principal: HostPrincipal,
-        execution_id: str,
-    ) -> PersistedExecutionReceipt | None: ...
 
 
 @dataclass(frozen=True)
@@ -183,6 +187,16 @@ def _validate_json_value(value: Any, path: str = "inputs") -> None:
 
 
 def _input_digest(inputs: Mapping[str, Any]) -> str:
+    """Canonical input digest — the single agreed algorithm.
+
+    Deliberately identical to Member 1's ``compute_input_digest``
+    (``app.services.workflow_service``) and Member 6's ``fingerprint``
+    canonicalization (``app.services.repair.graph_policy``): sorted keys,
+    compact separators, ``ensure_ascii`` default (True), ``allow_nan=False``.
+    Inputs are strictly validated as JSON above, so M1's ``default=str``
+    fallback never triggers. One algorithm, verified end-to-end by the
+    binding against the *stored* claim digest (fail-closed on mismatch).
+    """
     if not isinstance(inputs, Mapping):
         raise InvalidExecutionInput("Execution inputs must be a JSON object.")
     try:
@@ -192,7 +206,6 @@ def _input_digest(inputs: Mapping[str, Any]) -> str:
             normalized,
             sort_keys=True,
             separators=(",", ":"),
-            ensure_ascii=False,
             allow_nan=False,
         )
     except (TypeError, ValueError, RecursionError) as exc:
@@ -412,20 +425,30 @@ class Member4AuthorizedExecutionAdapter:
         execution_id: str,
     ) -> PersistedExecutionReceipt:
         """Read a terminal receipt through the store's owner-authorized lookup."""
-        self._subject_id(principal)
-        if not self._valid_identifier(execution_id):
+        return self.read_terminal_receipt(self._receipts, principal=principal, execution_id=execution_id)
+
+    @staticmethod
+    def read_terminal_receipt(
+        reader: AuthorizedReceiptReader,
+        *,
+        principal: HostPrincipal,
+        execution_id: str,
+    ) -> PersistedExecutionReceipt:
+        """Apply the same receipt checks for read-only reliability consumers."""
+        Member4AuthorizedExecutionAdapter._subject_id(principal)
+        if not Member4AuthorizedExecutionAdapter._valid_identifier(execution_id):
             raise ReceiptUnavailable("The requested execution receipt is unavailable.")
-        receipt = self._receipts.get_authorized_receipt(principal, execution_id)
+        receipt = reader.get_authorized_receipt(principal, execution_id)
         if receipt is None:
             raise ReceiptUnavailable("The requested execution receipt is unavailable.")
         if (
             receipt.execution_id != execution_id
             or receipt.owner_id != principal.principal_id
-            or not self._valid_identifier(receipt.workflow_id)
-            or not self._valid_identifier(receipt.workflow_revision_id)
-            or not self._valid_identifier(receipt.idempotency_key)
+            or not Member4AuthorizedExecutionAdapter._valid_identifier(receipt.workflow_id)
+            or not Member4AuthorizedExecutionAdapter._valid_identifier(receipt.workflow_revision_id)
+            or not Member4AuthorizedExecutionAdapter._valid_identifier(receipt.idempotency_key)
             or len(receipt.idempotency_key) > 100
-            or not self._valid_digest(receipt.input_digest)
+            or not Member4AuthorizedExecutionAdapter._valid_digest(receipt.input_digest)
         ):
             raise ReceiptIntegrityError("The authorized receipt has invalid identity or scope.")
         if _status_value(receipt.status) not in _TERMINAL_STATUSES:

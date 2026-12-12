@@ -186,6 +186,23 @@ class M1ExecutionReceiptStore:
                 raise PermissionError("Workflow access denied.") from exc
             raise
 
+        # Fail-closed stored-digest verification BEFORE the adapter can
+        # dispatch: the digest M1 actually stored for this claim must equal
+        # the canonical digest of the actual request inputs. (On CONFLICT
+        # M1 reports the request digest at top level and the differing
+        # stored digest inside ``execution``; a conflict is expected there
+        # and the adapter turns it into IdempotencyConflict without
+        # dispatching. Every non-conflict outcome must match exactly.)
+        if response.execution is not None and response.execution.input_digest:
+            stored_digest = response.execution.input_digest
+        else:
+            stored_digest = response.input_digest
+        if response.outcome is not ExecutionClaimOutcome.CONFLICT:
+            if stored_digest != input_digest:
+                raise ReceiptIntegrityError(
+                    "Stored input digest does not match the canonical request digest."
+                )
+
         state = _OUTCOME_TO_CLAIM_STATE[response.outcome]
         return ExecutionClaim(
             state=state,
@@ -194,11 +211,7 @@ class M1ExecutionReceiptStore:
             workflow_id=workflow_id,
             workflow_revision_id=workflow_revision_id,
             idempotency_key=idempotency_key,
-            # The adapter validates claims against *its* canonical digest.
-            # M1 stores its own digest (see module report re: non-ASCII
-            # canonicalization difference); the binding surfaces the
-            # adapter digest here and recomputes it identically on readback.
-            input_digest=input_digest,
+            input_digest=stored_digest,
         )
 
     def persist_terminal(self, claim: ExecutionClaim, report) -> None:
@@ -260,13 +273,24 @@ class M1ExecutionReceiptStore:
         workflow = record.workflow
         if workflow is None:
             return None
+        # Fail-closed stored-digest verification: the persisted digest must
+        # be present and must equal the canonical digest of the persisted
+        # input payload. The recomputed value is used only to *check* —
+        # never trusted in place of the stored digest.
+        stored_digest = record.input_digest
+        if not stored_digest:
+            raise ReceiptIntegrityError("Persisted receipt has no input digest.")
+        if _input_digest(record.input_data or {}) != stored_digest:
+            raise ReceiptIntegrityError(
+                "Persisted input digest does not match the persisted input payload."
+            )
         return M1PersistedReceipt(
             execution_id=record.id,
             owner_id=workflow.owner_id,
             workflow_id=record.workflow_id,
             workflow_revision_id=record.revision_id or "",
             idempotency_key=record.idempotency_key or "",
-            input_digest=_input_digest(record.input_data or {}),
+            input_digest=stored_digest,
             status=record.status,
             output_result=record.output_data,
             error_message=record.error_message,
