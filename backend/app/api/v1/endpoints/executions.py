@@ -44,7 +44,7 @@ def update_execution(
 ) -> WorkflowExecutionRead:
     service = WorkflowService(db)
     service.get_authorized_execution_receipt(execution_id, principal)
-    return service.update_execution(execution_id, execution_in)
+    return service.update_execution(execution_id, execution_in, principal=principal)
 
 
 @router.get(

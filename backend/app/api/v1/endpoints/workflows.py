@@ -210,7 +210,7 @@ def get_workflow_revision(
 def promote_workflow_revision(
     workflow_id: str,
     revision_id: str,
-    payload: Optional[WorkflowRevisionPromoteRequest] = None,
+    payload: WorkflowRevisionPromoteRequest,
     db: Session = Depends(get_db),
     principal: VerifiedPrincipal = Depends(require_permission(PERM_REVISION_PROMOTE)),
 ) -> WorkflowRevisionRead:
@@ -220,8 +220,8 @@ def promote_workflow_revision(
         return service.promote_revision(
             workflow_id,
             revision_id,
-            expected_revision_id=payload.expected_revision_id if payload else None,
-            execution_id=payload.execution_id if payload else None,
+            expected_active_revision_id=payload.expected_active_revision_id,
+            execution_id=payload.execution_id,
         )
     except RevisionConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
@@ -238,7 +238,7 @@ def promote_workflow_revision(
 def restore_workflow_revision(
     workflow_id: str,
     revision_id: str,
-    payload: Optional[WorkflowRevisionRestoreRequest] = None,
+    payload: WorkflowRevisionRestoreRequest,
     db: Session = Depends(get_db),
     principal: VerifiedPrincipal = Depends(require_permission(PERM_REVISION_RESTORE)),
 ) -> WorkflowRevisionRead:
@@ -249,8 +249,8 @@ def restore_workflow_revision(
             workflow_id,
             revision_id,
             modifier_id=principal.principal_id,
-            expected_revision_id=payload.expected_revision_id if payload else None,
-            summary=payload.summary if payload else None,
+            expected_active_revision_id=payload.expected_active_revision_id,
+            summary=payload.summary,
         )
     except RevisionConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
@@ -391,6 +391,7 @@ def record_execution(
             execution_in,
             workflow_id=workflow_id,
             idempotency_key=idempotency_key or execution_in.idempotency_key,
+            trusted_runner=(principal.is_service_principal or principal.is_admin),
         )
     except IdempotencyConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))

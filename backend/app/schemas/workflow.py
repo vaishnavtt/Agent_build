@@ -122,13 +122,43 @@ class WorkflowRevisionRead(BaseModel):
 
 
 class WorkflowRevisionPromoteRequest(BaseModel):
+    expected_active_revision_id: Optional[str] = None
     expected_revision_id: Optional[str] = None
     execution_id: Optional[str] = None
 
+    @model_validator(mode="after")
+    def _require_expected_active_revision_id(self) -> "WorkflowRevisionPromoteRequest":
+        resolved = (
+            self.expected_active_revision_id
+            if self.expected_active_revision_id is not None
+            else self.expected_revision_id
+        )
+        if not isinstance(resolved, str) or not resolved.strip():
+            raise ValueError("expected_active_revision_id is required and cannot be null or empty.")
+        clean = resolved.strip()
+        self.expected_active_revision_id = clean
+        self.expected_revision_id = clean
+        return self
+
 
 class WorkflowRevisionRestoreRequest(BaseModel):
+    expected_active_revision_id: Optional[str] = None
     expected_revision_id: Optional[str] = None
     summary: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _require_expected_active_revision_id(self) -> "WorkflowRevisionRestoreRequest":
+        resolved = (
+            self.expected_active_revision_id
+            if self.expected_active_revision_id is not None
+            else self.expected_revision_id
+        )
+        if not isinstance(resolved, str) or not resolved.strip():
+            raise ValueError("expected_active_revision_id is required and cannot be null or empty.")
+        clean = resolved.strip()
+        self.expected_active_revision_id = clean
+        self.expected_revision_id = clean
+        return self
 
 
 class WorkflowExecutionCreate(BaseModel):
@@ -187,6 +217,7 @@ class WorkflowExecutionRead(BaseModel):
     revision_id: Optional[str] = None
     idempotency_key: Optional[str] = None
     input_digest: Optional[str] = None
+    is_trusted: bool = False
     status: str
     input_payload: Optional[Dict[str, Any]] = None
     output_result: Optional[Dict[str, Any]] = None

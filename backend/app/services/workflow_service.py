@@ -71,9 +71,32 @@ def compute_input_digest(input_payload: Optional[Dict[str, Any]]) -> str:
         input_payload if input_payload is not None else {},
         sort_keys=True,
         separators=(",", ":"),
-        default=str,
+        ensure_ascii=False,
+        allow_nan=False,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_graph_digest(snapshot: Optional[Dict[str, Any]]) -> str:
+    """Compute a deterministic SHA-256 hex digest for an immutable workflow graph snapshot."""
+    data = snapshot if isinstance(snapshot, dict) else {}
+    graph_payload = {
+        "nodes": data.get("nodes") or [],
+        "edges": data.get("edges") or [],
+        "configuration": data.get("configuration") or {},
+    }
+    canonical = json.dumps(
+        graph_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class DigestMismatchError(Exception):
+    """Raised when an execution input or graph digest does not match authoritative data."""
 
 
 class RevisionConflictError(Exception):
@@ -339,7 +362,7 @@ class WorkflowService:
                 detail=f"Revision '{revision_id}' not found for workflow '{workflow_id}'.",
             )
         normalized = normalize_workflow_snapshot(
-            rev.snapshot, workflow_id=wf.id, workflow_name=wf.name
+            rev.snapshot, workflow_id=rev.workflow_id
         )
         if normalized != rev.snapshot:
             self.db.expunge(rev)
@@ -365,10 +388,23 @@ class WorkflowService:
         workflow_id: str,
         revision_id: str,
         *,
+        expected_active_revision_id: Optional[str] = None,
         expected_revision_id: Optional[str] = None,
         execution_id: Optional[str] = None,
     ) -> WorkflowRevisionModel:
-        """Promote a revision atomically after verifying passing execution evidence."""
+        """Promote a revision atomically after verifying trusted exact-revision execution evidence."""
+        expected_id = (
+            expected_active_revision_id
+            if expected_active_revision_id is not None
+            else expected_revision_id
+        )
+        if not isinstance(expected_id, str) or not expected_id.strip():
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="expected_active_revision_id is required and cannot be null or empty.",
+            )
+        expected_id = expected_id.strip()
+
         wf = self.get_workflow(workflow_id, include_inactive=True)
         if not wf:
             raise HTTPException(
@@ -383,37 +419,33 @@ class WorkflowService:
                 detail=f"Revision '{revision_id}' not found for workflow '{workflow_id}'.",
             )
 
-        if expected_revision_id is not None and wf.active_revision_id != expected_revision_id:
+        if wf.active_revision_id != expected_id:
             raise RevisionConflictError(
-                f"Active revision mismatch: expected '{expected_revision_id}', found '{wf.active_revision_id}'."
+                f"Active revision mismatch: expected '{expected_id}', found '{wf.active_revision_id}'."
             )
 
-        # Require passing completed execution evidence (case-insensitive across legacy/modern)
+        # Require trusted passing terminal execution evidence bound to this exact workflow & revision
         exec_query = self.db.query(WorkflowExecutionModel).filter(
             WorkflowExecutionModel.workflow_id == workflow_id,
+            WorkflowExecutionModel.revision_id == revision_id,
+            WorkflowExecutionModel.revision_id.isnot(None),
+            WorkflowExecutionModel.is_trusted == True,
             func.lower(WorkflowExecutionModel.status).in_(("completed", "succeeded", "success")),
         )
         if execution_id:
-            exec_query = exec_query.filter(
-                WorkflowExecutionModel.id == execution_id,
-                (WorkflowExecutionModel.revision_id == revision_id)
-                | (WorkflowExecutionModel.revision_id.is_(None)),
-            )
-        else:
-            exec_query = exec_query.filter(WorkflowExecutionModel.revision_id == revision_id)
+            exec_query = exec_query.filter(WorkflowExecutionModel.id == execution_id)
 
         passing_exec = exec_query.order_by(WorkflowExecutionModel.started_at.desc()).first()
-        if not passing_exec and not target_rev.is_verified:
+        if not passing_exec:
             raise RevisionEligibilityError(
-                f"Revision '{revision_id}' cannot be promoted without passing 'completed' execution evidence."
+                f"Revision '{revision_id}' cannot be promoted without trusted passing 'completed' execution evidence for that exact revision."
             )
 
-        # Transactionally update active pointer (checked against expected_revision_id if supplied)
-        wf_update_query = self.db.query(WorkflowModel).filter(WorkflowModel.id == workflow_id)
-        if expected_revision_id is not None:
-            wf_update_query = wf_update_query.filter(
-                WorkflowModel.active_revision_id == expected_revision_id
-            )
+        # Transactionally update active pointer with atomic expected_active_revision_id guard
+        wf_update_query = self.db.query(WorkflowModel).filter(
+            WorkflowModel.id == workflow_id,
+            WorkflowModel.active_revision_id == expected_id,
+        )
 
         snapshot = target_rev.snapshot or {}
         now = datetime.now(timezone.utc)
@@ -437,9 +469,11 @@ class WorkflowService:
             WorkflowRevisionModel.is_active == True,
         ).update({"is_active": False}, synchronize_session=False)
 
-        rev_updates: Dict[str, Any] = {"is_active": True, "is_verified": True}
-        if passing_exec:
-            rev_updates["last_execution_id"] = passing_exec.id
+        rev_updates: Dict[str, Any] = {
+            "is_active": True,
+            "is_verified": True,
+            "last_execution_id": passing_exec.id,
+        }
         self.db.query(WorkflowRevisionModel).filter(
             WorkflowRevisionModel.id == target_rev.id
         ).update(rev_updates, synchronize_session=False)
@@ -454,10 +488,23 @@ class WorkflowService:
         revision_id: str,
         *,
         modifier_id: str = "default-owner",
+        expected_active_revision_id: Optional[str] = None,
         expected_revision_id: Optional[str] = None,
         summary: Optional[str] = None,
     ) -> WorkflowRevisionModel:
         """Restore a verified historical revision by appending a new immutable revision."""
+        expected_id = (
+            expected_active_revision_id
+            if expected_active_revision_id is not None
+            else expected_revision_id
+        )
+        if not isinstance(expected_id, str) or not expected_id.strip():
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="expected_active_revision_id is required and cannot be null or empty.",
+            )
+        expected_id = expected_id.strip()
+
         wf = self.get_workflow(workflow_id, include_inactive=True)
         if not wf:
             raise HTTPException(
@@ -477,9 +524,9 @@ class WorkflowService:
                 f"Revision '{revision_id}' is not verified and cannot be restored as a working revision."
             )
 
-        if expected_revision_id is not None and wf.active_revision_id != expected_revision_id:
+        if wf.active_revision_id != expected_id:
             raise RevisionConflictError(
-                f"Active revision mismatch: expected '{expected_revision_id}', found '{wf.active_revision_id}'."
+                f"Active revision mismatch: expected '{expected_id}', found '{wf.active_revision_id}'."
             )
 
         now = datetime.now(timezone.utc)
@@ -487,11 +534,10 @@ class WorkflowService:
         restored_rev_id = str(uuid.uuid4())
         snapshot = dict(target_rev.snapshot or {})
 
-        wf_update_query = self.db.query(WorkflowModel).filter(WorkflowModel.id == workflow_id)
-        if expected_revision_id is not None:
-            wf_update_query = wf_update_query.filter(
-                WorkflowModel.active_revision_id == expected_revision_id
-            )
+        wf_update_query = self.db.query(WorkflowModel).filter(
+            WorkflowModel.id == workflow_id,
+            WorkflowModel.active_revision_id == expected_id,
+        )
 
         rows_updated = wf_update_query.update(
             {
@@ -691,11 +737,55 @@ class WorkflowService:
             logger.error("Failed to claim execution: %s", type(exc).__name__)
             raise
 
+    def verify_execution_digests(
+        self,
+        execution_id: str,
+        *,
+        expected_input_payload: Optional[Dict[str, Any]] = None,
+        expected_graph_digest: Optional[str] = None,
+    ) -> WorkflowExecutionModel:
+        """Verify stored input_digest, revision graph digest, and execution receipt linkage."""
+        record = self.get_execution(execution_id)
+        if not record:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Execution record with ID '{execution_id}' not found.",
+            )
+        stored_input_digest = compute_input_digest(record.input_data)
+        if record.input_digest and record.input_digest != stored_input_digest:
+            raise DigestMismatchError(
+                f"Execution '{execution_id}' stored input_digest does not match stored input_data."
+            )
+        if expected_input_payload is not None:
+            expected_digest = compute_input_digest(expected_input_payload)
+            if (record.input_digest or stored_input_digest) != expected_digest:
+                raise DigestMismatchError(
+                    f"Execution '{execution_id}' input_digest does not match expected input payload."
+                )
+        if expected_graph_digest is not None:
+            if not record.revision_id:
+                raise DigestMismatchError(
+                    f"Execution '{execution_id}' has no revision_id to verify graph digest."
+                )
+            rev = self.get_revision(record.workflow_id, record.revision_id)
+            if not rev:
+                raise DigestMismatchError(
+                    f"Revision '{record.revision_id}' for execution '{execution_id}' not found."
+                )
+            actual_graph_digest = compute_graph_digest(rev.snapshot)
+            if actual_graph_digest != expected_graph_digest:
+                raise DigestMismatchError(
+                    f"Revision '{record.revision_id}' graph digest mismatch."
+                )
+        return record
+
     def create_execution(
         self,
         execution_in: WorkflowExecutionCreate,
         workflow_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        *,
+        trusted_runner: bool = False,
     ) -> WorkflowExecutionModel:
         """Persist an execution record atomically, validating (workflow_id, idempotency_key, revision_id, input_digest)."""
         target_wf_id = workflow_id or execution_in.workflow_id
@@ -752,6 +842,7 @@ class WorkflowService:
             revision_id=rev_id,
             idempotency_key=clean_idem,
             input_digest=input_digest,
+            is_trusted=bool(trusted_runner),
             status=stored_status,
             input_data=execution_in.input_payload,
             output_data=execution_in.output_result,
@@ -827,9 +918,30 @@ class WorkflowService:
         return record
 
     def update_execution(
-        self, execution_id: str, execution_in: WorkflowExecutionUpdate
+        self,
+        execution_id: str,
+        execution_in: WorkflowExecutionUpdate,
+        *,
+        principal: Optional[VerifiedPrincipal] = None,
+        trusted_runner: Optional[bool] = None,
     ) -> Optional[WorkflowExecutionModel]:
-        """Update execution status, outputs, errors, and telemetry."""
+        """Update execution status, outputs, errors, and telemetry.
+
+        Only the trusted server-side runner (in-process ``trusted_runner=True`` or
+        a server-verified ``service_principal`` / ``admin``) may write execution
+        receipt evidence. Ordinary workflow owners are rejected with HTTP 403.
+        """
+        if principal is not None:
+            is_trusted_actor = bool(principal.is_service_principal or principal.is_admin)
+        else:
+            is_trusted_actor = True if trusted_runner is None else bool(trusted_runner)
+
+        if not is_trusted_actor:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="Only the trusted execution runner may modify terminal execution evidence.",
+            )
+
         exec_obj = self.get_execution(execution_id)
         if not exec_obj:
             return None
@@ -845,6 +957,7 @@ class WorkflowService:
                 exec_obj.output_data = value
             else:
                 setattr(exec_obj, field, value)
+        exec_obj.is_trusted = True
 
         try:
             self.db.commit()

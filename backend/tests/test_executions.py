@@ -24,7 +24,21 @@ def test_execution_persistence_status_normalization_and_telemetry(client):
     assert ex["token_usage"] is None
     assert ex["estimated_cost"] is None
 
-    # Update execution to completed with measured telemetry
+    # Update execution to completed with measured telemetry (via trusted service principal)
+    from app.core.security import DEFAULT_USER_PERMISSIONS, VerifiedPrincipal, get_current_principal
+    from app.main import app as fastapi_app
+    from tests.conftest import make_test_principal
+
+    runner_principal = VerifiedPrincipal(
+        principal_id="trusted-runner",
+        issuer="https://test-project.supabase.co/auth/v1",
+        subject="trusted-runner",
+        provider_role="service_principal",
+        permissions=DEFAULT_USER_PERMISSIONS,
+        is_service_principal=True,
+        is_authenticated=True,
+    )
+    fastapi_app.dependency_overrides[get_current_principal] = lambda: runner_principal
     upd = client.patch(
         f"/api/v1/executions/{ex['id']}",
         json={
@@ -35,6 +49,7 @@ def test_execution_persistence_status_normalization_and_telemetry(client):
             "ai_model": "gemini-1.5-pro",
         },
     )
+    fastapi_app.dependency_overrides[get_current_principal] = lambda: make_test_principal()
     assert upd.status_code == 200
     upd_data = upd.json()
     assert upd_data["status"] == "COMPLETED"
@@ -187,7 +202,7 @@ def test_idempotency_digest_and_revision_conflict_detection(client):
     assert diff_rev.status_code == 409
 
 
-def test_execution_claim_lifecycle_and_concurrency(client, tmp_path):
+def test_execution_claim_lifecycle_and_concurrency(client, db_session, tmp_path):
     """Verify NEWLY_CLAIMED, IN_PROGRESS, COMPLETED, CONFLICT and concurrent claim safety."""
     from concurrent.futures import ThreadPoolExecutor
     from sqlalchemy import create_engine
@@ -266,17 +281,18 @@ def test_execution_claim_lifecycle_and_concurrency(client, tmp_path):
     assert conflict_rev.json()["outcome"] == "CONFLICT"
     assert conflict_rev.json()["should_dispatch"] is False
 
-    # 4. Complete the execution, then retry claim -> COMPLETED, HTTP 200, should_dispatch=False
-    patch_res = client.patch(
-        f"/api/v1/executions/{exec_id}",
-        json={
-            "status": "COMPLETED",
-            "output": {"result": "done"},
-            "metrics": {"latency_ms": 142, "steps": 3},
-            "node_logs": [{"node_id": "n1", "status": "ok"}],
-        },
+    # 4. Complete the execution as trusted runner, then retry claim -> COMPLETED, HTTP 200, should_dispatch=False
+    from app.schemas.workflow import WorkflowExecutionUpdate
+
+    WorkflowService(db_session).update_execution(
+        exec_id,
+        WorkflowExecutionUpdate(
+            status="COMPLETED",
+            output={"result": "done"},
+            metrics={"latency_ms": 142, "steps": 3},
+            node_logs=[{"node_id": "n1", "status": "ok"}],
+        ),
     )
-    assert patch_res.status_code == 200
 
     claim3 = client.post(
         f"/api/v1/workflows/{wf_id}/executions/claim",
@@ -439,3 +455,126 @@ def test_snapshot_normalization_and_authorized_lookup_contracts(client, db_sessi
     fastapi_app.dependency_overrides[get_current_principal] = lambda: other_principal
     http_forbidden = client.get(f"/api/v1/executions/{exec_id}")
     assert http_forbidden.status_code == 403
+
+
+def test_owner_cannot_alter_terminal_evidence_via_m1_patch(client, db_session):
+    """Ordinary workflow owners cannot modify any protected execution evidence field via PATCH."""
+    from app.schemas.workflow import ExecutionClaimRequest, WorkflowExecutionUpdate
+    from app.services.workflow_service import WorkflowService
+
+    wf = client.post(
+        "/api/v1/workflows",
+        json={"name": "Protected Receipt WF", "nodes": [{"id": "n1"}], "edges": []},
+    ).json()
+    wf_id = wf["id"]
+    rev_id = wf["active_revision_id"]
+
+    svc = WorkflowService(db_session)
+    claim = svc.claim_execution(
+        wf_id,
+        ExecutionClaimRequest(
+            idempotency_key="protected-receipt-key",
+            revision_id=rev_id,
+            input_payload={"in1": "genuine"},
+        ),
+    )
+    exec_id = claim.execution_id
+
+    # Trusted in-process runner writes terminal receipt
+    svc.update_execution(
+        exec_id,
+        WorkflowExecutionUpdate(
+            status="COMPLETED",
+            output_result={"genuine": True},
+            node_logs=[{"node_id": "n1", "status": "ok"}],
+            metrics={"duration_ms": 50},
+            error_code=None,
+            failed_node_id=None,
+        ),
+    )
+
+    # Ordinary owner (even with forged identity headers) is rejected with 403 on every protected field
+    tamper_payloads = [
+        {"status": "FAILED"},
+        {"output": {"forged": True}},
+        {"output_result": {"forged": True}},
+        {"node_logs": [{"node_id": "forged", "status": "forged"}]},
+        {"metrics": {"forged": 1}},
+        {"error_code": "FORGED_CODE"},
+        {"failed_node_id": "forged-node"},
+    ]
+    for payload in tamper_payloads:
+        res = client.patch(
+            f"/api/v1/executions/{exec_id}",
+            json=payload,
+            headers={
+                "X-Service-Principal": "true",
+                "X-User-Id": "trusted-runner",
+                "X-Role": "service_role",
+            },
+        )
+        assert res.status_code == 403, f"Expected 403 for payload {payload}, got {res.status_code}"
+
+    # Verify receipt remained completely unchanged
+    db_session.expire_all()
+    row = svc.get_execution(exec_id)
+    assert row.status == "COMPLETED"
+    assert row.output_data == {"genuine": True}
+    assert row.node_logs == [{"node_id": "n1", "status": "ok"}]
+    assert row.metrics == {"duration_ms": 50}
+    assert row.error_code is None
+    assert row.failed_node_id is None
+
+
+def test_digest_integrity_and_immutable_snapshot_name_isolation(client, db_session):
+    """Verify non-ASCII input digest parity, graph digest verification, and immutable revision snapshot name."""
+    import pytest
+    from app.services.workflow_service import (
+        DigestMismatchError,
+        WorkflowService,
+        compute_graph_digest,
+        compute_input_digest,
+    )
+    from tests.conftest import make_test_principal
+
+    wf = client.post(
+        "/api/v1/workflows",
+        json={"name": "Original Name", "nodes": [{"id": "n1"}], "edges": []},
+    ).json()
+    wf_id = wf["id"]
+    rev1_id = wf["active_revision_id"]
+
+    # Rename workflow -> Rev 2; Rev 1 snapshot must still report "Original Name"
+    client.put(f"/api/v1/workflows/{wf_id}", json={"name": "Renamed Workflow"})
+
+    svc = WorkflowService(db_session)
+    owner = make_test_principal("test-user-1")
+    rev1 = svc.get_authorized_revision(wf_id, rev1_id, owner)
+    assert rev1.snapshot["name"] == "Original Name"
+    assert rev1.snapshot["metadata"]["name"] == "Original Name"
+
+    non_ascii_input = {"greeting": "café ☕"}
+    claim = client.post(
+        f"/api/v1/workflows/{wf_id}/executions/claim",
+        json={
+            "idempotency_key": "non-ascii-digest-key",
+            "revision_id": rev1_id,
+            "input_payload": non_ascii_input,
+        },
+    ).json()
+    exec_id = claim["execution_id"]
+    expected_graph_digest = compute_graph_digest(rev1.snapshot)
+
+    assert claim["input_digest"] == compute_input_digest(non_ascii_input)
+    verified = svc.verify_execution_digests(
+        exec_id,
+        expected_input_payload=non_ascii_input,
+        expected_graph_digest=expected_graph_digest,
+    )
+    assert verified.id == exec_id
+
+    with pytest.raises(DigestMismatchError):
+        svc.verify_execution_digests(exec_id, expected_input_payload={"greeting": "tampered"})
+
+    with pytest.raises(DigestMismatchError):
+        svc.verify_execution_digests(exec_id, expected_graph_digest="0" * 64)
