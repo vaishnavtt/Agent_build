@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Protocol
 
 from fastapi import HTTPException
 
@@ -39,6 +39,7 @@ from app.services.member4_execution_adapter import (
     _input_digest,
 )
 from app.services.repair.graph_policy import fingerprint as canonical_graph_digest
+from app.services.repair.recovery_contracts import RecoveryScope
 from app.services.member4_candidate_execution import (
     CandidateExecutionPolicy,
     assert_candidate_side_effect_safe,
@@ -562,6 +563,140 @@ async def execute_registered_candidate_durable(
         workflow_revision_id=candidate_revision_id,
         idempotency_key=idempotency_key,
         inputs=inputs,
+    )
+
+
+class RegisteredCaseLookup(Protocol):
+    """Structural view of Member 5's trusted registry lookup.
+
+    The real implementation is ``RegisteredTestCaseLookup``
+    (``app.services.testing.registered_case_registry``, Member 5). M4 does
+    not import or duplicate it; any object with this method satisfies the
+    protocol. The returned context is duck-typed with fields: ``case_id``,
+    ``workflow_id``, ``workflow_revision_id``, ``baseline_id``,
+    ``baseline_digest``, ``definition_digest``, ``input_digest``,
+    ``input_payload``, ``typed_assertions``.
+    """
+
+    def resolve_registered_case(
+        self,
+        principal,
+        scope: RecoveryScope,
+        *,
+        baseline_id: str,
+        baseline_digest: str,
+        case_id: str,
+        definition_digest: str,
+    ): ...
+
+
+_MISSING_CONTEXT_FIELD = object()
+
+
+def _context_field(context: Any, name: str) -> Any:
+    value = getattr(context, name, _MISSING_CONTEXT_FIELD)
+    if value is _MISSING_CONTEXT_FIELD or value is None:
+        raise ReceiptIntegrityError("Registered case context is incomplete.")
+    return value
+
+
+def resolve_registered_case_for_execution(
+    *,
+    lookup: Optional[RegisteredCaseLookup],
+    principal,
+    scope: RecoveryScope,
+    baseline_id: str,
+    baseline_digest: str,
+    case_id: str,
+    definition_digest: str,
+) -> Any:
+    """Resolve and independently validate a trusted registered case.
+
+    Fail-closed preflight only: authenticates the principal, requires a
+    lookup, rejects a missing context, validates every identity/baseline/
+    case/digest field against the requested scope, and recomputes the
+    canonical input digest from the returned payload. No claim is made and
+    nothing is dispatched by this function. Client-supplied payloads and
+    digests play no part — the registry-returned payload is the only
+    candidate input, digest-verified here.
+    """
+    subject_id = Member4AuthorizedExecutionAdapter._subject_id(principal)
+    if lookup is None or not callable(getattr(lookup, "resolve_registered_case", None)):
+        raise PermissionError("Registered case lookup is unavailable.")
+    context = lookup.resolve_registered_case(
+        principal,
+        scope,
+        baseline_id=baseline_id,
+        baseline_digest=baseline_digest,
+        case_id=case_id,
+        definition_digest=definition_digest,
+    )
+    if context is None:
+        raise PermissionError("Registered case unavailable for this scope.")
+
+    expected = {
+        "workflow_id": scope.workflow_id,
+        "workflow_revision_id": scope.workflow_revision_id,
+        "baseline_id": baseline_id,
+        "baseline_digest": baseline_digest,
+        "case_id": case_id,
+        "definition_digest": definition_digest,
+    }
+    for field_name, expected_value in expected.items():
+        actual = _context_field(context, field_name)
+        if actual != expected_value:
+            raise ReceiptIntegrityError(
+                "Registered case context does not match the authorized scope."
+            )
+    payload = _context_field(context, "input_payload")
+    if not isinstance(payload, Mapping):
+        raise ReceiptIntegrityError("Registered case payload is not a JSON object.")
+    context_digest = _context_field(context, "input_digest")
+    if (
+        not isinstance(context_digest, str)
+        or len(context_digest) != 64
+        or any(c not in "0123456789abcdef" for c in context_digest)
+        or _input_digest(copy.deepcopy(dict(payload))) != context_digest
+    ):
+        raise ReceiptIntegrityError(
+            "Registered case input digest does not match its payload."
+        )
+    _context_field(context, "typed_assertions")
+    _ = subject_id  # authenticated subject validated via _subject_id above
+    return context
+
+
+async def execute_registered_case(
+    *,
+    lookup: Optional[RegisteredCaseLookup],
+    principal,
+    scope: RecoveryScope,
+    baseline_id: str,
+    baseline_digest: str,
+    case_id: str,
+    definition_digest: str,
+) -> Any:
+    """Fail-closed case-bound execution boundary (preflight only).
+
+    The shared execution receipt schema has no durable ``case_id`` /
+    ``definition_digest`` persistence yet (Member 1 migration required), so
+    a case-bound execution cannot yet be persisted truthfully. This entry
+    point therefore resolves and validates the registered case, then
+    refuses to claim or dispatch until that approved persistence contract
+    lands. It accepts no caller-supplied input payload or digest.
+    """
+    resolve_registered_case_for_execution(
+        lookup=lookup,
+        principal=principal,
+        scope=scope,
+        baseline_id=baseline_id,
+        baseline_digest=baseline_digest,
+        case_id=case_id,
+        definition_digest=definition_digest,
+    )
+    raise ReceiptIntegrityError(
+        "Case-bound execution requires approved durable receipt binding "
+        "(case_id/definition_digest persistence); refusing to dispatch."
     )
 
 
