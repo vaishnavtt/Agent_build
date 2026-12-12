@@ -40,6 +40,7 @@ class ControlledReceipt:
     error_code: str | None = None
     failed_node_id: str | None = None
     node_logs: tuple = ()
+    is_trusted: bool = True
 
     @property
     def metrics(self) -> dict:
