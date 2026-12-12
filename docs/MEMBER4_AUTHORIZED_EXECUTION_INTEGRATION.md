@@ -575,3 +575,33 @@ The M4-owned batch (binding, endpoint, engine port, tests) is published on
 `integration/member4-fixes` on top of a merge of M1 `3c035d8`; blocker 1
 remains open for Alan and criterion 6 is **not** claimed complete. No part
 of this batch is merged into `integration/assembly-dec10`.
+
+### Corrections addendum 2026-12-12 (focused batches, CPython 3.12.16)
+
+- **Input digest (PASS):** one canonical algorithm (adapter converged to
+  M1/M6 style: sorted keys, compact separators, `ensure_ascii` default,
+  `allow_nan=False`). The binding verifies the *stored* claim digest
+  against the canonical digest of the actual inputs before dispatch and
+  on receipt readback; tampered stored digest/payload fails closed.
+  Non-ASCII + nested inputs covered.
+- **Graph digest (PARTIAL/BLOCKED):** reader verifies the stored snapshot
+  against an independently registered digest when present (future M1
+  `graph_digest` column or registration metadata), rejecting
+  malformed/mismatched evidence pre-dispatch; strict mode rejects missing
+  evidence. M1 exposes no registry column yet — production enforcement is
+  blocked on Alan, with the exact interface in the PR report.
+- **Terminal-evidence guard (BLOCKED):** Alan's fix has not landed
+  (`3c035d8` still tip). Strict-xfail PATCH test retained and verified
+  genuinely failing under `--runxfail` (owner PATCH → 200, forged output
+  persisted).
+- **Adapter preservation (PASS):** assembly adapter adopted verbatim
+  (M6 `AuthorizedReceiptReader`/`read_terminal_receipt` read-only entry
+  point) plus the digest convergence; committed `engine/adapters.py`
+  restored verbatim (unwired legacy adapter, not imported by the app).
+- **Candidate execution (PARTIAL):** isolated candidate execution with
+  registered-subject, graph-digest, and side-effect node-policy gates
+  (Input/Output/Condition only), distinct run identity, in-process
+  idempotency. Durable candidate persistence is blocked on M1 candidate
+  revision registration (execution `revision_id` FK + claim validation).
+- **Verification:** full backend suite on the assembly-merged tree:
+  539 passed, 2 skipped, 1 xfailed (the strict-xfail blocker above).
