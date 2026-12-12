@@ -165,6 +165,8 @@ class AuthorizedExecution:
 
 _TERMINAL_STATUSES = frozenset({"SUCCESS", "FAILED", "REJECTED", "CANCELLED"})
 
+_MISSING_TRUST = object()
+
 
 def _validate_json_value(value: Any, path: str = "inputs") -> None:
     if value is None or type(value) in (str, bool, int):
@@ -432,6 +434,17 @@ class Member4AuthorizedExecutionAdapter:
         receipt = reader.get_authorized_receipt(principal, execution_id)
         if receipt is None:
             raise ReceiptUnavailable("The requested execution receipt is unavailable.")
+        # Trust gate: a receipt explicitly marked untrusted (is_trusted is
+        # present and not exactly True) is never valid terminal evidence,
+        # regardless of status. Receipts from readers predating trust
+        # metadata carry no attribute and remain accepted here; fail-closed
+        # rejection of missing metadata is enforced at the persistence
+        # binding layer once Member 1's is_trusted column is accepted.
+        _trust = getattr(receipt, "is_trusted", _MISSING_TRUST)
+        if _trust is not _MISSING_TRUST and _trust is not True:
+            raise ReceiptIntegrityError(
+                "The authorized receipt is not trusted terminal evidence."
+            )
         if (
             receipt.execution_id != execution_id
             or receipt.owner_id != principal.principal_id
