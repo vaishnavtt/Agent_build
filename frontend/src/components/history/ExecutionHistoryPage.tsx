@@ -10,10 +10,10 @@ import {
   Filter,
 } from 'lucide-react';
 import { useWorkflow } from '../../context/WorkflowContext';
-import { ExecutionRecord } from '../../types';
+import { executionHistoryMessage } from '../../utils/executionHistoryApi';
 
 export const ExecutionHistoryPage: React.FC = () => {
-  const { executionHistory, setCurrentPage, refreshExecutionHistory, backendStatus } = useWorkflow();
+  const { executionHistory, setCurrentPage, refreshExecutionHistory, backendStatus, executionHistoryStatus } = useWorkflow();
 
   // M4-26: on mount (and on manual re-entry), re-fetch the REAL execution
   // history from the backend while live — reload must reflect server state.
@@ -25,9 +25,17 @@ export const ExecutionHistoryPage: React.FC = () => {
 
   const [filter, setFilter] = useState<'all' | 'completed' | 'repaired' | 'failed'>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedRecord, setSelectedRecord] = useState<ExecutionRecord | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const live = backendStatus !== 'demo';
+  const historyState = backendStatus === 'checking' ? 'loading' : executionHistoryStatus;
+  const showHistory = !live || historyState === 'ready';
+  const selectedRecord = showHistory ? executionHistory.find(record => record.id === selectedId) : undefined;
 
-  const filteredHistory = executionHistory.filter((rec) => {
+  useEffect(() => {
+    if (!showHistory) setSelectedId(null);
+  }, [showHistory]);
+
+  const filteredHistory = (showHistory ? executionHistory : []).filter((rec) => {
     const matchesFilter =
       filter === 'all' ||
       (filter === 'completed' && rec.status === 'completed') ||
@@ -69,7 +77,7 @@ export const ExecutionHistoryPage: React.FC = () => {
                 : 'text-[#8D8D8D] hover:text-[#111111]'
             }`}
           >
-            All Runs ({executionHistory.length})
+            All Runs{showHistory ? ` (${executionHistory.length})` : ''}
           </button>
           <button
             onClick={() => setFilter('completed')}
@@ -160,7 +168,7 @@ export const ExecutionHistoryPage: React.FC = () => {
                   </td>
                   <td className="py-3.5 text-right">
                     <button
-                      onClick={() => setSelectedRecord(rec)}
+                      onClick={() => setSelectedId(rec.id)}
                       className="px-3 py-1 rounded-full bg-[#F1F0EE] hover:bg-[#0A0A0A] hover:text-white text-[#111111] text-[11px] font-semibold transition-colors"
                     >
                       View Details
@@ -172,7 +180,17 @@ export const ExecutionHistoryPage: React.FC = () => {
           </table>
         </div>
 
-        {filteredHistory.length === 0 && (
+        {!showHistory && (
+          <div role={historyState === 'loading' ? 'status' : 'alert'} className="py-8 text-center text-sm space-y-2">
+            <p>{executionHistoryMessage[historyState]}</p>
+            {historyState !== 'loading' && (
+              <button onClick={() => void refreshExecutionHistory()} className="text-[#B15F2C] font-semibold hover:underline">
+                Retry execution history
+              </button>
+            )}
+          </div>
+        )}
+        {showHistory && filteredHistory.length === 0 && (
           <div className="py-12 text-center text-xs text-[#8D8D8D] space-y-2">
             <p>No execution records match your filter criteria.</p>
             <button
@@ -233,7 +251,7 @@ export const ExecutionHistoryPage: React.FC = () => {
             <div className="flex items-center justify-between pt-3 border-t border-[#E6E5E2]">
               <button
                 onClick={() => {
-                  setSelectedRecord(null);
+                  setSelectedId(null);
                   setCurrentPage('activity');
                 }}
                 className="text-xs text-[#B15F2C] font-semibold hover:underline"
@@ -242,7 +260,7 @@ export const ExecutionHistoryPage: React.FC = () => {
               </button>
 
               <button
-                onClick={() => setSelectedRecord(null)}
+                onClick={() => setSelectedId(null)}
                 className="px-5 py-2 rounded-full bg-[#0A0A0A] hover:bg-[#1F1F1F] text-white text-xs font-semibold"
               >
                 Close
