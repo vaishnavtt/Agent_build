@@ -1,0 +1,104 @@
+import type { Edge, Node } from '@xyflow/react';
+import { decodeGeneratedWorkflow, serializeWorkflowEdge } from './workflowGeneration';
+
+export type SavedRevision = { workflow_id: string; workflow_revision_id: string; graph_digest: string };
+export type RunIntent = { revision: SavedRevision; inputs: Record<string, unknown>; key: string };
+
+export type TerminalReceipt = {
+  workflow_id: string;
+  workflow_revision_id: string;
+  execution_id: string;
+  idempotency_key: string;
+  status: 'SUCCESS' | 'FAILED' | 'REJECTED' | 'CANCELLED';
+  output_result: unknown;
+  node_logs: Record<string, unknown>[];
+  metrics: Record<string, unknown>;
+  error_message?: string;
+  error_code?: string;
+};
+
+export class ProtectedWorkflowError extends Error {
+  constructor(public readonly status: number, message: string) { super(message); }
+}
+
+async function request(path: string, init: RequestInit) {
+  const response = await fetch('/api/v1' + path, { ...init, credentials: 'same-origin' });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    const status = response.status;
+    const message = status === 401 ? 'Sign in is required.' :
+      status === 403 ? 'Access to this workflow or execution was denied.' :
+      status === 503 ? (body?.detail === 'Authentication service is not configured.'
+        ? 'Authentication is unavailable.' : 'The protected workflow service is unavailable.') :
+      typeof body?.detail === 'string' ? body.detail : 'The workflow request failed.';
+    throw new ProtectedWorkflowError(status, message);
+  }
+  return body;
+}
+
+export async function openSavedRevision(workflowId: string, signal: AbortSignal) {
+  const path = '/workflows/' + encodeURIComponent(workflowId);
+  const workflow = await request(path, { signal });
+  if (workflow?.id !== workflowId || typeof workflow.active_revision_id !== 'string' || !workflow.active_revision_id) {
+    throw new Error('The server did not return an active saved revision.');
+  }
+  const revision = await request(path + '/revisions/' + encodeURIComponent(workflow.active_revision_id), { signal });
+  if (revision?.id !== workflow.active_revision_id || revision.workflow_id !== workflowId ||
+      revision.is_candidate !== false || revision.is_active !== true ||
+      typeof revision.graph_digest !== 'string' || !/^[a-f0-9]{64}$/.test(revision.graph_digest)) {
+    throw new Error('An active ordinary revision with a registered graph digest is required.');
+  }
+  const snapshot = decodeGeneratedWorkflow(revision.snapshot);
+  if (snapshot.metadata.id !== workflowId) throw new Error('The saved graph belongs to a different workflow.');
+  return { snapshot, revision: { workflow_id: workflowId, workflow_revision_id: revision.id, graph_digest: revision.graph_digest } };
+}
+
+export function parseExecutionInputs(raw: string): Record<string, unknown> {
+  const inputs = JSON.parse(raw);
+  if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) throw new Error('Execution inputs must be a JSON object.');
+  return inputs;
+}
+
+export function stableJson(value: unknown): string {
+  return JSON.stringify(value, (_key, entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+    return Object.fromEntries(Object.keys(entry).sort().map(key => [key, entry[key]]));
+  });
+}
+
+export function canvasSignature(name: string, nodes: Node[], edges: Edge[]) {
+  return stableJson({
+    name,
+    nodes: nodes.map(({ id, position, data }) => ({
+      id, position, label: data.label, type: data.componentType, config: data.config,
+      inputHandles: data.inputHandles, outputHandles: data.outputHandles,
+    })),
+    edges: edges.map(serializeWorkflowEdge),
+  });
+}
+
+export async function executeSavedRevision(intent: RunIntent, signal: AbortSignal) {
+  const { revision, key, inputs } = intent;
+  const workflowPath = '/workflows/' + encodeURIComponent(revision.workflow_id);
+  const current = await request(workflowPath, { signal });
+  if (current?.id !== revision.workflow_id || current.active_revision_id !== revision.workflow_revision_id) {
+    throw new Error('The active saved revision changed. Reopen the workflow before running.');
+  }
+  if (signal.aborted) throw signal.reason;
+  const response = await request(workflowPath + '/executions', {
+    method: 'POST', signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workflow_revision_id: revision.workflow_revision_id, idempotency_key: key, inputs }),
+  });
+  if (typeof response?.execution_id !== 'string' || !response.execution_id) throw new Error('The server did not return an execution identity.');
+  if (response.receipt == null && response.status === 'RUNNING') return null;
+  const receipt = response.receipt as TerminalReceipt;
+  if (!receipt || receipt.execution_id !== response.execution_id ||
+      receipt.workflow_id !== revision.workflow_id || receipt.workflow_revision_id !== revision.workflow_revision_id ||
+      receipt.idempotency_key !== key || receipt.status !== response.status ||
+      !['SUCCESS', 'FAILED', 'REJECTED', 'CANCELLED'].includes(receipt.status) ||
+      !Array.isArray(receipt.node_logs) || !receipt.metrics || typeof receipt.metrics !== 'object') {
+    throw new Error('The execution receipt does not match the requested workflow revision and run.');
+  }
+  return receipt;
+}

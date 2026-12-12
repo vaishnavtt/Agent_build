@@ -1,3 +1,4 @@
+import { canvasSignature, executeSavedRevision, openSavedRevision, parseExecutionInputs, stableJson, ProtectedWorkflowError, type RunIntent, type SavedRevision } from '../utils/authorizedExecution';
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import {
   Node,
@@ -117,7 +118,12 @@ interface WorkflowContextType {
   refreshExecutionHistory: () => Promise<void>;
   executionHistoryStatus: ExecutionHistoryStatus;
   reloadCurrentExecution: () => Promise<void>;
-  runAgentExecution: () => Promise<void>;
+  runAgentExecution: (demoOnly?: boolean) => Promise<void>;
+  openAuthorizedWorkflow: (workflowId: string) => Promise<void>;
+  runAuthorizedWorkflow: (input: string, retry?: boolean) => Promise<void>;
+  canRunSavedRevision: boolean;
+  authorizedInputs: string;
+  setAuthorizedInputs: (value: string) => void;
   isExecuting: boolean;
   approveCurrentExecution?: (comment?: string) => Promise<void>;
   rejectCurrentExecution?: (comment?: string) => Promise<void>;
@@ -268,6 +274,17 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const runSeqRef = useRef<number>(0);
   const workflowView = useRef(0);
   const [activeRevision, setActiveRevision] = useState<ActiveRevision | null>(null);
+  const [authorizedInputs, setAuthorizedInputs] = useState('{}');
+  const savedGraph = useRef<{ revision: SavedRevision; signature: string } | null>(null);
+  const savedOpen = useRef<AbortController | null>(null);
+  const savedRun = useRef<AbortController | null>(null);
+  const lastIntent = useRef<RunIntent | null>(null);
+  const currentSignature = canvasSignature(activeAgentName, nodes, edges);
+  const canvas = useRef(currentSignature);
+  canvas.current = currentSignature;
+  const canRunSavedRevision = savedGraph.current?.signature === currentSignature;
+  useEffect(() => () => { savedOpen.current?.abort(); savedRun.current?.abort(); }, []);
+
   const activeRunSeqRef = useRef<number | null>(null);
   const [executionError, setExecutionError] = useState<string | null>(null);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
@@ -308,6 +325,13 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setExecutionHistory(result.records);
     } else if (result.status === 'sign-in' || result.status === 'denied' || result.status === 'auth-unavailable') {
       historyAccessEpoch.current += 1;
+      if (savedGraph.current) {
+        savedGraph.current = null;
+        lastIntent.current = null;
+        savedRun.current?.abort();
+        savedRun.current = null;
+        setIsExecuting(false);
+      }
       currentExecutionIdRef.current = null;
       localStorage.removeItem('agentforge_last_exec');
       setExecutionHistory([]);
@@ -356,17 +380,19 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return;
       }
 
-      let logs: any[] = [];
-      try {
-        let lres: Response;
+      let logs: any[] = Array.isArray(item.node_logs) ? item.node_logs : [];
+      if (!Array.isArray(item.node_logs)) {
         try {
-          lres = await fetch(`/api/v1/executions/${execId}/logs`);
+          let lres: Response;
+          try {
+            lres = await fetch(`/api/v1/executions/${execId}/logs`);
+          } catch {
+            lres = await fetch(`http://localhost:8000/api/v1/executions/${execId}/logs`);
+          }
+          if (lres.ok) logs = await lres.json();
         } catch {
-          lres = await fetch(`http://localhost:8000/api/v1/executions/${execId}/logs`);
+          // Legacy responses might not have a separate logs endpoint.
         }
-        if (lres.ok) logs = await lres.json();
-      } catch {
-        logs = [];
       }
 
       if (
@@ -393,6 +419,10 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const m = item.metrics || {};
       const nextExec: ExecutionRecord = {
         id: item.id ?? item.execution_id,
+        revisionId: item.revision_id ?? item.workflow_revision_id,
+        output: item.is_trusted === true ? item.output_result : undefined,
+        metrics: item.is_trusted === true ? item.metrics : undefined,
+        errorCode: item.is_trusted === true ? item.error_code : undefined,
         agentId: item.workflow_id,
         agentName: item.workflow_id,
         startedAt: item.started_at ? new Date(item.started_at).toLocaleString() : 'â€”',
@@ -620,6 +650,11 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const changeExecutionView = useCallback((revision: ActiveRevision | null = null) => {
     workflowView.current += 1;
+    savedOpen.current?.abort();
+    savedRun.current?.abort();
+    savedRun.current = null;
+    savedGraph.current = null;
+    lastIntent.current = null;
     currentExecutionIdRef.current = null;
     setCurrentExecution(null);
     setExecutionError(null);
@@ -759,6 +794,102 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setCurrentPage('editor');
     showToast('Agent Loaded', `Opened "${agent.name}" in Studio`, 'success');
   }, [cancelGeneration, setNodes, setEdges, pushHistory, showToast, changeExecutionView]);
+
+  const openAuthorizedWorkflow = useCallback(async (workflowId: string) => {
+    if (!workflowId.trim()) {
+      showToast('Open Saved Workflow', 'Enter a saved workflow ID.', 'warning');
+      return;
+    }
+    savedOpen.current?.abort();
+    const request = new AbortController();
+    savedOpen.current = request;
+    try {
+      const opened = await openSavedRevision(workflowId.trim(), request.signal);
+      if (savedOpen.current !== request || request.signal.aborted) return;
+      const { snapshot, revision } = opened;
+      loadAgent({
+        id: revision.workflow_id, name: snapshot.name, description: snapshot.metadata.description ?? '',
+        nodes: snapshot.nodes, edges: snapshot.edges, metadata: snapshot.metadata,
+      } as AgentSummary, revision);
+      savedGraph.current = { revision, signature: canvasSignature(snapshot.name, snapshot.nodes, snapshot.edges) };
+    } catch (error) {
+      if (!request.signal.aborted) showToast('Open Saved Workflow', error instanceof Error ? error.message : 'Workflow could not be opened.', 'warning');
+    } finally {
+      if (savedOpen.current === request) savedOpen.current = null;
+    }
+  }, [loadAgent, showToast]);
+
+  const runAuthorizedWorkflow = useCallback(async (input: string, retry = false) => {
+    if (savedRun.current) return;
+    const saved = savedGraph.current;
+    if (!saved || saved.signature !== canvas.current) {
+      showToast('Saved Revision Required', 'Open the exact saved revision. Unsaved editor changes cannot be run.', 'warning');
+      return;
+    }
+    let inputs: Record<string, unknown>;
+    try { inputs = parseExecutionInputs(input); }
+    catch { showToast('Invalid Execution Inputs', 'Enter a valid JSON object.', 'warning'); return; }
+    const previous = lastIntent.current;
+    if (retry && (!previous || previous.revision !== saved.revision || stableJson(previous.inputs) !== stableJson(inputs))) {
+      showToast('Retry Unavailable', 'Use the original saved revision and inputs, or start a new run.', 'warning');
+      return;
+    }
+    const intent = retry && previous ? previous : { revision: saved.revision, inputs, key: crypto.randomUUID() };
+    lastIntent.current = intent;
+    const request = new AbortController();
+    savedRun.current = request;
+    const epoch = historyAccessEpoch.current;
+    const isCurrent = () => savedRun.current === request && !request.signal.aborted &&
+      savedGraph.current === saved && canvas.current === saved.signature && historyAccessEpoch.current === epoch;
+    setIsExecuting(true);
+    setExecutionError(null);
+    setCurrentExecution(null);
+    localStorage.removeItem('agentforge_last_exec');
+    setCurrentPage('activity');
+    try {
+      const receipt = await executeSavedRevision(intent, request.signal);
+      if (!isCurrent()) return;
+      if (!receipt) {
+        setExecutionError('This request is still in progress. Retry with the same inputs to read its result.');
+        return;
+      }
+      const metrics = receipt.metrics;
+      const ms = metrics.total_duration_ms;
+      const record: ExecutionRecord = {
+        id: receipt.execution_id, agentId: receipt.workflow_id, agentName: activeAgentName,
+        revisionId: receipt.workflow_revision_id, startedAt: 'Just now',
+        duration: typeof ms === 'number' && Number.isFinite(ms) ? `${(ms / 1000).toFixed(2)}s` : '—',
+        status: receipt.status === 'SUCCESS' ? 'completed' : 'failed',
+        triggerType: 'Authorized Backend Execution',
+        steps: mapNodeLogsToSteps(receipt.node_logs),
+        output: receipt.output_result, metrics,
+        errorSnippet: receipt.error_message, errorCode: receipt.error_code,
+        repairScope: receipt.status === 'FAILED' ? {
+          workflow_id: receipt.workflow_id, workflow_revision_id: receipt.workflow_revision_id, execution_run_id: receipt.execution_id,
+        } : undefined,
+      };
+      setExecutionHistory(history => [record, ...history.filter(item => item.id !== record.id)]);
+      setCurrentExecution(record);
+      localStorage.setItem('agentforge_last_exec', record.id);
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (error instanceof ProtectedWorkflowError && [401, 403, 503].includes(error.status)) {
+        if (error.status !== 503 || error.message === 'Authentication is unavailable.') {
+          historyAccessEpoch.current += 1;
+          setExecutionHistory([]);
+          localStorage.removeItem('agentforge_last_exec');
+          savedGraph.current = null;
+          lastIntent.current = null;
+        }
+      }
+      setExecutionError(error instanceof Error ? error.message : 'The request failed. Retry with the same inputs.');
+    } finally {
+      if (savedRun.current === request) {
+        savedRun.current = null;
+        setIsExecuting(false);
+      }
+    }
+  }, [activeAgentName, showToast]);
 
   const generateAgentFromPrompt = useCallback(async (_prompt: string) => {
     showToast('Prompt Planning Unavailable', 'This deployment does not expose a prompt planner. Submit an official Member 2 plan instead.', 'warning');
@@ -1014,7 +1145,8 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, [testCases.length, showToast]);
 
   // Live Agent Execution with real FastAPI backend & labeled Demo Mode fallback
-  const runAgentExecution = useCallback(async () => {
+  const runAgentExecution = useCallback(async (demoOnly = false) => {
+    if (demoOnly && backendStatusRef.current !== 'demo') return;
     // Synchronous in-flight guard: prevents rapid double-clicks or programmatic
     // concurrent calls before React commits isExecuting === true.
     if (activeRunSeqRef.current !== null) {
@@ -1739,6 +1871,11 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         executionHistoryStatus,
         reloadCurrentExecution,
         runAgentExecution,
+        runAuthorizedWorkflow,
+        openAuthorizedWorkflow,
+        canRunSavedRevision,
+        authorizedInputs,
+        setAuthorizedInputs,
         approveCurrentExecution,
         rejectCurrentExecution,
         isExecuting,

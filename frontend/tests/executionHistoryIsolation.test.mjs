@@ -379,3 +379,46 @@ test('switching workflow invalidates late history even when abort is ignored', a
     await harness.unmount();
   }
 });
+
+test('saved revision execution rejects edits and retries only the exact authorized intent', async () => {
+  const id = 'saved-one';
+  const calls = [];
+  const snapshot = { id, name: 'Saved Echo', nodes: [{id:'in1', type:'Input', name:'Input', position:{x:0,y:0}, config:{}}], edges:[] };
+  const harness = await mountProvider(async (url, init) => {
+    const path = String(url);
+    if (path.endsWith('/health')) return health();
+    if (path.includes('executions?')) return Response.json([]);
+    if (path.endsWith('/workflows/' + id)) return Response.json({id, active_revision_id:'rev-one'});
+    if (path.endsWith('/revisions/rev-one')) return Response.json({
+      id:'rev-one', workflow_id:id, is_active:true, is_candidate:false, graph_digest:'a'.repeat(64), snapshot,
+    });
+    if (path.endsWith('/workflows/' + id + '/executions')) {
+      const request = JSON.parse(init.body);
+      calls.push(request);
+      return Response.json({execution_id:'run-one', status:'SUCCESS', receipt:{
+        workflow_id:id, workflow_revision_id:request.workflow_revision_id, idempotency_key:request.idempotency_key,
+        execution_id:'run-one', status:'SUCCESS', node_logs:[], metrics:{total_duration_ms:200}, output_result:request.inputs,
+      }});
+    }
+    throw new Error('Unexpected API request');
+  });
+  try {
+    await React.act(() => harness.latest.runAuthorizedWorkflow('{}'));
+    assert.equal(calls.length, 0);
+    await React.act(() => harness.latest.openAuthorizedWorkflow(id));
+    assert.equal(harness.latest.canRunSavedRevision, true);
+    await React.act(() => harness.latest.runAuthorizedWorkflow('{"in1":"മലയാളം 🚀","empty":null}'));
+    assert.deepEqual(Object.keys(calls[0]).sort(), ['idempotency_key','inputs','workflow_revision_id']);
+    assert.equal(calls[0].workflow_revision_id, 'rev-one');
+    assert.equal(harness.latest.currentExecution.output.in1, 'മലയാളം 🚀');
+    await React.act(() => harness.latest.runAuthorizedWorkflow('{"empty":null,"in1":"മലയാളം 🚀"}', true));
+    assert.equal(calls[1].idempotency_key, calls[0].idempotency_key);
+    await React.act(() => harness.latest.runAuthorizedWorkflow('{"in1":"different"}', true));
+    assert.equal(calls.length, 2);
+    await React.act(async () => harness.latest.setActiveAgentName('unsaved edit'));
+    await React.act(() => harness.latest.runAuthorizedWorkflow('{}'));
+    assert.equal(calls.length, 2);
+  } finally {
+    await harness.unmount();
+  }
+});
