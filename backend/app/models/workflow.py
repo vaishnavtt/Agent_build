@@ -192,13 +192,26 @@ class WorkflowRevisionModel(Base):
     # Relationships
     workflow = relationship("WorkflowModel", back_populates="revisions")
     executions = relationship("WorkflowExecutionModel", back_populates="revision")
-    recoveries = relationship("WorkflowRecoveryModel", back_populates="revision")
+    recoveries = relationship(
+        "WorkflowRecoveryModel",
+        back_populates="revision",
+        foreign_keys="WorkflowRecoveryModel.revision_id",
+    )
 
 
 class WorkflowRecoveryModel(Base):
     """SQLAlchemy model tracking durable recovery attempts and repair life cycle."""
 
     __tablename__ = "workflow_recoveries"
+    __table_args__ = (
+        UniqueConstraint(
+            "workflow_id",
+            "revision_id",
+            "execution_id",
+            "attempt_number",
+            name="uq_workflow_recoveries_scope_attempt",
+        ),
+    )
 
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
     workflow_id = Column(
@@ -225,20 +238,48 @@ class WorkflowRecoveryModel(Base):
         nullable=True,
         index=True,
     )
+    candidate_revision_id = Column(
+        String(36),
+        ForeignKey("workflow_revisions.id", ondelete="SET NULL", name="fk_workflow_recoveries_candidate_revision"),
+        nullable=True,
+        index=True,
+    )
+    candidate_graph_digest = Column(String(64), nullable=True, index=True)
+    candidate_execution_id = Column(
+        String(36),
+        ForeignKey("workflow_executions.id", ondelete="SET NULL", name="fk_workflow_recoveries_candidate_execution"),
+        nullable=True,
+        index=True,
+    )
     attempt_number = Column(Integer, nullable=False, default=1)
     status = Column(String(30), default="reserved", nullable=False, index=True)
+    attempt_status = Column(String(30), nullable=True, index=True)
     idempotency_key = Column(String(100), unique=True, index=True, nullable=True)
+    verification_status = Column(String(30), nullable=True, index=True)
+    verification_payload = Column(JSON, nullable=True)
+    requirements_baseline_ref = Column(JSON, nullable=True)
     error_context = Column(JSON, nullable=True)
     proposed_patch = Column(JSON, nullable=True)
 
     reserved_at = Column(DateTime(timezone=True), default=utc_now, nullable=False, index=True)
+    verified_at = Column(DateTime(timezone=True), nullable=True)
     completed_at = Column(DateTime(timezone=True), nullable=True)
     promoted_at = Column(DateTime(timezone=True), nullable=True)
     rolled_back_at = Column(DateTime(timezone=True), nullable=True)
+    restored_revision_id = Column(
+        String(36),
+        ForeignKey("workflow_revisions.id", ondelete="SET NULL", name="fk_workflow_recoveries_restored_revision"),
+        nullable=True,
+        index=True,
+    )
 
     # Relationships
     workflow = relationship("WorkflowModel", back_populates="recoveries")
-    revision = relationship("WorkflowRevisionModel", back_populates="recoveries")
+    revision = relationship(
+        "WorkflowRevisionModel",
+        back_populates="recoveries",
+        foreign_keys=[revision_id],
+    )
 
 
 class WorkflowExecutionModel(Base):
