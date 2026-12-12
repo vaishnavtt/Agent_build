@@ -69,6 +69,39 @@ def _status_str(value: Any) -> str:
     return str(value)
 
 
+def canonical_graph_digest(snapshot: Any) -> str:
+    """SHA-256 fingerprint of a stored snapshot.
+
+    Mirrors Member 6's ``fingerprint``/``canonical`` (graph_policy):
+    sorted keys, compact separators, ``allow_nan=False``, ``ensure_ascii``
+    default. Computed over the snapshot *as stored* (pre-normalization).
+    """
+    import hashlib
+    import json
+
+    canonical = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _registered_graph_digest(revision: Any) -> Optional[str]:
+    """Expected digest from an independently registered source, if any.
+
+    Sources, in order: an M1 revision ``graph_digest`` attribute (future
+    M1 registry column — interface requested from Alan), then a
+    ``graph_digest`` recorded in the stored snapshot metadata at
+    registration time. A digest computed from the snapshot being checked
+    is never used as its own expected value.
+    """
+    expected = getattr(revision, "graph_digest", None)
+    if expected is None:
+        snapshot = getattr(revision, "snapshot", None)
+        if isinstance(snapshot, Mapping):
+            metadata = snapshot.get("metadata")
+            if isinstance(metadata, Mapping):
+                expected = metadata.get("graph_digest")
+    return expected
+
+
 class M1AuthorizedRevisionReader:
     """Resolve the exact immutable revision after M1 ownership authorization.
 
@@ -78,8 +111,44 @@ class M1AuthorizedRevisionReader:
     revision — flagged for Alan; the binding deliberately avoids that path.)
     """
 
-    def __init__(self, service: WorkflowService) -> None:
+    def __init__(
+        self,
+        service: WorkflowService,
+        *,
+        require_registered_graph_digest: bool = False,
+    ) -> None:
         self._service = service
+        # Until Member 1 exposes a registered graph-digest column, missing
+        # digest evidence cannot yet be rejected in production without
+        # breaking all execution; strict mode rejects it (see report).
+        self._require_registered_graph_digest = require_registered_graph_digest
+
+    def _verify_registered_graph_digest(self, revision: Any) -> None:
+        expected = _registered_graph_digest(revision)
+        if expected is None:
+            if self._require_registered_graph_digest:
+                raise WorkflowRevisionUnavailable(
+                    "The authorized immutable workflow revision is unavailable."
+                )
+            return
+        if (
+            not isinstance(expected, str)
+            or len(expected) != 64
+            or any(c not in "0123456789abcdef" for c in expected)
+        ):
+            raise WorkflowRevisionUnavailable(
+                "The authorized immutable workflow revision is unavailable."
+            )
+        try:
+            actual = canonical_graph_digest(revision.snapshot)
+        except (TypeError, ValueError):
+            raise WorkflowRevisionUnavailable(
+                "The authorized immutable workflow revision is unavailable."
+            ) from None
+        if actual != expected:
+            raise WorkflowRevisionUnavailable(
+                "The authorized immutable workflow revision is unavailable."
+            )
 
     def get_authorized_revision(self, principal, workflow_id: str, revision_id: str):
         from types import SimpleNamespace
@@ -99,6 +168,9 @@ class M1AuthorizedRevisionReader:
         revision = self._service.get_revision(workflow.id, revision_id)
         if revision is None:
             return None
+        # Verified against the independently registered digest (when one is
+        # registered) BEFORE the adapter can claim or dispatch.
+        self._verify_registered_graph_digest(revision)
         snapshot = normalize_workflow_snapshot(
             copy.deepcopy(revision.snapshot), workflow_id=revision.workflow_id
         )
@@ -371,11 +443,15 @@ def build_authorized_execution_adapter(
     *,
     inputs: Mapping[str, Any],
     engine=None,
+    require_registered_graph_digest: bool = False,
 ) -> Member4AuthorizedExecutionAdapter:
     """Compose the adapter over M1 services for one authorized request."""
     service = WorkflowService(db)
     return Member4AuthorizedExecutionAdapter(
-        revisions=M1AuthorizedRevisionReader(service),
+        revisions=M1AuthorizedRevisionReader(
+            service,
+            require_registered_graph_digest=require_registered_graph_digest,
+        ),
         receipts=M1ExecutionReceiptStore(service, inputs=inputs),
         runner=M4EngineRunner(engine),
     )

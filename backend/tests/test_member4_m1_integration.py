@@ -50,9 +50,12 @@ from app.services.member4_execution_adapter import (
     ReceiptIntegrityError,
     _input_digest,
 )
+from app.services.member4_execution_adapter import WorkflowRevisionUnavailable
 from app.services.member4_execution_bindings import (
+    M1AuthorizedRevisionReader,
     M1ExecutionReceiptStore,
     build_authorized_execution_adapter,
+    canonical_graph_digest,
 )
 from app.services.workflow_service import WorkflowService
 
@@ -673,3 +676,86 @@ def test_m6_readonly_receipt_entry_point(db_env):
             )
     finally:
         session.close()
+
+
+# ---------------------------------------------------------------------------
+# Registered graph-digest verification (Phase 3)
+# ---------------------------------------------------------------------------
+
+def _reader_with_revision(snapshot, *, graph_digest_attr="ABSENT", require=False):
+    from types import SimpleNamespace
+
+    revision = SimpleNamespace(id="rev-1", workflow_id="wf-1", snapshot=copy.deepcopy(snapshot))
+    if graph_digest_attr != "ABSENT":
+        revision.graph_digest = graph_digest_attr
+
+    class StubService:
+        def authorize_workflow(self, workflow_id, principal, include_inactive=False):
+            # Current mutable name differs from any stored snapshot name.
+            return SimpleNamespace(id="wf-1", name="CURRENT-MUTABLE-NAME")
+
+        def get_revision(self, workflow_id, revision_id):
+            return revision
+
+    return M1AuthorizedRevisionReader(StubService(), require_registered_graph_digest=require)
+
+
+def _sample_snapshot():
+    return {
+        "schemaVersion": "1.0.0",
+        "metadata": {"id": "wf-1", "name": "Stored Name"},
+        "configuration": {},
+        "nodes": copy.deepcopy(INPUT_OUTPUT_NODES),
+        "edges": copy.deepcopy(INPUT_OUTPUT_EDGES),
+    }
+
+
+def test_canonical_graph_digest_matches_member6_fingerprint():
+    from app.services.repair.graph_policy import fingerprint
+
+    snapshot = _sample_snapshot()
+    assert canonical_graph_digest(snapshot) == fingerprint(snapshot)
+
+
+def test_registered_graph_digest_valid_passes_and_uses_stored_name():
+    alice = make_principal("alice")
+    snapshot = _sample_snapshot()
+    reader = _reader_with_revision(snapshot, graph_digest_attr=canonical_graph_digest(snapshot))
+    revision = reader.get_authorized_revision(alice, "wf-1", "rev-1")
+    assert revision.id == "rev-1"
+    assert revision.snapshot["name"] == "Stored Name"  # not CURRENT-MUTABLE-NAME
+    assert revision.snapshot["id"] == "wf-1"
+
+
+def test_registered_graph_digest_tampered_snapshot_rejected_before_dispatch():
+    alice = make_principal("alice")
+    snapshot = _sample_snapshot()
+    registered = canonical_graph_digest(snapshot)
+    snapshot["nodes"] = snapshot["nodes"][:1]  # tamper after registration
+    reader = _reader_with_revision(snapshot, graph_digest_attr=registered)
+    with pytest.raises(WorkflowRevisionUnavailable):
+        reader.get_authorized_revision(alice, "wf-1", "rev-1")
+
+
+def test_registered_graph_digest_malformed_rejected():
+    alice = make_principal("alice")
+    reader = _reader_with_revision(_sample_snapshot(), graph_digest_attr="not-a-digest")
+    with pytest.raises(WorkflowRevisionUnavailable):
+        reader.get_authorized_revision(alice, "wf-1", "rev-1")
+
+
+def test_missing_registered_graph_digest_rejected_in_strict_mode():
+    alice = make_principal("alice")
+    reader = _reader_with_revision(_sample_snapshot(), require=True)
+    with pytest.raises(WorkflowRevisionUnavailable):
+        reader.get_authorized_revision(alice, "wf-1", "rev-1")
+
+
+def test_missing_registered_graph_digest_currently_allowed_pending_m1_registry():
+    """Documents the open M1 dependency: no registry column exists yet, so
+    production (non-strict) mode cannot reject yet. Remove when Alan ships
+    WorkflowRevisionModel.graph_digest and strict mode becomes default."""
+    alice = make_principal("alice")
+    reader = _reader_with_revision(_sample_snapshot())
+    revision = reader.get_authorized_revision(alice, "wf-1", "rev-1")
+    assert revision.id == "rev-1"
