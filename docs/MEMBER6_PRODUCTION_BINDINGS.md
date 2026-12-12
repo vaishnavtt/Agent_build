@@ -28,3 +28,28 @@ Next acceptance step is an isolated integration of protected M1 storage and M4 e
 The common shared execution adapter's input digest uses SHA-256 of sorted, compact UTF-8 JSON with literal Unicode and non-finite numbers rejected. The M6 consumer reuses that helper and compares the result to persisted receipt evidence. Published M1 uses the same serialization for valid JSON objects. At M4 70c4e27, the published _input_digest omits ensure_ascii=False, so Malayalam and emoji inputs disagree with M1 and common M6. Keep the common shared helper when reconciling M4. Do not add a fallback for unknown digest provenance.
 
 Graph digests are a separate provider contract. M1 compute_graph_digest hashes only nodes, edges and configuration using literal Unicode. M4 canonical_graph_digest and M6 fingerprint hash the complete supplied graph and escape non-ASCII characters. A full candidate graph must be registered independently under one agreed graph contract, including the original requirements reference. A projected digest must not be substituted for full candidate identity.
+
+## Local provider integration candidates
+
+The M1 graph-registration slice persists full-graph digests for new revisions and registers internal candidate revisions against a verified source and an independently provided expected digest. Historical revisions without a registered digest are left unchanged. Candidate registration preserves the existing baseline reference, but baseline ownership, immutable definition storage, and revision binding still require an authoritative provider.
+
+The M4 ordinary-execution slice requires a registered graph digest at HTTP execution ingress and denies candidate revisions through that route. Its receipt store admits only rows whose trust flag is exactly true and verifies the input digest against stored inputs using the common Unicode-compatible helper. M4 stores execution_duration in seconds and preserves metrics.total_duration_ms for M5 and M6, without changing historical values.
+
+The receipt-to-assertion integration test uses Member4's authorized receipt store and TerminalReceiptAssertions directly. It verifies English and Malayalam/emoji outputs from real runner executions, readback after SQLite restart, missing and wrong-revision evidence rejection, failed assertions, cross-user denial, and untrusted evidence withholding. JWT verification uses a local test issuer.
+
+| Binding | Current provider preparation |
+| --- | --- |
+| Authorization | Verified principal and ordinary workflow/revision/run authorization exercised. Recovery-specific composition remains unmounted. |
+| Failure evidence | Strict ordinary terminal receipt read is available in the local slice. A scoped repair failure source remains unbound. |
+| Snapshot preservation | New exact revision read and independent stored digest exercised. Historical unknown provenance remains unavailable to strict execution. |
+| Graph schema policy | Existing M3 graph and M6 graph-policy contracts. Per-incident repair policy authority remains unbound. |
+| Trusted replacement | No authoritative approved value provider. |
+| Original requirements | M2 adapter exists. Verified-owner persistent baseline provider and atomic revision binding are missing. |
+| Attempt reservation | Ordinary execution claims are durable. Recovery-specific attempt reservation remains unavailable. |
+| Candidate execution | Internal durable revision registration exercised. Protected durable candidate execution receipts are still missing. |
+| Structural validation | Existing M5 validator remains available. Live authorized recovery composition remains unmounted. |
+| Regression verification | Actual ordinary receipts reach the existing assertion evaluator. Durable baseline and complete candidate receipt coverage remain missing. |
+| Revision lifecycle | Promotion and restore remain unmounted. Complete authoritative verification-backed transition is missing. |
+| Repair recording | Durable authorized repair attempt, result and rollback records remain unavailable. |
+
+Authorized repair history remains unmounted. No production recovery providers were activated.
