@@ -303,3 +303,158 @@ def test_exact_revision_promotion_and_mandatory_active_revision_checks(client, d
     assert sum(1 for tag, _ in outcomes if tag == "ok") == 1
     assert sum(1 for tag, _ in outcomes if tag == "conflict") == 1
 
+
+def test_durable_candidate_registration_graph_digest_and_restart_isolation(client, tmp_path):
+    """Verify candidate registration persists across restart, keeps graph_digest independent, and never mutates active_revision_id."""
+    from fastapi import HTTPException
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.database.base import Base
+    from app.models.workflow import WorkflowModel, WorkflowRevisionModel
+    from app.schemas.workflow import (
+        ExecutionClaimRequest,
+        WorkflowCandidateRevisionCreate,
+        WorkflowCreate,
+        WorkflowExecutionUpdate,
+    )
+    from app.services.workflow_service import WorkflowService, canonical_graph_digest
+    from tests.conftest import make_test_principal
+
+    db_file = tmp_path / "candidate_restart.db"
+    db_url = f"sqlite:///{db_file.as_posix()}"
+    eng1 = create_engine(db_url, connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=eng1)
+    Session1 = sessionmaker(bind=eng1)
+
+    owner = make_test_principal("candidate-owner")
+    baseline = {"criteria": [{"id": "c1", "description": "must greet"}]}
+
+    with Session1() as s1:
+        svc1 = WorkflowService(s1)
+        wf = svc1.create_workflow(
+            WorkflowCreate(name="Prod WF", nodes=[{"id": "n1", "type": "Input"}], edges=[]),
+            creator_id=owner.principal_id,
+        )
+        wf_id = wf.id
+        active_rev_id = wf.active_revision_id
+
+        # Attach baseline to active revision as source
+        active_rev = svc1.get_revision(wf_id, active_rev_id)
+        active_rev.requirements_baseline = baseline
+        s1.commit()
+
+        candidate_snapshot = {
+            "schemaVersion": "1.0.0",
+            "metadata": {"id": wf_id, "name": "Prod WF"},
+            "nodes": [
+                {"id": "n1", "type": "Input"},
+                {"id": "n2", "type": "Output"},
+            ],
+            "edges": [{"id": "e1", "source": "n1", "target": "n2"}],
+            "configuration": {},
+        }
+        expected_digest = canonical_graph_digest(candidate_snapshot)
+
+        # Mismatched expected_graph_digest is rejected with 409
+        import pytest
+        with pytest.raises(HTTPException) as bad_dig:
+            svc1.register_candidate_revision(
+                wf_id,
+                WorkflowCandidateRevisionCreate(
+                    snapshot=candidate_snapshot,
+                    expected_graph_digest="0" * 64,
+                ),
+                principal=owner,
+            )
+        assert bad_dig.value.status_code == 409
+
+        # Register valid candidate revision
+        cand_rev = svc1.register_candidate_revision(
+            wf_id,
+            WorkflowCandidateRevisionCreate(
+                snapshot=candidate_snapshot,
+                expected_graph_digest=expected_digest,
+                change_summary="Repair candidate 1",
+            ),
+            principal=owner,
+        )
+        cand_id = cand_rev.id
+        assert cand_rev.is_candidate is True
+        assert cand_rev.is_active is False
+        assert cand_rev.graph_digest == expected_digest
+        assert cand_rev.requirements_baseline == baseline
+        assert cand_rev.source_revision_id == active_rev_id
+
+        # Active workflow revision was NOT replaced
+        wf_after = s1.query(WorkflowModel).filter(WorkflowModel.id == wf_id).one()
+        assert wf_after.active_revision_id == active_rev_id
+
+        # Isolated candidate execution claims against the registered candidate revision
+        claim = svc1.claim_execution(
+            wf_id,
+            ExecutionClaimRequest(
+                idempotency_key="cand-exec-1",
+                revision_id=cand_id,
+                input_payload={"msg": "hi"},
+            ),
+        )
+        assert claim.outcome.value == "NEWLY_CLAIMED"
+        svc1.update_execution(
+            claim.execution_id,
+            WorkflowExecutionUpdate(status="COMPLETED", output_result={"ok": True}),
+        )
+    eng1.dispose()
+
+    # Simulate application restart with fresh engine & session
+    eng2 = create_engine(db_url, connect_args={"check_same_thread": False})
+    Session2 = sessionmaker(bind=eng2)
+    with Session2() as s2:
+        svc2 = WorkflowService(s2)
+        reloaded_cand = svc2.get_authorized_revision(
+            wf_id, cand_id, owner, require_graph_digest=True
+        )
+        assert reloaded_cand.id == cand_id
+        assert reloaded_cand.is_candidate is True
+        assert reloaded_cand.graph_digest == expected_digest
+        assert reloaded_cand.requirements_baseline == baseline
+        assert len(reloaded_cand.snapshot["nodes"]) == 2
+
+        reloaded_wf = svc2.get_workflow(wf_id)
+        assert reloaded_wf.active_revision_id == active_rev_id
+
+        # Tampering with candidate snapshot in DB is caught by graph_digest verification
+        raw_cand = s2.query(WorkflowRevisionModel).filter(WorkflowRevisionModel.id == cand_id).one()
+        raw_cand.snapshot = {"nodes": [{"id": "tampered"}], "edges": []}
+        s2.commit()
+
+        with pytest.raises(HTTPException) as tampered_err:
+            svc2.get_authorized_revision(wf_id, cand_id, owner, require_graph_digest=True)
+        assert tampered_err.value.status_code == 409
+
+        with pytest.raises(HTTPException) as tampered_claim:
+            svc2.claim_execution(
+                wf_id,
+                ExecutionClaimRequest(
+                    idempotency_key="cand-exec-tampered",
+                    revision_id=cand_id,
+                    input_payload={"msg": "hi"},
+                ),
+            )
+        assert tampered_claim.value.status_code == 409
+    eng2.dispose()
+
+    # HTTP endpoint test for candidate registration
+    wf_http = client.post(
+        "/api/v1/workflows",
+        json={"name": "HTTP Cand WF", "nodes": [{"id": "n1"}], "edges": []},
+    ).json()
+    http_snap = {"metadata": {"id": wf_http["id"], "name": "HTTP Cand WF"}, "nodes": [{"id": "n1"}], "edges": []}
+    http_res = client.post(
+        f"/api/v1/workflows/{wf_http['id']}/revisions/candidate",
+        json={"snapshot": http_snap, "expected_graph_digest": canonical_graph_digest(http_snap)},
+    )
+    assert http_res.status_code == 201
+    assert http_res.json()["is_candidate"] is True
+    assert http_res.json()["is_active"] is False
+    assert http_res.json()["graph_digest"] == canonical_graph_digest(http_snap)
+

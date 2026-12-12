@@ -105,10 +105,14 @@ class WorkflowRevisionRead(BaseModel):
     revision_number: int
     version: str
     snapshot: Dict[str, Any]
+    graph_digest: Optional[str] = None
     change_summary: Optional[str] = None
     created_by: str
     is_active: bool
     is_verified: bool
+    is_candidate: bool = False
+    source_revision_id: Optional[str] = None
+    requirements_baseline: Optional[Dict[str, Any]] = None
     last_execution_id: Optional[str] = None
     created_at: datetime
 
@@ -119,6 +123,15 @@ class WorkflowRevisionRead(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class WorkflowCandidateRevisionCreate(BaseModel):
+    snapshot: Dict[str, Any]
+    source_revision_id: Optional[str] = None
+    expected_graph_digest: Optional[str] = None
+    requirements_baseline: Optional[Dict[str, Any]] = None
+    change_summary: Optional[str] = "Candidate revision registered"
+    version: Optional[str] = None
 
 
 class WorkflowRevisionPromoteRequest(BaseModel):

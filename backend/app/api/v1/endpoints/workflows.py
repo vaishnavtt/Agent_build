@@ -21,6 +21,7 @@ from app.schemas.workflow import (
     ExecutionClaimOutcome,
     ExecutionClaimRequest,
     ExecutionClaimResponse,
+    WorkflowCandidateRevisionCreate,
     WorkflowCreate,
     WorkflowExecutionCreate,
     WorkflowExecutionRead,
@@ -161,6 +162,25 @@ def list_workflow_revisions(
     service = WorkflowService(db)
     service.authorize_workflow(workflow_id, principal, include_inactive=True)
     return service.list_revisions(workflow_id)
+
+
+@router.post(
+    "/{workflow_id}/revisions/candidate",
+    response_model=WorkflowRevisionRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Register Candidate Revision",
+    description="Persistently register an isolated candidate revision without altering the active workflow revision.",
+)
+def register_candidate_revision(
+    workflow_id: str,
+    candidate_in: WorkflowCandidateRevisionCreate,
+    db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_WRITE)),
+) -> WorkflowRevisionRead:
+    service = WorkflowService(db)
+    return service.register_candidate_revision(
+        workflow_id, candidate_in, principal=principal
+    )
 
 
 @router.get(
