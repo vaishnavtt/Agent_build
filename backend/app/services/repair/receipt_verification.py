@@ -33,6 +33,7 @@ from app.services.repair.recovery_contracts import (
     RecoveryScope,
     VerificationBaseline,
 )
+from app.services.repair.graph_policy import fingerprint, read_graph
 from app.services.repair.service import WorkflowSnapshot
 from app.services.repair.structural import Member5StructuralValidation
 from app.services.testing.definition_digest import compute_test_definition_digest
@@ -166,6 +167,24 @@ class VerificationEvidenceSource(Protocol):
     ) -> RegisteredCandidateRun | None: ...
 
 
+@dataclass(frozen=True)
+class RegisteredCaseExecution:
+    recovery_scope: RecoveryScope
+    test: BaselineTest
+    definition_digest: str
+    requirements_reference: tuple[str, str]
+    original_graph_digest: str
+    run: RegisteredCandidateRun
+
+
+class CaseExecutionEvidenceSource(Protocol):
+    """Authorized immutable reads keyed by the original recovery and candidate run."""
+
+    def get_case_runs(
+        self, principal: HostPrincipal, scope: RecoveryScope, candidate: RegisteredCandidateRun,
+    ) -> Mapping[BaselineTest, RegisteredCaseExecution] | None: ...
+
+
 class ReceiptBackedRecoveryVerification:
     """Request-scoped M6 verification over already registered executions."""
 
@@ -174,10 +193,13 @@ class ReceiptBackedRecoveryVerification:
         principal: HostPrincipal,
         source: VerificationEvidenceSource,
         assertions: TerminalReceiptAssertions,
+        *,
+        case_runs: CaseExecutionEvidenceSource | None = None,
     ) -> None:
         self._principal = principal
         self._source = source
         self._assertions = assertions
+        self._case_runs = case_runs
         self._structural_validation = Member5StructuralValidation(WorkflowValidator())
 
     def _read_baseline(self, scope: RecoveryScope) -> RegisteredVerificationBaseline | None:
@@ -258,21 +280,63 @@ class ReceiptBackedRecoveryVerification:
                 or set(definitions) != expected):
             return None
 
+        case_runs = None
+        original_graph_digest = fingerprint(read_graph(record.original))
+        if self._case_runs is not None:
+            case_runs = self._case_runs.get_case_runs(self._principal, scope, record)
+            if case_runs is None or set(case_runs) != expected:
+                return None
+
+        case_run_ids = None if case_runs is None else {}
         assertion_receipts = []
         expected_assertions = {}
         for definition in registered.definitions:
-            original = self._assertions._evaluate(scope, definition, original_receipt)
-            rerun = self._assertions._evaluate(candidate_scope, definition, candidate_receipt)
+            original_scope = scope
+            rerun_scope = candidate_scope
+            original_evidence = original_receipt
+            rerun_evidence = candidate_receipt
+            if case_runs is not None:
+                case_record = case_runs[definition.reference]
+                if (case_record.recovery_scope != scope or case_record.test != definition.reference
+                        or case_record.definition_digest != definition.digest
+                        or case_record.requirements_reference != registered.requirements_reference
+                        or case_record.original_graph_digest != original_graph_digest):
+                    return None
+                case_run = case_record.run
+                original_scope = case_run.original_scope
+                if (original_scope.workflow_id != scope.workflow_id
+                        or original_scope.workflow_revision_id != scope.workflow_revision_id
+                        or case_run.candidate != record.candidate):
+                    return None
+                verified_run = check_registered_candidate_run(
+                    original_scope, record.original, candidate,
+                    subject_id=subject, lookup=lambda *_: case_run,
+                )
+                if verified_run is None or verified_run.run_id == scope.execution_run_id:
+                    return None
+                rerun_scope = candidate_scope.model_copy(update={"execution_run_id": verified_run.run_id})
+                original_evidence = self._assertions._read(self._principal, original_scope)
+                rerun_evidence = self._assertions._read(self._principal, rerun_scope)
+                actual = _status_value(rerun_evidence.status)
+                expected_status = "SUCCESS" if verified_run.status == VerificationStatus.PASSED else "FAILED"
+                if actual != expected_status:
+                    return None
+                case_run_ids[definition.reference.test_id] = verified_run.run_id
+            original = self._assertions._evaluate(original_scope, definition, original_evidence)
+            rerun = self._assertions._evaluate(rerun_scope, definition, rerun_evidence)
             if original is None or rerun is None or original.passed != (definition.reference in regression):
                 return None
-            outcomes = dict(rerun.assertions)
+            outcomes = {
+                key: passed and rerun.execution_status == "SUCCESS"
+                for key, passed in rerun.assertions
+            }
             expected_assertions[rerun.test.test_id] = (rerun.definition_digest, frozenset(outcomes))
             assertion_receipts.append(RegisteredAssertionRun(
                 subject_id=subject,
                 original_scope=scope,
                 candidate=record.candidate,
                 baseline_reference=registered.requirements_reference,
-                candidate_run_id=candidate_scope.execution_run_id,
+                candidate_run_id=rerun_scope.execution_run_id,
                 test_id=rerun.test.test_id,
                 definition_revision_id=rerun.test.definition_revision_id,
                 definition_digest=rerun.definition_digest,
@@ -285,4 +349,5 @@ class ReceiptBackedRecoveryVerification:
             baseline_reference=registered.requirements_reference,
             definitions=expected_assertions,
             receipts=tuple(assertion_receipts),
+            case_run_ids=case_run_ids,
         )
