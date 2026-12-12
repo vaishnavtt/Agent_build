@@ -305,3 +305,77 @@ test('preserves genuine server-fetched history when a subsequent live refresh fa
     await harness.unmount();
   }
 });
+
+const health = () => Response.json({status: 'ok'});
+const record = (id) => ({id, workflow_id: 'workflow', status: 'completed', metrics: {total_duration_ms: 123}});
+
+test('history distinguishes loading, authorized records, empty success and every protected failure; retries recover', async () => {
+  let respond = () => Response.json([record('protected-one')]);
+  const harness = await mountProvider(async (url) => String(url).includes('/health') ? health() : respond());
+  try {
+    assert.equal(harness.latest.executionHistoryStatus, 'ready');
+    assert.equal(harness.latest.executionHistory[0].id, 'protected-one');
+    assert.equal(harness.latest.executionHistory[0].status, 'completed');
+
+    for (const [status, detail, state] of [
+      [401, 'Missing bearer authentication token.', 'sign-in'],
+      [403, 'Access denied.', 'denied'],
+      [503, 'Authentication service is not configured.', 'auth-unavailable'],
+      [503, 'Another service is unavailable.', 'unavailable'],
+      [500, 'Internal error.', 'failed'],
+      [0, '', 'unreachable'],
+    ]) {
+      respond = () => Response.json([record('protected-one')]);
+      await React.act(() => harness.latest.refreshExecutionHistory());
+      respond = () => {
+        if (!status) throw new TypeError('offline');
+        return Response.json({detail}, {status});
+      };
+      await React.act(() => harness.latest.refreshExecutionHistory());
+      assert.equal(harness.latest.backendStatus, 'connected');
+      assert.equal(harness.latest.executionHistoryStatus, state);
+      if (['sign-in', 'denied', 'auth-unavailable'].includes(state)) {
+        assert.deepEqual(harness.latest.executionHistory, []);
+      }
+    }
+    let fulfill;
+    respond = () => new Promise(resolve => { fulfill = resolve; });
+    let pending;
+    await React.act(async () => { pending = harness.latest.refreshExecutionHistory(); });
+    assert.equal(harness.latest.executionHistoryStatus, 'loading');
+    await React.act(async () => { fulfill(Response.json([])); await pending; });
+    assert.equal(harness.latest.executionHistoryStatus, 'ready');
+    assert.deepEqual(harness.latest.executionHistory, []);
+  } finally {
+    await harness.unmount();
+  }
+});
+
+test('switching workflow invalidates late history even when abort is ignored', async () => {
+  const pending = [];
+  let initial = true;
+  const harness = await mountProvider(async (url, init) => {
+    if (String(url).includes('/health')) return health();
+    if (initial) return Response.json([]);
+    return new Promise(resolve => pending.push({resolve, signal: init.signal}));
+  });
+  try {
+    initial = false;
+    let old;
+    await React.act(async () => { old = harness.latest.refreshExecutionHistory(); });
+    await React.act(async () => { harness.latest.resetWorkflow(); });
+    assert.equal(pending[0].signal.aborted, true);
+    assert.equal(harness.latest.executionHistoryStatus, 'loading');
+    await React.act(async () => {
+      pending[1].resolve(Response.json({detail:'Access denied.'}, {status:403}));
+    });
+    await React.act(async () => {
+      pending[0].resolve(Response.json([record('previous-context')]));
+      await old;
+    });
+    assert.equal(harness.latest.executionHistoryStatus, 'denied');
+    assert.deepEqual(harness.latest.executionHistory, []);
+  } finally {
+    await harness.unmount();
+  }
+});

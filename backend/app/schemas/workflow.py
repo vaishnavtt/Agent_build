@@ -1,6 +1,9 @@
 from datetime import datetime
+from enum import Enum
 from typing import List, Dict, Any, Optional, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from app.models.workflow import normalize_workflow_snapshot
 
 NodeType = Literal[
     "Input",
@@ -72,6 +75,10 @@ class WorkflowUpdate(BaseModel):
 
 class WorkflowRead(WorkflowBase):
     id: str
+    status: str = "active"
+    owner_id: str = "default-owner"
+    active_revision_id: Optional[str] = None
+    current_revision_number: int = 1
     is_active: bool
     created_at: datetime
     updated_at: datetime
@@ -92,25 +99,169 @@ class WorkflowValidateResponse(BaseModel):
     metrics: Dict[str, Any] = Field(default_factory=dict)
 
 
-class WorkflowExecutionCreate(BaseModel):
+class WorkflowRevisionRead(BaseModel):
+    id: str
     workflow_id: str
-    status: str = "COMPLETED"
+    revision_number: int
+    version: str
+    snapshot: Dict[str, Any]
+    change_summary: Optional[str] = None
+    created_by: str
+    is_active: bool
+    is_verified: bool
+    last_execution_id: Optional[str] = None
+    created_at: datetime
+
+    @field_validator("snapshot", mode="before")
+    @classmethod
+    def _normalize_snapshot(cls, value: Any) -> Dict[str, Any]:
+        return normalize_workflow_snapshot(value if isinstance(value, dict) else {})
+
+    class Config:
+        from_attributes = True
+
+
+class WorkflowRevisionPromoteRequest(BaseModel):
+    expected_active_revision_id: Optional[str] = None
+    expected_revision_id: Optional[str] = None
+    execution_id: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _require_expected_active_revision_id(self) -> "WorkflowRevisionPromoteRequest":
+        resolved = (
+            self.expected_active_revision_id
+            if self.expected_active_revision_id is not None
+            else self.expected_revision_id
+        )
+        if not isinstance(resolved, str) or not resolved.strip():
+            raise ValueError("expected_active_revision_id is required and cannot be null or empty.")
+        clean = resolved.strip()
+        self.expected_active_revision_id = clean
+        self.expected_revision_id = clean
+        return self
+
+
+class WorkflowRevisionRestoreRequest(BaseModel):
+    expected_active_revision_id: Optional[str] = None
+    expected_revision_id: Optional[str] = None
+    summary: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _require_expected_active_revision_id(self) -> "WorkflowRevisionRestoreRequest":
+        resolved = (
+            self.expected_active_revision_id
+            if self.expected_active_revision_id is not None
+            else self.expected_revision_id
+        )
+        if not isinstance(resolved, str) or not resolved.strip():
+            raise ValueError("expected_active_revision_id is required and cannot be null or empty.")
+        clean = resolved.strip()
+        self.expected_active_revision_id = clean
+        self.expected_revision_id = clean
+        return self
+
+
+class WorkflowExecutionCreate(BaseModel):
+    workflow_id: Optional[str] = None
+    revision_id: Optional[str] = None
+    idempotency_key: Optional[str] = None
+    status: str = "completed"
     input_payload: Optional[Dict[str, Any]] = None
     output_result: Optional[Dict[str, Any]] = None
+    output: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
+    error_code: Optional[str] = None
+    failed_node_id: Optional[str] = None
+    execution_duration: Optional[float] = None
     repair_attempts: int = 0
+    node_logs: Optional[List[Dict[str, Any]]] = None
+    metrics: Optional[Dict[str, Any]] = None
+    token_usage: Optional[Dict[str, Any]] = None
+    ai_provider: Optional[str] = None
+    ai_model: Optional[str] = None
+    estimated_cost: Optional[float] = None
+
+    @model_validator(mode="after")
+    def _sync_output_alias(self) -> "WorkflowExecutionCreate":
+        if self.output_result is None and self.output is not None:
+            self.output_result = self.output
+        return self
+
+
+class WorkflowExecutionUpdate(BaseModel):
+    status: Optional[str] = None
+    output_result: Optional[Dict[str, Any]] = None
+    output: Optional[Dict[str, Any]] = None
+    error_message: Optional[str] = None
+    error_code: Optional[str] = None
+    failed_node_id: Optional[str] = None
+    execution_duration: Optional[float] = None
+    node_logs: Optional[List[Dict[str, Any]]] = None
+    metrics: Optional[Dict[str, Any]] = None
+    token_usage: Optional[Dict[str, Any]] = None
+    ai_provider: Optional[str] = None
+    ai_model: Optional[str] = None
+    estimated_cost: Optional[float] = None
+    completed_at: Optional[datetime] = None
+
+    @model_validator(mode="after")
+    def _sync_output_alias(self) -> "WorkflowExecutionUpdate":
+        if self.output_result is None and self.output is not None:
+            self.output_result = self.output
+        return self
 
 
 class WorkflowExecutionRead(BaseModel):
     id: str
     workflow_id: str
+    revision_id: Optional[str] = None
+    idempotency_key: Optional[str] = None
+    input_digest: Optional[str] = None
+    is_trusted: bool = False
     status: str
     input_payload: Optional[Dict[str, Any]] = None
     output_result: Optional[Dict[str, Any]] = None
+    output: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
+    error_code: Optional[str] = None
+    failed_node_id: Optional[str] = None
+    execution_duration: Optional[float] = None
     repair_attempts: int
+    node_logs: Optional[List[Dict[str, Any]]] = None
+    metrics: Optional[Dict[str, Any]] = None
+    token_usage: Optional[Dict[str, Any]] = None
+    ai_provider: Optional[str] = None
+    ai_model: Optional[str] = None
+    estimated_cost: Optional[float] = None
     started_at: datetime
     completed_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
+
+
+class ExecutionClaimOutcome(str, Enum):
+    NEWLY_CLAIMED = "NEWLY_CLAIMED"
+    IN_PROGRESS = "IN_PROGRESS"
+    COMPLETED = "COMPLETED"
+    CONFLICT = "CONFLICT"
+
+
+class ExecutionClaimRequest(BaseModel):
+    idempotency_key: str = Field(..., min_length=1, max_length=128)
+    revision_id: Optional[str] = None
+    input_payload: Optional[Dict[str, Any]] = None
+    initial_status: str = "running"
+    ai_provider: Optional[str] = None
+    ai_model: Optional[str] = None
+
+
+class ExecutionClaimResponse(BaseModel):
+    outcome: ExecutionClaimOutcome
+    should_dispatch: bool
+    execution_id: Optional[str] = None
+    execution: Optional[WorkflowExecutionRead] = None
+    idempotency_key: str
+    input_digest: str
+    revision_id: Optional[str] = None
+    conflict_reason: Optional[str] = None

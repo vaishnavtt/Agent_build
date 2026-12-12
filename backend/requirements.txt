@@ -8,4 +8,6 @@ pytest-asyncio>=0.23.0
 httpx>=0.27.0,<1.0.0
 python-dotenv>=1.0.1
 jsonschema>=4.23,<5
+alembic>=1.13.0,<2.0.0
+PyJWT[crypto]>=2.9.0,<3.0.0
 -r requirements-langgraph.txt
