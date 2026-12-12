@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import re
-from typing import Any, Callable, Dict, List, Literal, Optional, Protocol, Tuple, runtime_checkable
+from typing import Any, Callable, Dict, List, Literal, Optional, Protocol, Tuple, Union, runtime_checkable
 
 from fastapi import Request
 from pydantic import ValidationError
@@ -37,6 +37,19 @@ class BaselineMutationError(ValueError):
 
 class BaselineReferenceError(ValueError):
     """Raised when a baseline reference or plan readiness state is missing, malformed, or invalid."""
+
+
+class BaselineRegistrationError(ValueError):
+    """Raised when authoritative baseline registration is unavailable or returns an unverified receipt."""
+
+
+@runtime_checkable
+class AuthoritativeBaselineRegistrar(Protocol):
+    """Agreed Member 2 -> Member 1 authoritative baseline registration boundary."""
+
+    def register(self, envelope: Dict[str, Any]) -> Optional[Any]:
+        """Persist the immutable baseline envelope and return its verified identity/digest receipt."""
+        ...
 
 
 _PUBLISHED_ID_RE = re.compile(PUBLISHED_BASELINE_ID_PATTERN)
@@ -431,6 +444,70 @@ def verify_plan_digest_integrity(plan: Any) -> Dict[str, str]:
     return computed
 
 
+def _extract_req_ids(requirements: Optional[Mapping[str, Any]]) -> List[str]:
+    if not isinstance(requirements, Mapping):
+        return []
+    records = requirements.get("requirement_records") or []
+    ids: List[str] = []
+    for item in records:
+        if isinstance(item, Mapping):
+            rid = str(item.get("requirement_id") or "").strip()
+        else:
+            rid = str(getattr(item, "requirement_id", "") or "").strip()
+        if not rid:
+            raise BaselineReferenceError("Every requirement record must carry an explicit non-empty requirement_id.")
+        ids.append(rid)
+    return ids
+
+
+def _extract_ac_ids(acceptance_criteria: Optional[List[Any]]) -> List[str]:
+    ids: List[str] = []
+    for item in acceptance_criteria or []:
+        if isinstance(item, Mapping):
+            cid = str(item.get("criterion_id") or item.get("id") or "").strip()
+        else:
+            cid = str(getattr(item, "criterion_id", None) or getattr(item, "id", None) or "").strip()
+        if not cid:
+            raise BaselineReferenceError("Every acceptance criterion must preserve an explicit criterion_id/id.")
+        ids.append(cid)
+    return ids
+
+
+def _assert_unique_identifiers(ids: List[str], *, label: str) -> None:
+    if len(ids) != len(set(ids)):
+        raise BaselineMutationError(f"Duplicate {label} identifiers detected in baseline payload.")
+
+
+def _assert_ready_plan_fields(data: Mapping[str, Any], *, error_cls: type[Exception] = BaselineReferenceError) -> None:
+    """Validate strict v1.1.0 ready-plan invariants before registration, readback, or generation."""
+    tasks = data.get("tasks")
+    objective = data.get("project_objective")
+    if (
+        data.get("schema_version") != "1.1.0"
+        or data.get("contract_version") != "1.1.0"
+        or data.get("status") != "ready"
+        or data.get("plan_state") != "ready"
+        or data.get("is_valid") is not True
+        or bool(data.get("contradictions"))
+        or bool(data.get("validation_errors"))
+        or bool(data.get("unsupported_capabilities"))
+        or not isinstance(tasks, list)
+        or not tasks
+        or not isinstance(objective, str)
+        or not objective.strip()
+    ):
+        raise error_cls("Execution plan snapshot is incomplete or not in an executable ready state.")
+
+
+def _verify_snapshot_digest_if_full_plan(data: Mapping[str, Any]) -> None:
+    """When a full v1.1.0 execution plan or attached plan_snapshot is supplied, verify its canonical SHA-256."""
+    if isinstance(data.get("plan_snapshot"), Mapping):
+        verify_plan_digest_integrity(dict(data["plan_snapshot"]))
+        return
+    if data.get("schema_version") == "1.1.0" and isinstance(data.get("tasks"), list):
+        verify_plan_digest_integrity(dict(data))
+
+
 def build_authoritative_registration_envelope(plan: Any) -> Dict[str, Any]:
     """
     Build the exact registration payload for Member 1's authoritative store (POST /api/v1/baselines).
@@ -440,21 +517,17 @@ def build_authoritative_registration_envelope(plan: Any) -> Dict[str, Any]:
     validated_plan = (
         plan if isinstance(plan, ExecutionPlanResponse) else ExecutionPlanResponse.model_validate(plan)
     )
-    if (
-        validated_plan.schema_version != "1.1.0"
-        or validated_plan.contract_version != "1.1.0"
-        or validated_plan.status != "ready"
-        or validated_plan.plan_state != "ready"
-        or validated_plan.is_valid is not True
-    ):
-        raise BaselineReferenceError(
-            "Only valid 'ready' official v1.1.0 execution plans can be registered as authoritative baselines."
-        )
-    if validated_plan.contradictions or not validated_plan.tasks:
-        raise BaselineReferenceError("Contradictory or task-empty plans cannot be registered.")
+    snapshot = validated_plan.model_dump(mode="json")
+    _assert_ready_plan_fields(snapshot, error_cls=BaselineReferenceError)
+    if not str(validated_plan.original_text or "").strip():
+        raise BaselineReferenceError("Authoritative registration requires non-empty original requirement text.")
+
+    req_ids = _extract_req_ids(snapshot.get("requirements"))
+    _assert_unique_identifiers(req_ids, label="REQ-*")
+    ac_ids = _extract_ac_ids(snapshot.get("acceptance_criteria"))
+    _assert_unique_identifiers(ac_ids, label="AC*")
 
     verify_plan_digest_integrity(validated_plan)
-    snapshot = validated_plan.model_dump(mode="json")
     baseline_v1 = build_original_requirements_baseline_payload(
         validated_plan, authority="member1_authoritative"
     )
@@ -478,6 +551,63 @@ def build_authoritative_registration_envelope(plan: Any) -> Dict[str, Any]:
     }
 
 
+def register_authoritative_baseline(
+    plan: Any,
+    *,
+    registrar: Optional[Union[AuthoritativeBaselineRegistrar, Callable[[Dict[str, Any]], Optional[Any]]]] = None,
+) -> BaselineReference:
+    """
+    Validate a ready execution plan, build its authoritative registration envelope, submit it
+    to Member 1's registrar boundary, and return (baseline_id, baseline_digest) ONLY after
+    confirmed authoritative persistence matching the canonical digest and identifiers.
+    """
+    envelope = build_authoritative_registration_envelope(plan)
+    if registrar is None:
+        raise BaselineRegistrationError(
+            "Authoritative baseline registrar is unavailable; local baseline identifiers cannot be treated as registered."
+        )
+
+    register_fn = registrar.register if hasattr(registrar, "register") else registrar
+    receipt = register_fn(envelope)
+    if receipt is None:
+        raise BaselineRegistrationError("Authoritative baseline registrar returned no registration receipt.")
+
+    if isinstance(receipt, Mapping):
+        receipt_dict: Dict[str, Any] = dict(receipt)
+    elif hasattr(receipt, "model_dump"):
+        dumped = receipt.model_dump(mode="json")
+        if not isinstance(dumped, Mapping):
+            raise BaselineRegistrationError("Authoritative registration receipt did not serialize to an object.")
+        receipt_dict = dict(dumped)
+    else:
+        receipt_dict = {
+            "baseline_id": getattr(receipt, "baseline_id", None),
+            "baseline_digest": getattr(receipt, "baseline_digest", None),
+        }
+
+    verified = validate_baseline_reference(
+        {
+            "baseline_id": receipt_dict.get("baseline_id"),
+            "baseline_digest": receipt_dict.get("baseline_digest"),
+        },
+        strict_published_format=True,
+        expected_reference={
+            "baseline_id": envelope["baseline_id"],
+            "baseline_digest": envelope["baseline_digest"],
+        },
+    )
+    if "acceptance_criteria" in receipt_dict and receipt_dict["acceptance_criteria"] is not None:
+        if _extract_ac_ids(receipt_dict["acceptance_criteria"]) != _extract_ac_ids(envelope["acceptance_criteria"]):
+            raise BaselineMutationError("Authoritative registrar altered or regenerated acceptance criterion IDs.")
+    if "requirements" in receipt_dict and isinstance(receipt_dict["requirements"], Mapping):
+        if _extract_req_ids(receipt_dict["requirements"]) != _extract_req_ids(envelope["requirements"]):
+            raise BaselineMutationError("Authoritative registrar altered REQ-* requirement identifiers.")
+    if "plan_snapshot" in receipt_dict and receipt_dict["plan_snapshot"] is not None:
+        if receipt_dict["plan_snapshot"] != envelope["plan_snapshot"]:
+            raise BaselineMutationError("Authoritative registrar mutated the execution plan snapshot.")
+    return verified
+
+
 def verify_authorized_plan_readback(submitted_plan: Any, authorized_plan: Any) -> ExecutionPlanResponse:
     """
     Confirm that an authorized readback matches the exact submitted plan identity, digest,
@@ -497,19 +627,71 @@ def verify_authorized_plan_readback(submitted_plan: Any, authorized_plan: Any) -
             else dict(authorized_plan)
         )
     )
+    auth_dict = auth_model.model_dump(mode="json")
+    _assert_ready_plan_fields(submitted_dict, error_cls=BaselineReferenceError)
+    _assert_ready_plan_fields(auth_dict, error_cls=BaselineReferenceError)
     verify_plan_digest_integrity(auth_model)
     validate_baseline_reference(
         {"baseline_id": submitted_dict.get("baseline_id"), "baseline_digest": submitted_dict.get("baseline_digest")},
         strict_published_format=True,
         expected_reference={"baseline_id": auth_model.baseline_id, "baseline_digest": auth_model.baseline_digest},
     )
-    if auth_model.model_dump(mode="json") != submitted_dict:
+    if auth_dict != submitted_dict:
         raise BaselineMutationError("Authorized readback plan does not exactly match submitted plan.")
-    sub_ac_ids = [ac.get("criterion_id") or ac.get("id") for ac in (submitted_dict.get("acceptance_criteria") or [])]
-    auth_ac_ids = [ac.criterion_id or ac.id for ac in auth_model.acceptance_criteria]
+    sub_req_ids = _extract_req_ids(submitted_dict.get("requirements"))
+    auth_req_ids = _extract_req_ids(auth_dict.get("requirements"))
+    if sub_req_ids != auth_req_ids:
+        raise BaselineMutationError("Authorized readback altered REQ-* requirement identifiers.")
+    sub_ac_ids = _extract_ac_ids(submitted_dict.get("acceptance_criteria"))
+    auth_ac_ids = _extract_ac_ids(auth_dict.get("acceptance_criteria"))
     if sub_ac_ids != auth_ac_ids:
         raise BaselineMutationError("Authorized readback altered or regenerated acceptance criterion IDs.")
     return auth_model
+
+
+def verify_revision_baseline_binding(
+    revision_or_workflow: Any,
+    *,
+    expected_workflow_id: Optional[str] = None,
+    expected_revision_id: Optional[str] = None,
+    expected_baseline_reference: Optional[Any] = None,
+) -> BaselineReference:
+    """
+    Verify workflow/revision identity and ensure its requirements_baseline binding matches both
+    its snapshot metadata reference and any expected authoritative baseline reference.
+    """
+    if isinstance(revision_or_workflow, Mapping):
+        workflow_id = revision_or_workflow.get("workflow_id")
+        revision_id = revision_or_workflow.get("id") or revision_or_workflow.get("revision_id")
+        req_baseline = revision_or_workflow.get("requirements_baseline")
+        snapshot = revision_or_workflow.get("snapshot")
+    else:
+        workflow_id = getattr(revision_or_workflow, "workflow_id", None)
+        revision_id = getattr(revision_or_workflow, "id", None) or getattr(revision_or_workflow, "revision_id", None)
+        req_baseline = getattr(revision_or_workflow, "requirements_baseline", None)
+        snapshot = getattr(revision_or_workflow, "snapshot", None)
+
+    if expected_workflow_id is not None and workflow_id != expected_workflow_id:
+        raise BaselineReferenceError(
+            f"Revision workflow_id '{workflow_id}' does not match expected workflow '{expected_workflow_id}'."
+        )
+    if expected_revision_id is not None and revision_id != expected_revision_id:
+        raise BaselineReferenceError(
+            f"Revision identity '{revision_id}' does not match expected revision '{expected_revision_id}'."
+        )
+
+    bound = validate_baseline_reference(
+        req_baseline,
+        strict_published_format=True,
+        expected_reference=expected_baseline_reference,
+        require_presence=True,
+    )
+    if isinstance(snapshot, Mapping):
+        snap_ref = extract_baseline_reference_from_canonical_graph(
+            dict(snapshot), strict_published_format=True, require_presence=True
+        )
+        validate_baseline_reference(snap_ref, expected_reference=bound)
+    return bound
 
 
 def project_member5_structured_requirements(plan_or_payload: Any) -> Dict[str, Any]:
@@ -525,15 +707,19 @@ def project_member5_structured_requirements(plan_or_payload: Any) -> Dict[str, A
         {"baseline_id": baseline_id, "baseline_digest": baseline_digest},
         strict_published_format=True,
     )
+    _verify_snapshot_digest_if_full_plan(data)
+    source = dict(data["plan_snapshot"]) if isinstance(data.get("plan_snapshot"), Mapping) else data
+    _extract_req_ids(source.get("requirements"))
+    _extract_ac_ids(source.get("acceptance_criteria"))
     return {
         "baseline_id": baseline_id,
         "baseline_digest": baseline_digest,
-        "original_text": data.get("original_text") or "",
-        "project_objective": data.get("project_objective") or "",
-        "requirements": data.get("requirements") or {},
-        "acceptance_criteria": list(data.get("acceptance_criteria") or []),
-        "edge_cases": list(data.get("edge_cases") or []),
-        "test_scenarios": list(data.get("test_scenarios") or []),
+        "original_text": source.get("original_text") or "",
+        "project_objective": source.get("project_objective") or "",
+        "requirements": source.get("requirements") or {},
+        "acceptance_criteria": list(source.get("acceptance_criteria") or []),
+        "edge_cases": list(source.get("edge_cases") or []),
+        "test_scenarios": list(source.get("test_scenarios") or []),
     }
 
 
@@ -544,20 +730,34 @@ def project_member6_original_requirements(plan_or_payload: Any) -> OriginalRequi
         if hasattr(plan_or_payload, "model_dump")
         else dict(plan_or_payload)
     )
-    baseline_id = str(data.get("baseline_id") or "")
-    baseline_digest = str(data.get("baseline_digest") or "")
+    ref = validate_baseline_reference(
+        {"baseline_id": data.get("baseline_id"), "baseline_digest": data.get("baseline_digest")},
+        strict_published_format=True,
+    )
+    _verify_snapshot_digest_if_full_plan(data)
+    source = dict(data["plan_snapshot"]) if isinstance(data.get("plan_snapshot"), Mapping) else data
+    ac_ids = _extract_ac_ids(source.get("acceptance_criteria"))
+    _assert_unique_identifiers(ac_ids, label="AC*")
     criteria = tuple(
         OriginalCriterionRecord(
-            criterion_id=str(ac.get("criterion_id") or ac.get("id") or f"AC{idx}"),
+            criterion_id=cid,
             description=str(ac.get("description") or ac.get("criteria") or ac.get("assertion") or ""),
         )
-        for idx, ac in enumerate(data.get("acceptance_criteria") or [], start=1)
+        for cid, ac in zip(ac_ids, source.get("acceptance_criteria") or [])
+    )
+    orig_req = source.get("original_requirements") if isinstance(source.get("original_requirements"), Mapping) else {}
+    description = str(
+        source.get("original_text")
+        or orig_req.get("original_text")
+        or source.get("project_objective")
+        or orig_req.get("project_objective")
+        or ""
     )
     return OriginalRequirementsRecord(
-        description=str(data.get("original_text") or data.get("project_objective") or ""),
+        description=description,
         acceptance_criteria=criteria,
-        baseline_id=baseline_id,
-        baseline_digest=baseline_digest,
+        baseline_id=ref.baseline_id,
+        baseline_digest=ref.baseline_digest,
     )
 
 
@@ -577,11 +777,15 @@ def to_member5_structured_requirements_input(plan_or_payload: Any):
         {"baseline_id": data.get("baseline_id"), "baseline_digest": data.get("baseline_digest")},
         strict_published_format=True,
     )
+    _verify_snapshot_digest_if_full_plan(data)
+    if isinstance(data.get("plan_snapshot"), Mapping) and isinstance(data["plan_snapshot"].get("requirements"), Mapping):
+        data = dict(data["plan_snapshot"])
 
     if isinstance(data.get("original_requirements"), dict) and "structured_requirements" in data:
         orig_req = data["original_requirements"]
         objective = str(orig_req.get("project_objective") or orig_req.get("original_text") or "")
         structured_reqs = list(data.get("structured_requirements") or [])
+        _extract_req_ids({"requirement_records": structured_reqs})
         requirements_dict = {
             "inputs": list(orig_req.get("inclusions") or []),
             "processing": [
@@ -593,9 +797,10 @@ def to_member5_structured_requirements_input(plan_or_payload: Any):
             "requirement_records": structured_reqs,
         }
         raw_ac = list(data.get("acceptance_criteria") or [])
+        ac_ids = _extract_ac_ids(raw_ac)
         normalized_ac = [
             {
-                "id": str(ac.get("id") or ac.get("criterion_id") or f"AC{idx}"),
+                "id": cid,
                 "requirement_id": ac.get("requirement_id"),
                 "criteria": str(ac.get("criteria") or ac.get("assertion") or ac.get("description") or ""),
                 "description": str(ac.get("description") or ""),
@@ -604,18 +809,21 @@ def to_member5_structured_requirements_input(plan_or_payload: Any):
                 "operator": ac.get("operator"),
                 "expected_type": (ac.get("expected") or {}).get("type") if isinstance(ac.get("expected"), dict) else None,
             }
-            for idx, ac in enumerate(raw_ac, start=1)
+            for cid, ac in zip(ac_ids, raw_ac)
         ]
     else:
         objective = str(data.get("project_objective") or data.get("original_text") or "")
         requirements_dict = dict(data.get("requirements") or {})
+        _extract_req_ids(requirements_dict)
+        raw_ac = list(data.get("acceptance_criteria") or [])
+        ac_ids = _extract_ac_ids(raw_ac)
         normalized_ac = [
             {
                 **dict(ac),
-                "id": str(ac.get("id") or ac.get("criterion_id") or f"AC{idx}"),
+                "id": cid,
                 "criteria": str(ac.get("criteria") or ac.get("assertion") or ac.get("description") or ""),
             }
-            for idx, ac in enumerate(list(data.get("acceptance_criteria") or []), start=1)
+            for cid, ac in zip(ac_ids, raw_ac)
         ]
 
     normalized_ts = [
@@ -745,39 +953,14 @@ class Member1AuthorizedPlanAdapter:
 
         snapshot = self._extract_snapshot_dict(stored)
         # Validate raw envelope readiness fields BEFORE Pydantic defaults/alias sync can repair missing values
-        if (
-            snapshot.get("schema_version") != "1.1.0"
-            or snapshot.get("contract_version") != "1.1.0"
-            or snapshot.get("status") != "ready"
-            or snapshot.get("plan_state") != "ready"
-            or snapshot.get("is_valid") is not True
-            or bool(snapshot.get("contradictions"))
-            or bool(snapshot.get("validation_errors"))
-            or bool(snapshot.get("unsupported_capabilities"))
-            or not isinstance(snapshot.get("tasks"), list)
-            or not snapshot["tasks"]
-            or not isinstance(snapshot.get("project_objective"), str)
-            or not snapshot["project_objective"].strip()
-        ):
-            raise PermissionError("Stored execution plan snapshot is incomplete or not in an executable ready state.")
+        _assert_ready_plan_fields(snapshot, error_cls=PermissionError)
 
         try:
             plan = ExecutionPlanResponse.model_validate(snapshot)
         except (ValidationError, TypeError, ValueError) as exc:
             raise PermissionError(f"Stored execution plan snapshot failed schema validation: {exc}") from exc
 
-        if (
-            plan.schema_version != "1.1.0"
-            or plan.contract_version != "1.1.0"
-            or plan.status != "ready"
-            or plan.plan_state != "ready"
-            or plan.is_valid is not True
-            or bool(plan.contradictions)
-            or bool(plan.validation_errors)
-            or bool(plan.unsupported_capabilities)
-            or not plan.tasks
-        ):
-            raise PermissionError("Stored execution plan snapshot is not in an executable ready state.")
+        _assert_ready_plan_fields(plan.model_dump(mode="json"), error_cls=PermissionError)
 
         if plan.baseline_id != baseline_id or plan.baseline_digest != baseline_digest:
             raise PermissionError("Stored baseline identity or digest does not match requested reference.")
