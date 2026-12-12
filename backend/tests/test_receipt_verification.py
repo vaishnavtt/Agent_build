@@ -11,7 +11,7 @@ from app.schemas.testing import TestCaseSchema as Member5TestCase, TypedOutputAs
 from app.services.member4_execution_adapter import _input_digest
 from app.services.official_plan_assembly import analyze_offline, generate_verified_plan
 from app.services.repair.consumer_adapter import RegisteredCandidateRun
-from app.services.repair.graph_policy import canonical, fingerprint
+from app.services.repair.graph_policy import canonical, fingerprint, read_graph
 from app.services.repair.receipt_verification import (
     ImmutableTestDefinition,
     ReceiptBackedRecoveryVerification,
@@ -251,3 +251,100 @@ def test_multi_input_baseline_needs_case_specific_receipts(setup):
     )
     setup.readers.receipts[alternate.execution_id] = alternate
     assert setup.verifier.verify(setup.candidate, setup.baseline) is None
+
+
+@pytest.mark.parametrize("defect", [
+    None, "missing", "missing-receipt", "wrong-input", "wrong-definition", "wrong-graph",
+    "failed-output", "wrong-owner", "wrong-revision", "wrong-baseline", "reused-receipt",
+])
+def test_distinct_inputs_require_case_specific_receipts(setup, defect):
+    from app.services.repair.receipt_verification import RegisteredCaseExecution
+
+    readers = setup.readers
+    record = readers.candidate
+    case = setup.regression.case.model_copy(update={"sample_input": {"text": "\u0d2e\u0d32\u0d2f\u0d3e\u0d33\u0d02 \U0001f680", "options": [None, True, 1, 2.5, ""]}})
+    regression = replace(setup.regression, case=case, digest=compute_test_definition_digest(case))
+    readers.baseline = replace(readers.baseline, definitions=(setup.failed, regression))
+    digest = _input_digest(case.sample_input)
+    scope = setup.scope.model_copy(update={"execution_run_id": "original-second"})
+    second = replace(record, original_scope=scope, execution=CandidateExecution(run_id="candidate-second", status="passed"))
+    readers.receipts["original-second"] = ControlledReceipt("original-second", "original", digest, {"format": "plain"})
+    readers.receipts["candidate-second"] = ControlledReceipt(
+        "candidate-second", "candidate",
+        readers.receipts["candidate-run"].input_digest if defect == "wrong-input" else digest,
+        {"format": "incorrect" if defect == "failed-output" else "plain"},
+    )
+    original_digest = fingerprint(read_graph(record.original))
+    cases = {
+        definition.reference: RegisteredCaseExecution(
+            setup.scope, definition.reference, definition.digest, readers.baseline.requirements_reference,
+            original_digest, run,
+        )
+        for definition, run in ((setup.failed, record), (regression, second))
+    }
+    if defect == "missing":
+        del cases[regression.reference]
+    if defect == "wrong-definition":
+        cases[regression.reference] = replace(cases[regression.reference], definition_digest=setup.failed.digest)
+    if defect == "wrong-graph":
+        cases[regression.reference] = replace(cases[regression.reference], original_graph_digest="0" * 64)
+    if defect == "missing-receipt":
+        del readers.receipts["candidate-second"]
+    if defect == "wrong-owner":
+        receipt = readers.receipts["candidate-second"]
+        readers.receipts["candidate-second"] = replace(receipt, owner_id="other")
+    if defect == "wrong-revision":
+        receipt = readers.receipts["candidate-second"]
+        readers.receipts["candidate-second"] = replace(receipt, workflow_revision_id="other")
+    if defect == "wrong-baseline":
+        association = cases[regression.reference]
+        cases[regression.reference] = replace(association, requirements_reference=("other", "0" * 64))
+    if defect == "reused-receipt":
+        cases[regression.reference] = replace(cases[regression.reference], run=record)
+    verifier = ReceiptBackedRecoveryVerification(
+        setup.principal, readers, setup.assertions, case_runs=SimpleNamespace(get_case_runs=lambda *_: cases),
+    )
+    evidence = verifier.verify(setup.candidate, setup.baseline)
+    if defect is None:
+        assert evidence.result.status == VerificationStatus.PASSED
+    elif defect == "failed-output":
+        assert evidence.result.status == VerificationStatus.FAILED
+    else:
+        assert evidence is None
+
+
+@pytest.mark.parametrize("defect", [None, "subject", "graph", "run", "input", "unsafe"])
+def test_isolated_candidate_consumer_checks_registration_and_terminal_result(setup, defect):
+    import asyncio
+
+    from app.services.repair.candidate_execution import CandidateRegistration, IsolatedCandidateConsumer
+    from app.services.repair.graph_policy import read_graph
+
+    record = setup.readers.candidate
+    registration = CandidateRegistration(
+        setup.scope, "other" if defect == "subject" else "owner", record.original,
+        "0" * 64 if defect == "graph" else fingerprint(read_graph(record.original)),
+        record.candidate, setup.readers.baseline.requirements_reference,
+    )
+    calls = []
+
+    def gate(graph):
+        if defect == "unsafe":
+            raise ValueError("Side effects forbidden")
+
+    async def runner(**request):
+        calls.append(request)
+        return SimpleNamespace(
+            run_id=setup.scope.execution_run_id if defect == "run" else "fresh-run",
+            workflow_id=request["workflow_id"], candidate_revision_id=request["candidate_revision_id"],
+            input_digest="wrong" if defect == "input" else _input_digest(request["inputs"]), status="SUCCESS",
+        )
+
+    consumer = IsolatedCandidateConsumer(lambda *_: registration, gate, runner)
+    request = consumer.execute(setup.principal, setup.scope, setup.candidate, {"text": "echo"})
+    if defect is None:
+        assert asyncio.run(request).run_id == "fresh-run"
+    else:
+        with pytest.raises((PermissionError, ValueError)):
+            asyncio.run(request)
+    assert bool(calls) == (defect in (None, "run", "input"))
