@@ -6,6 +6,17 @@
 - **Original Member 2 Published Branch:** `member-2` (`1ad5aeee4a27d296610ea95ffc4bcfe18244d5e7` / `4d98a026a8ee930768a5a636dab510a5e75904fc`)
 - **Milestone Targets:** December 14, 2026 (Authorized Echo Milestone) / December 18, 2026 (Final Release)
 
+### Latest Verified Remote Branch SHAs (`git fetch --all --prune`)
+| Branch | Verified Remote SHA | Summary |
+|---|---|---|
+| `origin/integration/member1-fixes` | `3c035d8471260990b882747024d32d00f8b5e82c` | Execution claim/receipt fields (`005`) + Supabase JWT auth; **no baseline tables/routes yet** |
+| `origin/integration/member2-fixes` | `a813ad28e1a61435444aca9da52bfadfbef5db2c` *(parent of this doc update)* | M1 adapter, real M5/M6 projections, 50/50 focused tests |
+| `origin/integration/member3-fixes` | `a84d3b8f3fd7246704fd0f8032b3fd290a4f2396` | Frontend generation & canonical carrier |
+| `origin/integration/member4-fixes` | `181baf7339954288206120b26da86d8849b49f00` | M4 authorized execution/ledger blockers (`docs/MEMBER4_AUTHORIZED_EXECUTION_INTEGRATION.md`) |
+| `origin/integration/member5-fixes` | `9993b2ab1e07f1fb589185e10519ea7383039d84` | Reliability lab evidence & readiness fixes |
+| `origin/integration/member6-fixes` | `333c7e7700de4d4fd86f0ebbfc18f9cf574341f5` | Receipt-backed repair verification (merged at `4e0fd3c`) |
+| `origin/integration/assembly-dec10` | `4e0fd3cff9b7c6bb6eb90498697252051949a927` | Common integration target (`d1a998a` in ancestry) |
+
 ---
 
 ## 1. What Was Already Integrated vs. What Was Completed on `integration/member2-fixes`
@@ -44,11 +55,11 @@
 
 | Dependency | Responsible Owner | Current Status on `integration/assembly-dec10` (`4e0fd3c`) | Interface & Required Action |
 |---|---|---|---|
-| **M1 Authoritative Baseline Persistence, Registration & Readback** | **Member 1** | **Blocked on integration branch** (`origin/integration/member1-fixes` @ `3c035d8` adds `executions` & `003..005` + Supabase Auth, but lacks `requirement_baselines`, `POST /api/v1/baselines`, and `app.state.authorized_plan_reader`; M1 baseline work on `feat/m2-backend-workflow-crud` is uncommitted/unmerged) | Mount M1 `requirement_baselines` + `workflow_baseline_bindings`, `POST /api/v1/baselines`, `GET /api/v1/workflows/{id}/revisions/{rev}/baseline`, preserve `requirements_baseline` in `WorkflowCreate`/`WorkflowRead`/revisions, and wire `app.state.authorized_plan_reader` returning an object with `.model_dump(mode="json") -> dict` compatible with `AuthorizedPlanSource.read(request, baseline_id, baseline_digest)` & `official_plan_assembly.generate_verified_plan`. **Note:** Because `origin/integration/member1-fixes` uses Alembic revisions `003`–`005`, M1's baseline migration must be renumbered `006` (`down_revision = '005_execution_claim_and_receipt_fields'`) when merged. |
-| **M3 Official Generation, Save & Frontend** | **Member 3** | **Internal composition verified; public route fail-closed at M1 boundary** (`official_generation.py` & `WorkflowGenerator` pass) | Expected protocol mismatch noted: `official_generation.py` checks `app.state.authorized_plan_reader` (`AuthorizedPlanReader`), while M2/M1 handoffs name `AuthorizedPlanSource` (`authorized_plan_reader` attribute). Also `generate_verified_plan` calls `authorized_plan.model_dump(mode="json")`, so M1's reader must return `ExecutionPlanResponse` or a dict-wrapper implementing `.model_dump(mode="json")`. Save-time workflow persistence and protected frontend files still depend on M1/M3 integration. |
-| **M4 Durable Scoped Execution & Receipts** | **Member 4** | **Blocked by upstream M1/M4 persistence** | Execute persisted authorized Echo revision with server-issued idempotency key and persist restart-safe terminal receipt/logs tied to `(workflow_id, revision_id)`. |
-| **M5 Criteria Consumer & Assertions** | **Member 5** | **Contract compatible in isolation; blocked on M1/M4 runtime** | Consume `project_member5_structured_requirements` / M1 scoped baseline lookup preserving untouched `REQ-*` and `AC*` IDs; persist revision/run/digest-bound assertions for Dec 14 milestone. |
-| **M6 Recovery Original Requirements** | **Member 6** | **Contract compatible in isolation; repair bindings unconfigured** | Bind `RequirementsSource.get_original_requirements(workflow_id, revision_id)` to M1 authoritative scoped lookup and retain immutable `metadata.requirements_baseline` and `OriginalRequirementsRecord` criteria without regeneration. |
+| **M1 Authoritative Baseline Persistence, Registration & Readback** | **Member 1** | **Blocked on `origin/integration/member1-fixes` (`3c035d8`) & `integration/assembly-dec10` (`4e0fd3c`)** (`3c035d8` adds Supabase JWT auth, `workflow_revisions`, `executions`, and migrations `003`–`005`, but **lacks** `RequirementBaselineModel`, `WorkflowBaselineBindingModel`, migration `006`, baseline endpoints, workflow/revision `requirements_baseline`, and `app.state.authorized_plan_reader`; Alan's baseline prototype remains uncommitted on local `feat/m2-backend-workflow-crud`) | Implement & push onto `integration/member1-fixes`: (1) `RequirementBaselineModel` & `WorkflowBaselineBindingModel` in `backend/app/models/workflow.py`, (2) Alembic `006_immutable_requirements_baseline` (`down_revision = "005_execution_claim_and_receipt_fields"`), (3) `POST /api/v1/baselines`, `GET /api/v1/baselines/{baseline_id}`, `GET /api/v1/workflows/{workflow_id}/revisions/{revision_id}/baseline`, (4) `requirements_baseline` in `schemas/workflow.py` (`WorkflowBase`/`Create`/`Update`/`Read`/`RevisionRead`) & `WorkflowService` (`create_workflow`, `update_workflow`, `promote_revision`, `restore_revision`), and (5) `app.state.authorized_plan_reader` in `backend/app/main.py` using `Member1AuthorizedPlanAdapter` (returning `ExecutionPlanResponse` `1.1.0` with `.model_dump(mode="json")`). |
+| **M3 Official Generation, Save & Frontend** | **Member 3** | **In-memory DTO / React Flow / canonical graph verified; save/reload blocked at M1 persistence** (`WorkflowGenerator` passes; `POST /api/v1/workflows/generate` fails closed with `503`) | Keep `official_generation.py` `app.state.authorized_plan_reader` (`AuthorizedPlanReader`) aligned with `AuthorizedPlanSource.read(request, baseline_id, baseline_digest)` and test `POST /api/v1/workflows/generate` → `POST /api/v1/workflows` → reload → revision updates once Member 1 adds `requirements_baseline` persistence. |
+| **M4 Durable Scoped Execution & Receipts** | **Member 4** | **Blocked on assembly integration** (`origin/integration/member4-fixes` @ `181baf7` documents unbound host/ledger seams; M1 `3c035d8` execution claim/receipt routes are not yet merged into `assembly-dec10`) | Wire server-issued execution receipts bound to `(workflow_id, revision_id)` with owner checks (`403`) and restart-safe readback once M1 baseline/revision persistence lands on `assembly-dec10`. |
+| **M5 Criteria Consumer & Assertions** | **Member 5** | **Schema-verified via `to_member5_structured_requirements_input`; runtime blocked on M1/M4** (`origin/integration/member5-fixes` @ `9993b2a`) | Load authoritative `StructuredRequirementsInput` via Member 1 scoped retrieval and bind persisted assertion outcomes to `(workflow_id, revision_id, baseline_digest)`. |
+| **M6 Recovery Original Requirements** | **Member 6** | **Dataclass & canonical `_baseline()` verified (`to_member6_original_requirements`); live `RequirementsSource` unbound** (`origin/integration/member6-fixes` @ `333c7e7`) | Wire `RequirementsSource.get_original_requirements(workflow_id, revision_id)` in `backend/app/services/repair/integration.py` to Member 1's authoritative scoped lookup without regenerating criteria. |
 
 ---
 
@@ -64,7 +75,10 @@
 
 ### Final Verification Results
 
-- **Focused Member 2 & Integration Suite:** `50 passed in 6.57s` (exit code `0`)
-- **Full Backend Suite:** `481 passed, 2 skipped in 11.29s` (exit code `0`)
-- **Verification Branch:** `integration/member2-fixes`
+- **Focused Command:** `python -B -m pytest backend/tests/test_strict_plan_validation.py backend/tests/test_gemini_modern_boundary.py backend/tests/test_requirements_baseline_graph_preservation.py backend/tests/test_member2_authoritative_integration.py backend/tests/test_official_plan_assembly.py backend/tests/test_integrated_graph_services.py -q -p no:cacheprovider` → **`50 passed in 6.57s`** (`exit code 0`)
+- **Full Backend Command:** `python -B -m pytest backend/tests -q -p no:cacheprovider` → **`481 passed, 2 skipped in 11.29s`** (`exit code 0`)
+- **Production vs. Harness Distinction:**
+  - *Real common-app DB checks (`test_8_real_common_app_db_save_and_missing_member1_baseline_gap`):* Verified `POST /api/v1/workflows` & `GET` persist nodes/edges in real SQLite, while confirming `/api/v1/baselines/{id}` returns `404`, `/api/v1/workflows/generate` returns `503`, and `WorkflowRead` omits `requirements_baseline`.
+  - *Harness/Unit tests (`test_4`, `test_7`):* Simulated Member 1 SQLite lookup + `Member1AuthorizedPlanAdapter` verified `201` Echo generation, repeat/restart readback, `403`, `404`, `409`, and fail-closed behavior; real end-to-end production baseline + M4/M5/M6 runtime verification awaits Alan's `Member 1` merge.
+- **Verification Branch:** `integration/member2-fixes` (code verified at `a813ad2`)
 - **Skipped Tests Note:** The two skipped tests are the existing upstream skips in `backend/tests/test_member6_evidence_preparation.py` (`test_published_failed_receipt_scope_and_non_equivalent_code` and `test_published_rerun_evidence_requires_exact_snapshot_case_and_definition`).
