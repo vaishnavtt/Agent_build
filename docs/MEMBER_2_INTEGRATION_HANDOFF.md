@@ -10,7 +10,7 @@
 | Branch | Verified Remote SHA | Summary |
 |---|---|---|
 | `origin/integration/member1-fixes` | `3c035d8471260990b882747024d32d00f8b5e82c` | Execution claim/receipt fields (`005`) + Supabase JWT auth; **no baseline tables/routes yet** |
-| `origin/integration/member2-fixes` | `a813ad28e1a61435444aca9da52bfadfbef5db2c` *(parent of this doc update)* | M1 adapter, real M5/M6 projections, 50/50 focused tests |
+| `origin/integration/member2-fixes` | `b5b82c5374f2501cf830affa1164cefa2f06fc4e` *(parent of this doc update)* | M1 adapter hardening (`_extract_snapshot_dict`, pre/post-validation gates), M5/M6 projections, 482/482 non-skipped backend tests |
 | `origin/integration/member3-fixes` | `a84d3b8f3fd7246704fd0f8032b3fd290a4f2396` | Frontend generation & canonical carrier |
 | `origin/integration/member4-fixes` | `181baf7339954288206120b26da86d8849b49f00` | M4 authorized execution/ledger blockers (`docs/MEMBER4_AUTHORIZED_EXECUTION_INTEGRATION.md`) |
 | `origin/integration/member5-fixes` | `9993b2ab1e07f1fb589185e10519ea7383039d84` | Reliability lab evidence & readiness fixes |
@@ -37,10 +37,23 @@
    - Added `BaselineReferenceError`, `BaselineMutationError`, `validate_baseline_reference`, `extract_baseline_reference_from_flat_dto`, `extract_baseline_reference_from_react_flow`, `extract_baseline_reference_from_canonical_graph`, `assert_baseline_preserved_across_stages`.
    - Added `verify_plan_digest_integrity`, `build_authoritative_registration_envelope`, `verify_authorized_plan_readback` (enforcing untouched `1.1.0` / `1.0.0` plans, immutable `REQ-*` and `AC*` IDs, zero digest recalculation on readback, zero criteria regeneration).
    - Added `project_member5_structured_requirements`, `to_member5_structured_requirements_input` (`app.schemas.testing.StructuredRequirementsInput`), `project_member6_original_requirements`, `to_member6_original_requirements` (`app.services.repair.diagnosis.OriginalRequirements`), and fail-closed `Member1AuthorizedPlanAdapter` (`AuthorizedPlanSource` / `AuthorizedPlanReader` adapter).
+   - Hardened `Member1AuthorizedPlanAdapter.read` (`b5b82c5`) against malformed, corrupted, incomplete, or non-ready stored snapshots:
+     1. `_extract_snapshot_dict(stored)` safely handles JSON strings, nested string `plan_snapshot` payloads, Pydantic models, and mappings.
+     2. Malformed JSON strings, non-object JSON (lists/scalars), and unsupported snapshot types are rejected with `PermissionError`.
+     3. Raw snapshot readiness is checked before Pydantic validation (preventing default/alias backfill from silently repairing corrupted fields).
+     4. Required `schema_version == "1.1.0"` and `contract_version == "1.1.0"` are validated.
+     5. `status` and `plan_state` must both equal `"ready"`.
+     6. `is_valid` must strictly be `True`.
+     7. `contradictions`, `validation_errors`, and `unsupported_capabilities` must be empty.
+     8. `tasks` must be a non-empty list.
+     9. `project_objective` must be a non-empty string.
+     10. Post-validation readiness, `baseline_id`/`baseline_digest`, and SHA-256 `verify_plan_digest_integrity` are rechecked.
+     11. Existing HTTP error behavior is preserved (`503` unconfigured reader, `403` cross-owner / invalid snapshot, `404` missing baseline, `409` plan mismatch).
+     12. Database outages and lookup programming exceptions are never masked as `PermissionError`.
 4. **Member 2 Regression & Integration Tests:**
    - Transferred `backend/tests/test_strict_plan_validation.py` and `backend/tests/test_gemini_modern_boundary.py`.
    - Adapted `backend/tests/test_requirements_baseline_graph_preservation.py` directly against `app.services.workflow.generator` + `prepare_official_plan`.
-   - Added `backend/tests/test_member2_authoritative_integration.py` covering Echo `1.1.0` + `1.0.0`, contradictions (`422`), fail-closed `503`, `AuthorizedPlanSource.read(...)` end-to-end (`201`, repeat reads, restart-safe SQLite readback, `403` cross-owner denial, `404` missing, `409` tamper), real Member 5/6 model projections (`StructuredRequirementsInput`, `OriginalRequirements`, `consumer_adapter._baseline`), and real `/api/v1/workflows` SQLite persistence gap verification.
+   - Added `backend/tests/test_member2_authoritative_integration.py` covering Echo `1.1.0` + `1.0.0`, contradictions (`422`), fail-closed `503`, `AuthorizedPlanSource.read(...)` end-to-end (`201`, repeat reads, restart-safe SQLite readback, `403` cross-owner denial, `404` missing, `409` tamper), real Member 5/6 model projections (`StructuredRequirementsInput`, `OriginalRequirements`, `consumer_adapter._baseline`), real `/api/v1/workflows` SQLite persistence gap verification (`test_8`), and snapshot hardening regression coverage (`test_9_authorized_plan_adapter_hardening_rejects_corrupt_and_nonready_snapshots`).
 
 ---
 
@@ -75,10 +88,13 @@
 
 ### Final Verification Results
 
-- **Focused Command:** `python -B -m pytest backend/tests/test_strict_plan_validation.py backend/tests/test_gemini_modern_boundary.py backend/tests/test_requirements_baseline_graph_preservation.py backend/tests/test_member2_authoritative_integration.py backend/tests/test_official_plan_assembly.py backend/tests/test_integrated_graph_services.py -q -p no:cacheprovider` → **`50 passed in 6.57s`** (`exit code 0`)
-- **Full Backend Command:** `python -B -m pytest backend/tests -q -p no:cacheprovider` → **`481 passed, 2 skipped in 11.29s`** (`exit code 0`)
-- **Production vs. Harness Distinction:**
-  - *Real common-app DB checks (`test_8_real_common_app_db_save_and_missing_member1_baseline_gap`):* Verified `POST /api/v1/workflows` & `GET` persist nodes/edges in real SQLite, while confirming `/api/v1/baselines/{id}` returns `404`, `/api/v1/workflows/generate` returns `503`, and `WorkflowRead` omits `requirements_baseline`.
-  - *Harness/Unit tests (`test_4`, `test_7`):* Simulated Member 1 SQLite lookup + `Member1AuthorizedPlanAdapter` verified `201` Echo generation, repeat/restart readback, `403`, `404`, `409`, and fail-closed behavior; real end-to-end production baseline + M4/M5/M6 runtime verification awaits Alan's `Member 1` merge.
-- **Verification Branch:** `integration/member2-fixes` (code verified at `a813ad2`)
+- **Focused Suite (`b5b82c5374f2501cf830affa1164cefa2f06fc4e`):** `python -B -m pytest backend/tests/test_member2_authoritative_integration.py backend/tests/test_official_plan_assembly.py backend/tests/test_strict_plan_validation.py -q -p no:cacheprovider` → **`24 passed in 6.60s`** (`exit code 0`)
+- **Full Backend Suite (`b5b82c5374f2501cf830affa1164cefa2f06fc4e`):** `python -B -m pytest backend/tests -q -p no:cacheprovider` → **`482 passed, 2 skipped in 11.51s`** (`exit code 0`)
+- **Diff & Hygiene Check:** `git diff --check` passed (`exit code 0`)
+- **Verification Layer Separation:**
+  - *Completed Member 2 implementation (`9ad42ee`, `a813ad2`, `b5b82c5`):* Schema `1.1.0`/`1.0.0` planners & envelopes, canonical UTF-8 SHA-256 verification, `AuthorizedPlanSource` / `Member1AuthorizedPlanAdapter` defensive hardening, Member 5/6 model projections, and strict workflow graph validation.
+  - *Locally verified functionality:* Official Echo `1.1.0` + `1.0.0`, strict component/DAG/approval validation (`test_strict_plan_validation.py`), Gemini SDK boundary (`test_gemini_modern_boundary.py`), canonical `metadata.requirements_baseline` graph preservation (`test_requirements_baseline_graph_preservation.py`), and `test_9_authorized_plan_adapter_hardening_rejects_corrupt_and_nonready_snapshots`.
+  - *Isolated / simulated integration verification:* Simulated SQLite test-harness `AuthorizedPlanSource` & `Member1AuthorizedPlanAdapter` runs (`test_4`, `test_7`, `test_9`) verifying `201`, repeat/restart readback, `403`, `404`, `409`, and outage non-masking.
+  - *Production functionality still blocked by upstream dependencies:* Real common-app checks (`test_8`) confirm `/api/v1/baselines/{id}` returns `404`, `/api/v1/workflows/generate` fails closed with `503` (unwired `app.state.authorized_plan_reader`), and `WorkflowRead` drops `requirements_baseline`; full production DB-backed Echo persistence (M1), save/reload/revision binding (M1/M3), durable receipts (M4), persisted assertions (M5), and live `RequirementsSource` lookup (M6) remain **BLOCKED** pending upstream merges.
+- **Verification Branch:** `integration/member2-fixes` (latest hardened code commit: `b5b82c5374f2501cf830affa1164cefa2f06fc4e`)
 - **Skipped Tests Note:** The two skipped tests are the existing upstream skips in `backend/tests/test_member6_evidence_preparation.py` (`test_published_failed_receipt_scope_and_non_equivalent_code` and `test_published_rerun_evidence_requires_exact_snapshot_case_and_definition`).
