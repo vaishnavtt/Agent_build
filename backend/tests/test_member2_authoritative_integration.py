@@ -34,6 +34,7 @@ from app.services.baseline_payload import (
     BaselineMutationError,
     BaselineReferenceError,
     CanonicalSerializationError,
+    Member1AuthorizedPlanAdapter,
     build_authoritative_registration_envelope,
     build_original_requirements_baseline_payload,
     canonical_json,
@@ -41,11 +42,16 @@ from app.services.baseline_payload import (
     compute_sha256,
     project_member5_structured_requirements,
     project_member6_original_requirements,
+    to_member5_structured_requirements_input,
+    to_member6_original_requirements,
     verify_authorized_plan_readback,
     verify_plan_digest_integrity,
 )
 from app.services.official_plan_assembly import analyze_offline
+from app.services.repair.consumer_adapter import _baseline as m6_extract_canonical_baseline
+from app.services.repair.diagnosis import OriginalRequirements as M6OriginalRequirements
 from app.services.requirement_analysis_service import RequirementAnalysisService
+from app.services.workflow.generator import WorkflowGenerator
 
 
 ECHO_PROMPT = (
@@ -314,3 +320,107 @@ def test_6_default_offline_false_preserves_mocked_gemini_and_legacy_route_profil
     # Ensure assembly_routes=False keeps legacy route profile intact
     with TestClient(create_app(assembly_routes=False)) as client:
         assert "/api/v1/workflows/generate" not in client.get("/openapi.json").json()["paths"]
+
+
+def test_7_real_m5_m6_models_and_m1_adapter_fail_closed():
+    plan = analyze_offline(
+        "Filter uploaded CSV rows where amount > 120 and require human approval before returning results."
+    )
+    v1_payload = build_original_requirements_baseline_payload(plan, authority="member1_authoritative")
+    orig_ac_ids = [ac.criterion_id or ac.id for ac in plan.acceptance_criteria]
+    orig_req_ids = [r.requirement_id for r in plan.requirements.requirement_records]
+
+    # Real Member 5 StructuredRequirementsInput construction from both 1.1.0 plan & 1.0.0 baseline payload
+    m5_from_plan = to_member5_structured_requirements_input(plan)
+    m5_from_v1 = to_member5_structured_requirements_input(v1_payload)
+    assert [ac.id for ac in m5_from_plan.acceptance_criteria] == orig_ac_ids
+    assert [ac.id for ac in m5_from_v1.acceptance_criteria] == orig_ac_ids
+    assert [r["requirement_id"] for r in m5_from_v1.requirements["requirement_records"]] == orig_req_ids
+
+    # Real Member 6 OriginalRequirements dataclass + consumer_adapter._baseline verification
+    m6_req = to_member6_original_requirements(plan)
+    assert isinstance(m6_req, M6OriginalRequirements)
+    assert m6_req.description == plan.original_text
+    assert [c.criterion_id for c in m6_req.acceptance_criteria] == orig_ac_ids
+
+    gen = WorkflowGenerator()
+    canon_graph = gen.to_workflow_definition(
+        gen.generate(
+            {
+                **plan.model_dump(mode="json"),
+                "requirements_baseline": {"baseline_id": plan.baseline_id, "baseline_digest": plan.baseline_digest},
+            },
+            explicit_connections=[
+                {
+                    "id": c.id,
+                    "source": c.source,
+                    "target": c.target,
+                    "sourceHandle": c.source_handle,
+                    "targetHandle": c.target_handle,
+                    "condition": c.condition,
+                }
+                for c in plan.connections
+            ],
+        )
+    )
+    assert m6_extract_canonical_baseline(canon_graph) == (plan.baseline_id, plan.baseline_digest)
+
+    # Member1AuthorizedPlanAdapter fails closed when unconfigured (lookup_fn=None)
+    unconfigured = Member1AuthorizedPlanAdapter(lookup_fn=None)
+    assert isinstance(unconfigured, AuthorizedPlanSource)
+    with pytest.raises(PermissionError):
+        unconfigured.read(SimpleNamespace(headers={}), plan.baseline_id, plan.baseline_digest)
+
+    # When wired to an authorized lookup, adapter enforces SHA-256 and identity integrity
+    envelope = build_authoritative_registration_envelope(plan)
+    wired = Member1AuthorizedPlanAdapter(lookup_fn=lambda req, bid, bdig: envelope)
+    loaded = wired.read(SimpleNamespace(headers={"X-Principal-ID": "alice"}), plan.baseline_id, plan.baseline_digest)
+    assert loaded.baseline_id == plan.baseline_id
+    assert [ac.criterion_id or ac.id for ac in loaded.acceptance_criteria] == orig_ac_ids
+
+
+def test_8_real_common_app_db_save_and_missing_member1_baseline_gap():
+    """
+    Exercise the real FastAPI app & SQLite DB on integration/assembly-dec10 to confirm:
+    - Real /api/v1/workflows POST/GET/PUT save/reload works on nodes/edges
+    - Member 1 authoritative /api/v1/baselines route and requirements_baseline persistence
+      remain missing on integration/assembly-dec10 (explicit documented upstream blocker).
+    """
+    plan = analyze_offline(ECHO_PROMPT)
+    gen = WorkflowGenerator()
+    prepared_dict = {
+        **plan.model_dump(mode="json"),
+        "requirements_baseline": {"baseline_id": plan.baseline_id, "baseline_digest": plan.baseline_digest},
+    }
+    edges = [
+        {
+            "id": c.id,
+            "source": c.source,
+            "target": c.target,
+            "sourceHandle": c.source_handle,
+            "targetHandle": c.target_handle,
+            "condition": c.condition,
+        }
+        for c in plan.connections
+    ]
+    dto = gen.generate(prepared_dict, explicit_connections=edges)
+    rf = gen.to_react_flow(dto)
+    canon = gen.to_workflow_definition(dto)
+    assert dto.requirements_baseline.baseline_id == plan.baseline_id
+    assert rf["requirements_baseline"]["baseline_digest"] == plan.baseline_digest
+    assert canon["metadata"]["requirements_baseline"]["baseline_id"] == plan.baseline_id
+
+    with TestClient(create_app()) as client:
+        # Confirm Member 1 baseline routes are not yet mounted on common assembly branch
+        assert client.get(f"/api/v1/baselines/{plan.baseline_id}").status_code == 404
+        assert client.post("/api/v1/workflows/generate", json=plan.model_dump(mode="json")).status_code == 503
+
+        # Save Member 3 generated workflow via real POST /api/v1/workflows and reload
+        saved = client.post("/api/v1/workflows", json=dto.model_dump(mode="json"))
+        assert saved.status_code == 201
+        wf = saved.json()
+        reloaded = client.get(f"/api/v1/workflows/{wf['id']}").json()
+        assert [n["type"] for n in reloaded["nodes"]] == ["Input", "Output"]
+        # Documented M1 blocker: current assembly WorkflowRead omits requirements_baseline & revisions
+        assert "requirements_baseline" not in reloaded
+        assert client.delete(f"/api/v1/workflows/{wf['id']}").status_code in (200, 204)

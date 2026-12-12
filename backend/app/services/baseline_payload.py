@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import re
-from typing import Any, Dict, List, Literal, Optional, Protocol, Tuple, runtime_checkable
+from typing import Any, Callable, Dict, List, Literal, Optional, Protocol, Tuple, runtime_checkable
 
 from fastapi import Request
 
@@ -557,3 +557,162 @@ def project_member6_original_requirements(plan_or_payload: Any) -> OriginalRequi
         baseline_id=baseline_id,
         baseline_digest=baseline_digest,
     )
+
+
+def to_member5_structured_requirements_input(plan_or_payload: Any):
+    """
+    Construct Member 5's `StructuredRequirementsInput` from an official v1.1.0 ExecutionPlanResponse
+    or v1.0.0 OriginalRequirementsBaselinePayload, preserving exact REQ-* and AC* IDs without regeneration.
+    """
+    from app.schemas.testing import StructuredRequirementsInput
+
+    data = (
+        plan_or_payload.model_dump(mode="json")
+        if hasattr(plan_or_payload, "model_dump")
+        else dict(plan_or_payload)
+    )
+    validate_baseline_reference(
+        {"baseline_id": data.get("baseline_id"), "baseline_digest": data.get("baseline_digest")},
+        strict_published_format=True,
+    )
+
+    if isinstance(data.get("original_requirements"), dict) and "structured_requirements" in data:
+        orig_req = data["original_requirements"]
+        objective = str(orig_req.get("project_objective") or orig_req.get("original_text") or "")
+        structured_reqs = list(data.get("structured_requirements") or [])
+        requirements_dict = {
+            "inputs": list(orig_req.get("inclusions") or []),
+            "processing": [
+                str(r.get("description") or "") for r in structured_reqs if r.get("category") == "processing"
+            ],
+            "outputs": [orig_req["requested_output_format"]] if orig_req.get("requested_output_format") else [],
+            "tools": list(orig_req.get("required_tools") or []),
+            "constraints": list(orig_req.get("thresholds_and_constraints") or []),
+            "requirement_records": structured_reqs,
+        }
+        raw_ac = list(data.get("acceptance_criteria") or [])
+        normalized_ac = [
+            {
+                "id": str(ac.get("id") or ac.get("criterion_id") or f"AC{idx}"),
+                "requirement_id": ac.get("requirement_id"),
+                "criteria": str(ac.get("criteria") or ac.get("assertion") or ac.get("description") or ""),
+                "description": str(ac.get("description") or ""),
+                "pass_condition": ac.get("pass_condition") or ac.get("verification_intent"),
+                "expected_value": ac.get("expected_value"),
+                "operator": ac.get("operator"),
+                "expected_type": (ac.get("expected") or {}).get("type") if isinstance(ac.get("expected"), dict) else None,
+            }
+            for idx, ac in enumerate(raw_ac, start=1)
+        ]
+    else:
+        objective = str(data.get("project_objective") or data.get("original_text") or "")
+        requirements_dict = dict(data.get("requirements") or {})
+        normalized_ac = [
+            {
+                **dict(ac),
+                "id": str(ac.get("id") or ac.get("criterion_id") or f"AC{idx}"),
+                "criteria": str(ac.get("criteria") or ac.get("assertion") or ac.get("description") or ""),
+            }
+            for idx, ac in enumerate(list(data.get("acceptance_criteria") or []), start=1)
+        ]
+
+    normalized_ts = [
+        {
+            **dict(ts),
+            "test_description": str(ts.get("test_description") or ts.get("description") or ts.get("test_id") or ""),
+            "pass_fail_condition": str(ts.get("pass_fail_condition") or ts.get("description") or ""),
+        }
+        for ts in list(data.get("test_scenarios") or [])
+    ]
+    normalized_ec = [
+        {
+            **dict(ec),
+            "input_condition": str(ec.get("input_condition") or ec.get("description") or ""),
+        }
+        for ec in list(data.get("edge_cases") or [])
+    ]
+
+    return StructuredRequirementsInput.model_validate(
+        {
+            "project_objective": objective,
+            "requirements": requirements_dict,
+            "acceptance_criteria": normalized_ac,
+            "edge_cases": normalized_ec,
+            "test_scenarios": normalized_ts,
+        }
+    )
+
+
+def to_member6_original_requirements(plan_or_payload: Any):
+    """
+    Construct Member 6's `app.services.repair.diagnosis.OriginalRequirements` dataclass directly
+    from an immutable plan/baseline payload without regenerating acceptance criterion IDs.
+    """
+    from app.services.repair.diagnosis import (
+        AcceptanceCriterion as M6AcceptanceCriterion,
+        OriginalRequirements as M6OriginalRequirements,
+    )
+
+    rec = project_member6_original_requirements(plan_or_payload)
+    data = (
+        plan_or_payload.model_dump(mode="json")
+        if hasattr(plan_or_payload, "model_dump")
+        else dict(plan_or_payload)
+    )
+    if not rec.description and isinstance(data.get("original_requirements"), dict):
+        desc = str(
+            data["original_requirements"].get("original_text")
+            or data["original_requirements"].get("project_objective")
+            or ""
+        )
+    else:
+        desc = rec.description
+
+    return M6OriginalRequirements(
+        description=desc,
+        acceptance_criteria=tuple(
+            M6AcceptanceCriterion(criterion_id=c.criterion_id, description=c.description)
+            for c in rec.acceptance_criteria
+        ),
+    )
+
+
+class Member1AuthorizedPlanAdapter:
+    """
+    Fail-closed `AuthorizedPlanSource` / `AuthorizedPlanReader` adapter connecting Member 2's
+    official generation boundary (`POST /api/v1/workflows/generate`) to Member 1's authoritative
+    baseline lookup service/store without creating a duplicate Member 2 database store.
+    """
+
+    def __init__(
+        self,
+        lookup_fn: Optional[Callable[[Request, str, str], Optional[Any]]] = None,
+    ) -> None:
+        self._lookup_fn = lookup_fn
+
+    def read(self, request: Request, baseline_id: str, baseline_digest: str) -> Optional[ExecutionPlanResponse]:
+        try:
+            validate_baseline_reference(
+                {"baseline_id": baseline_id, "baseline_digest": baseline_digest},
+                strict_published_format=True,
+            )
+        except BaselineReferenceError as exc:
+            raise PermissionError(str(exc)) from exc
+        if self._lookup_fn is None:
+            raise PermissionError("Member 1 authoritative baseline storage is unavailable.")
+
+        stored = self._lookup_fn(request, baseline_id, baseline_digest)
+        if stored is None:
+            return None
+
+        payload = stored.model_dump(mode="json") if hasattr(stored, "model_dump") else dict(stored)
+        snapshot = payload.get("plan_snapshot") if "plan_snapshot" in payload and payload.get("plan_snapshot") is not None else payload
+        plan = snapshot if isinstance(snapshot, ExecutionPlanResponse) else ExecutionPlanResponse.model_validate(snapshot)
+
+        if plan.baseline_id != baseline_id or plan.baseline_digest != baseline_digest:
+            raise PermissionError("Stored baseline identity or digest does not match requested reference.")
+        try:
+            verify_plan_digest_integrity(plan)
+        except (BaselineReferenceError, BaselineMutationError) as exc:
+            raise PermissionError(str(exc)) from exc
+        return plan

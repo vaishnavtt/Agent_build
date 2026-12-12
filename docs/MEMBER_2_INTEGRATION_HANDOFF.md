@@ -25,11 +25,11 @@
    - Added `AuthorizedPlanSource` (`Protocol`: `read(request: Request, baseline_id: str, baseline_digest: str) -> Optional[ExecutionPlanResponse]`) structurally compatible with `official_generation.AuthorizedPlanReader`.
    - Added `BaselineReferenceError`, `BaselineMutationError`, `validate_baseline_reference`, `extract_baseline_reference_from_flat_dto`, `extract_baseline_reference_from_react_flow`, `extract_baseline_reference_from_canonical_graph`, `assert_baseline_preserved_across_stages`.
    - Added `verify_plan_digest_integrity`, `build_authoritative_registration_envelope`, `verify_authorized_plan_readback` (enforcing untouched `1.1.0` / `1.0.0` plans, immutable `REQ-*` and `AC*` IDs, zero digest recalculation on readback, zero criteria regeneration).
-   - Added `project_member5_structured_requirements` and `project_member6_original_requirements` pure projections.
+   - Added `project_member5_structured_requirements`, `to_member5_structured_requirements_input` (`app.schemas.testing.StructuredRequirementsInput`), `project_member6_original_requirements`, `to_member6_original_requirements` (`app.services.repair.diagnosis.OriginalRequirements`), and fail-closed `Member1AuthorizedPlanAdapter` (`AuthorizedPlanSource` / `AuthorizedPlanReader` adapter).
 4. **Member 2 Regression & Integration Tests:**
    - Transferred `backend/tests/test_strict_plan_validation.py` and `backend/tests/test_gemini_modern_boundary.py`.
    - Adapted `backend/tests/test_requirements_baseline_graph_preservation.py` directly against `app.services.workflow.generator` + `prepare_official_plan`.
-   - Added `backend/tests/test_member2_authoritative_integration.py` covering Echo `1.1.0` + `1.0.0`, contradictions (`422`), fail-closed `503`, `AuthorizedPlanSource.read(...)` end-to-end (`201`, repeat reads, restart-safe SQLite readback, `403` cross-owner denial, `404` missing, `409` tamper), and Member 5/Member 6 immutable ID preservation.
+   - Added `backend/tests/test_member2_authoritative_integration.py` covering Echo `1.1.0` + `1.0.0`, contradictions (`422`), fail-closed `503`, `AuthorizedPlanSource.read(...)` end-to-end (`201`, repeat reads, restart-safe SQLite readback, `403` cross-owner denial, `404` missing, `409` tamper), real Member 5/6 model projections (`StructuredRequirementsInput`, `OriginalRequirements`, `consumer_adapter._baseline`), and real `/api/v1/workflows` SQLite persistence gap verification.
 
 ---
 
@@ -56,12 +56,15 @@
 - **Verified on `integration/member2-fixes`:** Official Echo `1.1.0` plan (`REQ-01`/`REQ-02`, `AC1`/`AC2`), canonical UTF-8 SHA-256 `1.0.0` baseline (`bl-cfcce7d439f725a5`), Member 3 two-node `Input -> Output` graph generation with `output -> input` and `raw_text`, fail-closed `422`/`503` protections, and harness-simulated `AuthorizedPlanSource` readback (`201`, repeat reads, restart-safe SQLite readback, `403` denial, `409` tamper).
 - **Still Blocked Upstream:** True end-to-end production milestone (M1 persisted workflow + immutable revision + baseline DB binding, M4 durable server-issued execution receipt, and M5 persisted assertions tied to that run) remains **BLOCKED** pending Member 1, Member 3 save integration, Member 4, and Member 5 upstream merges into `integration/assembly-dec10`.
 
+### Detailed Interface & Persistence Gaps Observed (M1 / M2 / M3)
+- **Canonical Reference Invariant (2 Keys Strictly):** `canonical_workflow.RequirementsBaselineReference` (`extra="forbid"`), `frontend/src/utils/workflowGeneration.ts` (`baseline()`), and Member 6 `repair/consumer_adapter.py:_baseline()` strictly enforce ONLY `{"baseline_id", "baseline_digest"}` in `requirements_baseline` / `metadata.requirements_baseline`. `baseline_schema_version` (`1.0.0`) and immutable `REQ-*` / `AC*` records are stored in the authoritative baseline record and retrieved by `(baseline_id, baseline_digest)` so canonical graphs remain backward/forward compatible.
+- **Persistence Gap Across Common App & `origin/integration/member1-fixes` (`3c035d8`):** `backend/app/schemas/workflow.py` (`WorkflowCreate`, `WorkflowRead`) and `backend/app/models/workflow.py` (`WorkflowModel`, `WorkflowRevisionModel` on `member1-fixes`) omit `requirements_baseline`; `POST /api/v1/workflows` currently drops `requirements_baseline` returned by Member 3's `WorkflowGenerator` / `official_generation` (`canonical_workflow.WorkflowCreate`), and neither `POST /api/v1/baselines` nor `app.state.authorized_plan_reader` is mounted.
+
 ---
 
 ### Final Verification Results
 
-- **Focused Member 2 & Integration Suite:** `48 passed in 7.32s` (exit code `0`)
-- **Full Backend Suite:** `479 passed, 2 skipped in 12.23s` (exit code `0`)
+- **Focused Member 2 & Integration Suite:** `50 passed in 6.57s` (exit code `0`)
+- **Full Backend Suite:** `481 passed, 2 skipped in 11.29s` (exit code `0`)
 - **Verification Branch:** `integration/member2-fixes`
-- **Verified Commit:** `9ad42ee` (`9ad42ee01f6415d04f3de875fabdef8b9da3e2bf`)
 - **Skipped Tests Note:** The two skipped tests are the existing upstream skips in `backend/tests/test_member6_evidence_preparation.py` (`test_published_failed_receipt_scope_and_non_equivalent_code` and `test_published_rerun_evidence_requires_exact_snapshot_case_and_definition`).
