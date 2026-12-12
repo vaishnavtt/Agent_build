@@ -3,18 +3,16 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from app.core.config import settings
-from app.database.base import Base
-from app.database.session import engine
+from app.core.logging import configure_logging
+from app.database.session import engine, init_db
 from app.api.v1.router import api_v1_router, create_api_router
-
-# Ensure all database tables exist on module load
-Base.metadata.create_all(bind=engine)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Lifecycle events: ensure SQLite tables exist on startup."""
-    Base.metadata.create_all(bind=engine)
+    """Lifecycle events: configure redacted logging and run fail-closed database migrations."""
+    configure_logging(settings.LOG_LEVEL)
+    init_db(engine)
     yield
 
 

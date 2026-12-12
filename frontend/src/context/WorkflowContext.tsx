@@ -36,6 +36,7 @@ import {
   MOCK_EXECUTION_HISTORY,
 } from '../data/mockData';
 import { isRepairScope, type RepairScope } from '../components/activity/repairApi';
+import { classifyExecutionReadError, executionHistoryMessage, readExecutionHistory, type ExecutionHistoryStatus } from '../utils/executionHistoryApi';
 import { isSimulatedRecord, resolveHistoryForLiveMode } from '../utils/executionHistoryMode';
 import { decodeLocalWorkflow, requestGeneratedWorkflow, serializeWorkflowEdge, type WorkflowMetadata } from '../utils/workflowGeneration';
 
@@ -114,6 +115,7 @@ interface WorkflowContextType {
   activeRevision: ActiveRevision | null;
   failedExecution?: RepairScope;
   refreshExecutionHistory: () => Promise<void>;
+  executionHistoryStatus: ExecutionHistoryStatus;
   reloadCurrentExecution: () => Promise<void>;
   runAgentExecution: () => Promise<void>;
   isExecuting: boolean;
@@ -255,6 +257,11 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // mock history is injected ONLY when the backend is unreachable (demo
   // mode), and real history is fetched from the API when connected.
   const [executionHistory, setExecutionHistory] = useState<ExecutionRecord[]>([]);
+  const [executionHistoryStatus, setExecutionHistoryStatus] = useState<ExecutionHistoryStatus>('loading');
+  const historyRequest = useRef<AbortController | null>(null);
+  const historyAccessEpoch = useRef(0);
+
+  useEffect(() => () => historyRequest.current?.abort(), []);
   const [currentExecution, setCurrentExecution] = useState<ExecutionRecord | null>(null);
   const currentExecutionIdRef = useRef<string | null>(null);
   currentExecutionIdRef.current = currentExecution?.id ?? null;
@@ -284,65 +291,28 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  // M4-26: fetch REAL execution history from the backend.  Called on connect
-  // and available for manual reload so the history page shows server records,
-  // never fabricated entries, while the backend is live.
   const refreshExecutionHistory = useCallback(async () => {
-    if (backendStatusRef.current === 'connected') {
-      setExecutionHistory((h) => {
-        const liveOnly = resolveHistoryForLiveMode(h, null);
-        return liveOnly.length === h.length ? h : liveOnly;
-      });
-      setCurrentExecution((c) => (c && isSimulatedRecord(c) ? null : c));
+    if (backendStatusRef.current !== 'connected') return;
+    historyRequest.current?.abort();
+    const request = new AbortController();
+    historyRequest.current = request;
+    const view = workflowView.current;
+    setExecutionHistoryStatus('loading');
+
+    const result = await readExecutionHistory(request.signal);
+    if (request.signal.aborted || historyRequest.current !== request ||
+        workflowView.current !== view || backendStatusRef.current !== 'connected') return;
+
+    setExecutionHistoryStatus(result.status);
+    if (result.status === 'ready') {
+      setExecutionHistory(result.records);
+    } else if (result.status === 'sign-in' || result.status === 'denied' || result.status === 'auth-unavailable') {
+      historyAccessEpoch.current += 1;
+      currentExecutionIdRef.current = null;
+      localStorage.removeItem('agentforge_last_exec');
+      setExecutionHistory([]);
+      setCurrentExecution(null);
     }
-    let fetched: ExecutionRecord[] | null = null;
-    try {
-      let res: Response;
-      try {
-        res = await fetch('/api/v1/executions?limit=20', {
-        });
-      } catch {
-        res = await fetch('http://localhost:8000/api/v1/executions?limit=20', {
-        });
-      }
-      if (res.ok) {
-        const items = await res.json();
-        if (Array.isArray(items)) {
-          fetched = items.map((item) => {
-            const m = item.metrics || {};
-            const statusMap: Record<string, ExecutionRecord['status']> = {
-              SUCCESS: 'completed',
-              FAILED: 'failed',
-              REJECTED: 'failed',
-              CANCELLED: 'failed',
-              PENDING: 'running',
-              RUNNING: 'running',
-              WAITING_FOR_APPROVAL: 'running',
-            };
-            return {
-              id: item.execution_id,
-              agentId: item.workflow_id,
-              agentName: item.workflow_id,
-              startedAt: item.started_at ? new Date(item.started_at).toLocaleString() : '—',
-              duration: `${((m.total_duration_ms || 0) / 1000).toFixed(2)}s`,
-              status: statusMap[item.status] || 'running',
-              triggerType: 'Live Backend Execution (FastAPI)',
-              steps: [],
-              errorSnippet: item.error_message || undefined,
-            };
-          });
-        }
-      }
-    } catch {
-      // Network failure: fetched stays null â€” handled below (M4-25).
-    }
-    // M4-25 demo-to-live isolation: on success, replace with server records;
-    // on failure, strip ALL simulated records so a failed live request can
-    // never leave demo history visible in connected mode.  Genuine records
-    // fetched earlier are preserved.
-    setExecutionHistory((h) => resolveHistoryForLiveMode(h, fetched));
-    // A simulated current execution must not survive the transition either.
-    setCurrentExecution((c) => (c && isSimulatedRecord(c) ? null : c));
   }, []);
 
   // M4-26: reload the CURRENT execution by its exact server-issued run ID
@@ -354,6 +324,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const execId = localStorage.getItem('agentforge_last_exec');
     if (!execId || !isServerExecutionId(execId)) return;
     const startExecutionId = currentExecutionIdRef.current;
+    const accessEpoch = historyAccessEpoch.current;
     const view = workflowView.current;
     try {
       let res: Response;
@@ -362,7 +333,17 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       } catch {
         res = await fetch(`http://localhost:8000/api/v1/executions/${execId}`);
       }
-      if (!res.ok) return; // not found / not owned: leave current state
+      if (!res.ok) {
+        const failure = await classifyExecutionReadError(res);
+        if (workflowView.current !== view || accessEpoch !== historyAccessEpoch.current ||
+            localStorage.getItem('agentforge_last_exec') !== execId) return;
+        if (failure === 'sign-in' || failure === 'denied' || failure === 'auth-unavailable') {
+          localStorage.removeItem('agentforge_last_exec');
+          setCurrentExecution(current => current?.id === execId ? null : current);
+          setExecutionError(executionHistoryMessage[failure].replace('execution history', 'this execution'));
+        }
+        return;
+      }
       const item = await res.json();
 
       if (
@@ -411,7 +392,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       };
       const m = item.metrics || {};
       const nextExec: ExecutionRecord = {
-        id: item.execution_id,
+        id: item.id ?? item.execution_id,
         agentId: item.workflow_id,
         agentName: item.workflow_id,
         startedAt: item.started_at ? new Date(item.started_at).toLocaleString() : '—',
@@ -423,7 +404,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       };
       setExecutionError(null);
       setCurrentExecution((prev) => {
-        if (backendStatusRef.current !== 'connected') return prev;
+        if (backendStatusRef.current !== 'connected' || accessEpoch !== historyAccessEpoch.current) return prev;
         if (prev && prev.id !== execId && prev.id !== startExecutionId) return prev;
         return nextExec;
       });
@@ -435,6 +416,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // Backend Health Ping Check
   const checkBackendHealth = useCallback(async () => {
     const previousStatus = backendStatusRef.current;
+    historyRequest.current?.abort();
     backendStatusRef.current = 'checking';
     setBackendStatus('checking');
     try {
@@ -646,7 +628,8 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setRepairReport(null);
     setActiveRevision(revision);
     localStorage.removeItem('agentforge_last_exec');
-  }, []);
+    void refreshExecutionHistory();
+  }, [refreshExecutionHistory]);
 
   const undo = useCallback(() => {
     if (historyIndexRef.current > 0) {
@@ -1753,6 +1736,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         failedExecution: activeRevision ? exposedCurrentExecution?.repairScope : undefined,
         executionError,
         refreshExecutionHistory,
+        executionHistoryStatus,
         reloadCurrentExecution,
         runAgentExecution,
         approveCurrentExecution,
