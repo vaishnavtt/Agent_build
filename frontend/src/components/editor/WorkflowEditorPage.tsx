@@ -43,6 +43,7 @@ const WorkflowEditorContent: React.FC = () => {
     setSelectedNode,
     addNode,
     saveWorkflow,
+    reloadLocalWorkflow,
     resetWorkflow,
     runValidation,
     isValidating,
@@ -207,6 +208,10 @@ const WorkflowEditorContent: React.FC = () => {
             icon={<Save className="w-3.5 h-3.5 text-[#777777]" />}
           >
             <span className="hidden sm:inline">Save</span>
+          </ElevatedButton>
+
+          <ElevatedButton variant="secondary" size="sm" onClick={reloadLocalWorkflow}>
+            Reload local save
           </ElevatedButton>
 
           {/* Check My Agent */}

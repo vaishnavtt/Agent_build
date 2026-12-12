@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { WorkflowNodeData, ComponentType } from '../../types';
 import { useWorkflow } from '../../context/WorkflowContext';
+import registry from '../../../../shared/node_definitions.json';
 
 interface BlockPresentation {
   tag: string;
@@ -107,9 +108,34 @@ export const CustomWorkflowNode: React.FC<NodeProps> = memo(({ id, data, selecte
   const nodeData = data as unknown as WorkflowNodeData;
   const { deleteNode, duplicateNode } = useWorkflow();
 
-  const isInput = nodeData.componentType === 'Input';
-  const isOutput = nodeData.componentType === 'Output';
-  const isCondition = nodeData.componentType === 'Condition';
+  const ports = registry.nodeTypes.find((component) => component.type === nodeData.componentType);
+  const renderHandles = (ids: string[], type: 'source' | 'target') => ids.map((port, index) => {
+    const position = type === 'source' ? Position.Right : Position.Left;
+    const color = port === 'true' || port === 'approved' ? '!bg-emerald-500 !border-white'
+      : port === 'false' || port === 'rejected' ? '!bg-rose-500 !border-white'
+      : '!bg-white !border-[#B15F2C]';
+    const top = ids.length === 1 ? '50%' : (index + 1) / (ids.length + 1) * 100 + '%';
+    return (
+      <React.Fragment key={port}>
+        <Handle
+          id={port}
+          type={type}
+          position={position}
+          style={{ top }}
+          className={'!w-4 !h-4 !border-2 hover:!scale-125 transition-transform shadow-md ' + color}
+          title={port}
+          aria-label={type === 'source' ? 'Output: ' + port : 'Input: ' + port}
+        />
+        {ids.length > 1 && (
+          <span aria-hidden="true" style={{ top }}
+            className={'pointer-events-none absolute -translate-y-1/2 whitespace-nowrap rounded bg-white px-1 text-[9px] font-semibold text-stone-700 ' +
+              (type === 'source' ? 'left-full ml-3' : 'right-full mr-3')}>
+            {port}
+          </span>
+        )}
+      </React.Fragment>
+    );
+  });
 
   const block = getBlockPresentation(nodeData.componentType);
   const Icon = block.icon;
@@ -126,15 +152,7 @@ export const CustomWorkflowNode: React.FC<NodeProps> = memo(({ id, data, selecte
           : 'border-[#EAE8E5] shadow-[0_3px_0_#E5E2DC,0_8px_20px_rgba(0,0,0,0.04)] hover:shadow-[0_5px_0_#DDD9D2,0_14px_28px_rgba(0,0,0,0.07)] hover:-translate-y-0.5'
       }`}
     >
-      {/* Target Connection Handle (Left) */}
-      {!isInput && (
-        <Handle
-          type="target"
-          position={Position.Left}
-          className="!w-4 !h-4 !-left-2 !bg-white !border-2 !border-[#B15F2C] hover:!scale-125 transition-transform shadow-md"
-          title="Connect input from previous step"
-        />
-      )}
+      {renderHandles(ports?.defaultInputs ?? [], 'target')}
 
       {/* Header with Friendly Tag & Status */}
       <div className="p-3.5 pb-2.5 flex items-center justify-between border-b border-[#EAE8E5]">
@@ -229,37 +247,7 @@ export const CustomWorkflowNode: React.FC<NodeProps> = memo(({ id, data, selecte
         </div>
       </div>
 
-      {/* Source Connection Handle (Right) */}
-      {!isOutput && !isCondition && (
-        <Handle
-          type="source"
-          position={Position.Right}
-          className="!w-4 !h-4 !-right-2 !bg-white !border-2 !border-[#B15F2C] hover:!scale-125 transition-transform shadow-md"
-          title="Connect to next step"
-        />
-      )}
-
-      {/* Branch Handles for Decision Nodes */}
-      {isCondition && (
-        <>
-          <Handle
-            id="true"
-            type="source"
-            position={Position.Right}
-            style={{ top: '38%' }}
-            className="!w-4 !h-4 !-right-2 !bg-emerald-500 !border-2 !border-white hover:!scale-125 transition-transform shadow-md"
-            title="If Yes / Meets Rule"
-          />
-          <Handle
-            id="false"
-            type="source"
-            position={Position.Right}
-            style={{ top: '68%' }}
-            className="!w-4 !h-4 !-right-2 !bg-rose-500 !border-2 !border-white hover:!scale-125 transition-transform shadow-md"
-            title="If No / Fails Rule"
-          />
-        </>
-      )}
+      {renderHandles(ports?.defaultOutputs ?? [], 'source')}
     </div>
   );
 });

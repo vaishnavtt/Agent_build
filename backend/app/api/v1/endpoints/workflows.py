@@ -1,16 +1,42 @@
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
+from app.core.security import (
+    PERM_EXECUTION_READ,
+    PERM_EXECUTION_WRITE,
+    PERM_REVISION_PROMOTE,
+    PERM_REVISION_READ,
+    PERM_REVISION_RESTORE,
+    PERM_WORKFLOW_DELETE,
+    PERM_WORKFLOW_READ,
+    PERM_WORKFLOW_VALIDATE,
+    PERM_WORKFLOW_WRITE,
+    VerifiedPrincipal,
+    require_permission,
+)
 from app.database.session import get_db
-from app.services.workflow_service import WorkflowService
 from app.schemas.workflow import (
+    ExecutionClaimOutcome,
+    ExecutionClaimRequest,
+    ExecutionClaimResponse,
     WorkflowCreate,
+    WorkflowExecutionCreate,
+    WorkflowExecutionRead,
     WorkflowRead,
+    WorkflowRevisionPromoteRequest,
+    WorkflowRevisionRead,
+    WorkflowRevisionRestoreRequest,
     WorkflowUpdate,
     WorkflowValidateRequest,
     WorkflowValidateResponse,
-    WorkflowExecutionCreate,
-    WorkflowExecutionRead,
+)
+from app.services.workflow_service import (
+    IdempotencyConflictError,
+    RevisionConflictError,
+    RevisionEligibilityError,
+    WorkflowService,
 )
 
 router = APIRouter()
@@ -21,15 +47,23 @@ router = APIRouter()
     response_model=List[WorkflowRead],
     status_code=status.HTTP_200_OK,
     summary="List Workflows",
-    description="Retrieve list of active agent workflows stored in SQLite.",
+    description="Retrieve list of active agent workflows scoped to the authenticated principal.",
 )
 def list_workflows(
-    skip: int = 0,
-    limit: int = 50,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+    status: Optional[str] = Query(None),
     db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_READ)),
 ) -> List[WorkflowRead]:
     service = WorkflowService(db)
-    return service.list_workflows(skip=skip, limit=limit)
+    return service.list_workflows(
+        skip=skip,
+        limit=limit,
+        status=status,
+        owner_id=principal.principal_id,
+        include_all_owners=(principal.is_admin or principal.is_service_principal),
+    )
 
 
 @router.post(
@@ -37,14 +71,15 @@ def list_workflows(
     response_model=WorkflowRead,
     status_code=status.HTTP_201_CREATED,
     summary="Create Workflow",
-    description="Persist a new agent workflow graph into SQLite.",
+    description="Persist a new authoritative workflow graph and initialize immutable Revision 1.",
 )
 def create_workflow(
     workflow_in: WorkflowCreate,
     db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_WRITE)),
 ) -> WorkflowRead:
     service = WorkflowService(db)
-    return service.create_workflow(workflow_in)
+    return service.create_workflow(workflow_in, creator_id=principal.principal_id)
 
 
 @router.get(
@@ -57,15 +92,10 @@ def create_workflow(
 def get_workflow(
     workflow_id: str,
     db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_READ)),
 ) -> WorkflowRead:
     service = WorkflowService(db)
-    workflow = service.get_workflow(workflow_id)
-    if not workflow:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Workflow with ID '{workflow_id}' not found.",
-        )
-    return workflow
+    return service.authorize_workflow(workflow_id, principal)
 
 
 @router.put(
@@ -73,15 +103,19 @@ def get_workflow(
     response_model=WorkflowRead,
     status_code=status.HTTP_200_OK,
     summary="Update Workflow",
-    description="Update workflow configuration, nodes, and edges.",
+    description="Update workflow configuration, nodes, and edges and append an immutable revision.",
 )
 def update_workflow(
     workflow_id: str,
     workflow_in: WorkflowUpdate,
     db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_WRITE)),
 ) -> WorkflowRead:
     service = WorkflowService(db)
-    workflow = service.update_workflow(workflow_id, workflow_in)
+    service.authorize_workflow(workflow_id, principal)
+    workflow = service.update_workflow(
+        workflow_id, workflow_in, modifier_id=principal.principal_id
+    )
     if not workflow:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -98,16 +132,130 @@ def update_workflow(
 )
 def delete_workflow(
     workflow_id: str,
+    hard_delete: bool = Query(False),
     db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_DELETE)),
 ):
     service = WorkflowService(db)
-    success = service.delete_workflow(workflow_id)
+    service.authorize_workflow(workflow_id, principal, include_inactive=hard_delete)
+    success = service.delete_workflow(workflow_id, hard_delete=hard_delete)
     if not success:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Workflow with ID '{workflow_id}' not found.",
         )
     return None
+
+
+@router.get(
+    "/{workflow_id}/revisions",
+    response_model=List[WorkflowRevisionRead],
+    status_code=status.HTTP_200_OK,
+    summary="List Workflow Revisions",
+)
+def list_workflow_revisions(
+    workflow_id: str,
+    db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_REVISION_READ)),
+) -> List[WorkflowRevisionRead]:
+    service = WorkflowService(db)
+    service.authorize_workflow(workflow_id, principal, include_inactive=True)
+    return service.list_revisions(workflow_id)
+
+
+@router.get(
+    "/{workflow_id}/revisions/last-working",
+    response_model=WorkflowRevisionRead,
+    status_code=status.HTTP_200_OK,
+    summary="Get Last Working Revision",
+)
+def get_last_working_revision(
+    workflow_id: str,
+    db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_REVISION_READ)),
+) -> WorkflowRevisionRead:
+    service = WorkflowService(db)
+    service.authorize_workflow(workflow_id, principal, include_inactive=True)
+    rev = service.get_last_working_revision(workflow_id)
+    if not rev:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No verified working revision found for workflow '{workflow_id}'.",
+        )
+    return rev
+
+
+@router.get(
+    "/{workflow_id}/revisions/{revision_id}",
+    response_model=WorkflowRevisionRead,
+    status_code=status.HTTP_200_OK,
+    summary="Get Workflow Revision",
+)
+def get_workflow_revision(
+    workflow_id: str,
+    revision_id: str,
+    db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_REVISION_READ)),
+) -> WorkflowRevisionRead:
+    service = WorkflowService(db)
+    return service.get_authorized_revision(workflow_id, revision_id, principal)
+
+
+@router.post(
+    "/{workflow_id}/revisions/{revision_id}/promote",
+    response_model=WorkflowRevisionRead,
+    status_code=status.HTTP_200_OK,
+    summary="Promote Verified Revision",
+)
+def promote_workflow_revision(
+    workflow_id: str,
+    revision_id: str,
+    payload: Optional[WorkflowRevisionPromoteRequest] = None,
+    db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_REVISION_PROMOTE)),
+) -> WorkflowRevisionRead:
+    service = WorkflowService(db)
+    service.authorize_workflow(workflow_id, principal, include_inactive=True)
+    try:
+        return service.promote_revision(
+            workflow_id,
+            revision_id,
+            expected_revision_id=payload.expected_revision_id if payload else None,
+            execution_id=payload.execution_id if payload else None,
+        )
+    except RevisionConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except RevisionEligibilityError as exc:
+        raise HTTPException(status_code=status.HTTP_412_PRECONDITION_FAILED, detail=str(exc))
+
+
+@router.post(
+    "/{workflow_id}/revisions/{revision_id}/restore",
+    response_model=WorkflowRevisionRead,
+    status_code=status.HTTP_200_OK,
+    summary="Restore Verified Revision",
+)
+def restore_workflow_revision(
+    workflow_id: str,
+    revision_id: str,
+    payload: Optional[WorkflowRevisionRestoreRequest] = None,
+    db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_REVISION_RESTORE)),
+) -> WorkflowRevisionRead:
+    service = WorkflowService(db)
+    service.authorize_workflow(workflow_id, principal, include_inactive=True)
+    try:
+        return service.restore_revision(
+            workflow_id,
+            revision_id,
+            modifier_id=principal.principal_id,
+            expected_revision_id=payload.expected_revision_id if payload else None,
+            summary=payload.summary if payload else None,
+        )
+    except RevisionConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except RevisionEligibilityError as exc:
+        raise HTTPException(status_code=status.HTTP_412_PRECONDITION_FAILED, detail=str(exc))
 
 
 @router.post(
@@ -119,12 +267,12 @@ def delete_workflow(
 )
 def validate_workflow(
     payload: WorkflowValidateRequest,
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_VALIDATE)),
 ) -> WorkflowValidateResponse:
     nodes = payload.nodes
     edges = payload.edges
 
     issues = []
-    # 1. Structural check: Must have at least 1 node
     if not nodes:
         issues.append(
             {
@@ -137,7 +285,6 @@ def validate_workflow(
             }
         )
 
-    # 2. Check for start block (Input or START)
     has_start = any(
         n.get("data", {}).get("componentType") == "Input"
         or n.get("type") == "Input"
@@ -156,7 +303,6 @@ def validate_workflow(
             }
         )
 
-    # 3. Check for disconnected nodes if more than 1 node exists
     if len(nodes) > 1:
         connected_node_ids = set()
         for e in edges:
@@ -173,7 +319,7 @@ def validate_workflow(
                     "category": "connection",
                     "severity": "warning",
                     "title": f"'{name}' is Disconnected",
-                    "description": f"This step is not linked to any other step in the workflow.",
+                    "description": "This step is not linked to any other step in the workflow.",
                     "suggestedFix": "Drag a connector line to link this step into your agent's flow.",
                 }
             )
@@ -197,6 +343,34 @@ def validate_workflow(
 
 
 @router.post(
+    "/{workflow_id}/executions/claim",
+    response_model=ExecutionClaimResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Atomically Claim Workflow Execution",
+    description=(
+        "Atomically claim an execution slot by (workflow_id, idempotency_key, revision_id, input_digest). "
+        "Returns HTTP 201 for NEWLY_CLAIMED, HTTP 200 for IN_PROGRESS/COMPLETED, and HTTP 409 for CONFLICT."
+    ),
+)
+def claim_execution(
+    workflow_id: str,
+    claim_in: ExecutionClaimRequest,
+    db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_EXECUTION_WRITE)),
+):
+    service = WorkflowService(db)
+    service.authorize_workflow(workflow_id, principal)
+    result = service.claim_execution(workflow_id, claim_in)
+    if result.outcome == ExecutionClaimOutcome.NEWLY_CLAIMED:
+        http_code = status.HTTP_201_CREATED
+    elif result.outcome == ExecutionClaimOutcome.CONFLICT:
+        http_code = status.HTTP_409_CONFLICT
+    else:
+        http_code = status.HTTP_200_OK
+    return JSONResponse(status_code=http_code, content=jsonable_encoder(result))
+
+
+@router.post(
     "/{workflow_id}/execute",
     response_model=WorkflowExecutionRead,
     status_code=status.HTTP_201_CREATED,
@@ -206,17 +380,20 @@ def validate_workflow(
 def record_execution(
     workflow_id: str,
     execution_in: WorkflowExecutionCreate,
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_EXECUTION_WRITE)),
 ) -> WorkflowExecutionRead:
     service = WorkflowService(db)
-    # Ensure workflow exists
-    wf = service.get_workflow(workflow_id)
-    if not wf:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Workflow with ID '{workflow_id}' not found.",
+    service.authorize_workflow(workflow_id, principal)
+    try:
+        return service.create_execution(
+            execution_in,
+            workflow_id=workflow_id,
+            idempotency_key=idempotency_key or execution_in.idempotency_key,
         )
-    return service.create_execution(execution_in)
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
 
 
 @router.get(
@@ -228,9 +405,19 @@ def record_execution(
 )
 def list_workflow_executions(
     workflow_id: str,
-    skip: int = 0,
-    limit: int = 50,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+    status: Optional[str] = Query(None),
     db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_EXECUTION_READ)),
 ) -> List[WorkflowExecutionRead]:
     service = WorkflowService(db)
-    return service.list_executions(workflow_id=workflow_id, skip=skip, limit=limit)
+    service.authorize_workflow(workflow_id, principal, include_inactive=True)
+    return service.list_executions(
+        workflow_id=workflow_id,
+        skip=skip,
+        limit=limit,
+        status=status,
+        owner_id=principal.principal_id,
+        include_all_owners=(principal.is_admin or principal.is_service_principal),
+    )
