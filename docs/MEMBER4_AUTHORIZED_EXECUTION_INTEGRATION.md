@@ -605,3 +605,31 @@ of this batch is merged into `integration/assembly-dec10`.
   revision registration (execution `revision_id` FK + claim validation).
 - **Verification:** full backend suite on the assembly-merged tree:
   539 passed, 2 skipped, 1 xfailed (the strict-xfail blocker above).
+
+### Checkpoint addendum 2026-12-12 (approved common `576f320` based)
+
+Work was rebuilt on approved common `576f320` in an isolated worktree
+(`m4-checkpoint-576f320`: engine port `75419f6`, trust/candidate/digest
+`b715f47`), verified there (507 passed, 2 skipped — the two skips are
+`test_member6_evidence_preparation.py:49,75`, requiring external pinned
+M4/M5 source archives via env vars; environment limitation, not missing
+in-tree coverage), then merged into `integration/member4-fixes` (merge
+`4560aa2`, no conflicts beyond adapter auto-merge). Held M1 `9c8a44b` was
+**not** introduced. Resolution outcomes:
+
+- `_input_digest` now uses `ensure_ascii=False` (Phase 3, Alan `9c8a44b`
+  authoritative). This branch still carries pre-`9c8a44b` M1, so the
+  binding verifies stored digests against this branch's M1 canonical and
+  surfaces adapter-canonical digests on receipts (transitional, collapses
+  to one algorithm at foundation sync). Golden vectors in
+  `tests/test_member4_checkpoint.py`.
+- Untrusted receipts: explicit `is_trusted=False`/invalid metadata are
+  rejected fail-closed in both `read_terminal_receipt` and the binding
+  store; missing metadata remains legacy-accepted until migration 006 is
+  accepted (documented tests).
+- Candidate execution now lives in
+  `app/services/member4_candidate_execution.py` (no M1 imports; bindings
+  re-export it) and interoperates with M6 `IsolatedCandidateConsumer`.
+  Durable candidate persistence remains blocked on M1 registration.
+- Terminal PATCH strict-xfail retained: `9c8a44b` guard is not in this
+  base.

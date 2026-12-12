@@ -192,12 +192,10 @@ def _input_digest(inputs: Mapping[str, Any]) -> str:
     """Canonical input digest — the single agreed algorithm.
 
     Deliberately identical to Member 1's ``compute_input_digest``
-    (``app.services.workflow_service``) and Member 6's ``fingerprint``
-    canonicalization (``app.services.repair.graph_policy``): sorted keys,
-    compact separators, ``ensure_ascii`` default (True), ``allow_nan=False``.
-    Inputs are strictly validated as JSON above, so M1's ``default=str``
-    fallback never triggers. One algorithm, verified end-to-end by the
-    binding against the *stored* claim digest (fail-closed on mismatch).
+    (``app.services.workflow_service``, M1 ``9c8a44b``): sorted keys,
+    compact separators, ``ensure_ascii=False``, ``allow_nan=False``.
+    One algorithm, verified end-to-end by the binding against the
+    *stored* claim digest (fail-closed on mismatch).
     """
     if not isinstance(inputs, Mapping):
         raise InvalidExecutionInput("Execution inputs must be a JSON object.")
@@ -208,6 +206,7 @@ def _input_digest(inputs: Mapping[str, Any]) -> str:
             normalized,
             sort_keys=True,
             separators=(",", ":"),
+            ensure_ascii=False,
             allow_nan=False,
         )
     except (TypeError, ValueError, RecursionError) as exc:

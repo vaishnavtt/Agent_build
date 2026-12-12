@@ -37,9 +37,19 @@ from app.services.member4_execution_adapter import (
     WorkflowRevisionUnavailable,
     _input_digest,
 )
-from app.services.workflow_service import WorkflowService
+from app.services.member4_candidate_execution import (
+    CANDIDATE_SAFE_NODE_TYPES,
+    CandidateExecutionRegistry,
+    IsolatedCandidateResult,
+    assert_candidate_side_effect_safe,
+    canonical_graph_digest,
+    execute_isolated_candidate,
+)
+from app.services.workflow_service import WorkflowService, compute_input_digest
 
 _TERMINAL_OK = frozenset({"SUCCESS", "FAILED", "REJECTED", "CANCELLED"})
+
+_MISSING_TRUST = object()
 
 _OUTCOME_TO_CLAIM_STATE = {
     ExecutionClaimOutcome.NEWLY_CLAIMED: ClaimState.CLAIMED,
@@ -67,20 +77,6 @@ def _status_str(value: Any) -> str:
     if isinstance(value, Enum):
         return str(value.value)
     return str(value)
-
-
-def canonical_graph_digest(snapshot: Any) -> str:
-    """SHA-256 fingerprint of a stored snapshot.
-
-    Mirrors Member 6's ``fingerprint``/``canonical`` (graph_policy):
-    sorted keys, compact separators, ``allow_nan=False``, ``ensure_ascii``
-    default. Computed over the snapshot *as stored* (pre-normalization).
-    """
-    import hashlib
-    import json
-
-    canonical = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _registered_graph_digest(revision: Any) -> Optional[str]:
@@ -260,17 +256,20 @@ class M1ExecutionReceiptStore:
 
         # Fail-closed stored-digest verification BEFORE the adapter can
         # dispatch: the digest M1 actually stored for this claim must equal
-        # the canonical digest of the actual request inputs. (On CONFLICT
+        # M1's canonical digest of the actual request inputs. (On CONFLICT
         # M1 reports the request digest at top level and the differing
         # stored digest inside ``execution``; a conflict is expected there
         # and the adapter turns it into IdempotencyConflict without
         # dispatching. Every non-conflict outcome must match exactly.)
+        # Transitional: this branch still carries pre-9c8a44b M1 (ensure_ascii
+        # default) while the adapter canonical is ensure_ascii=False; both
+        # checks are kept explicit until the foundation sync makes them one.
         if response.execution is not None and response.execution.input_digest:
             stored_digest = response.execution.input_digest
         else:
             stored_digest = response.input_digest
         if response.outcome is not ExecutionClaimOutcome.CONFLICT:
-            if stored_digest != input_digest:
+            if stored_digest != compute_input_digest(self._inputs):
                 raise ReceiptIntegrityError(
                     "Stored input digest does not match the canonical request digest."
                 )
@@ -283,7 +282,7 @@ class M1ExecutionReceiptStore:
             workflow_id=workflow_id,
             workflow_revision_id=workflow_revision_id,
             idempotency_key=idempotency_key,
-            input_digest=stored_digest,
+            input_digest=input_digest,
         )
 
     def persist_terminal(self, claim: ExecutionClaim, report) -> None:
@@ -345,14 +344,24 @@ class M1ExecutionReceiptStore:
         workflow = record.workflow
         if workflow is None:
             return None
+        # Trust gate (after owner authorization above): a receipt explicitly
+        # marked untrusted is never returned as terminal evidence. Records
+        # from pre-006 Member 1 carry no attribute; strict missing-metadata
+        # rejection activates when migration 006 is accepted into this base.
+        _trust = getattr(record, "is_trusted", _MISSING_TRUST)
+        if _trust is not _MISSING_TRUST and _trust is not True:
+            raise ReceiptIntegrityError(
+                "Persisted receipt is not trusted terminal evidence."
+            )
         # Fail-closed stored-digest verification: the persisted digest must
-        # be present and must equal the canonical digest of the persisted
-        # input payload. The recomputed value is used only to *check* —
-        # never trusted in place of the stored digest.
+        # be present and must equal M1's canonical digest of the persisted
+        # input payload (transitional dual-algorithm check — see claim()).
+        # The receipt surfaces the adapter-canonical digest, itself derived
+        # only after the stored digest verifies against the persisted input.
         stored_digest = record.input_digest
         if not stored_digest:
             raise ReceiptIntegrityError("Persisted receipt has no input digest.")
-        if _input_digest(record.input_data or {}) != stored_digest:
+        if compute_input_digest(record.input_data or {}) != stored_digest:
             raise ReceiptIntegrityError(
                 "Persisted input digest does not match the persisted input payload."
             )
@@ -362,7 +371,7 @@ class M1ExecutionReceiptStore:
             workflow_id=record.workflow_id,
             workflow_revision_id=record.revision_id or "",
             idempotency_key=record.idempotency_key or "",
-            input_digest=stored_digest,
+            input_digest=_input_digest(record.input_data or {}),
             status=record.status,
             output_result=record.output_data,
             error_message=record.error_message,
@@ -438,158 +447,8 @@ class M4EngineRunner:
         return report
 
 
-# ---------------------------------------------------------------------------
-# Isolated candidate execution for Member 6 repair verification (Phase 6)
-# ---------------------------------------------------------------------------
-
-# Node types whose handlers perform only local, side-effect-free computation.
-# LLM (provider calls), Tool (outbound registry calls), Document Reader
-# (filesystem reads), and Human Approval (external/human side effects) are
-# deliberately excluded from candidate execution.
-CANDIDATE_SAFE_NODE_TYPES = frozenset({"Input", "Output", "Condition"})
-
-
-@dataclass(frozen=True)
-class IsolatedCandidateResult:
-    run_id: str
-    workflow_id: str
-    candidate_revision_id: str
-    status: str
-    output_result: Any
-    error_message: Optional[str]
-    error_code: Optional[str]
-    failed_node_id: Optional[str]
-    node_logs: Any
-    metrics: Any
-    input_digest: str
-
-
-class CandidateExecutionRegistry:
-    """In-process candidate idempotency registry.
-
-    Durable candidate persistence is BLOCKED on Member 1 candidate-revision
-    registration (see report): M1's execution claim validates revision ids
-    against ``workflow_revisions`` and ``revision_id`` is a foreign key, so
-    an unregistered candidate id cannot be claimed/persisted there without
-    an M1 interface. This registry only deduplicates within the process.
-    """
-
-    def __init__(self) -> None:
-        import threading
-
-        self._lock = threading.Lock()
-        self._by_key: dict = {}
-
-    def get(self, key):
-        with self._lock:
-            return self._by_key.get(key)
-
-    def put(self, key, result) -> None:
-        with self._lock:
-            self._by_key.setdefault(key, result)
-
-
-_default_candidate_registry = CandidateExecutionRegistry()
-
-
-def assert_candidate_side_effect_safe(graph: Any) -> None:
-    """Reject candidate graphs containing non-local/side-effectful nodes."""
-    if not isinstance(graph, Mapping):
-        raise ValueError("Candidate graph must be a JSON object.")
-    nodes = graph.get("nodes")
-    if not isinstance(nodes, list) or not nodes:
-        raise ValueError("Candidate graph has no nodes.")
-    unsafe = []
-    for node in nodes:
-        if not isinstance(node, Mapping):
-            raise ValueError("Candidate graph contains an invalid node.")
-        node_type = node.get("type")
-        if node_type not in CANDIDATE_SAFE_NODE_TYPES:
-            unsafe.append(str(node_type))
-    if unsafe:
-        raise PermissionError(
-            "Candidate execution blocked by side-effect policy for node types: "
-            + ", ".join(sorted(set(unsafe)))
-        )
-
-
-async def execute_isolated_candidate(
-    *,
-    principal,
-    workflow_id: str,
-    candidate_revision_id: str,
-    graph: Mapping[str, Any],
-    inputs: Mapping[str, Any],
-    expected_graph_digest: str,
-    registered_subject_id: str,
-    engine=None,
-    registry: Optional[CandidateExecutionRegistry] = None,
-) -> IsolatedCandidateResult:
-    """Execute a registered candidate graph in isolation.
-
-    Gates (all before dispatch): authenticated registered subject, exact
-    registered graph digest, and the side-effect node policy. The candidate
-    runs under a distinct server-generated run id and never touches
-    production execution identity or receipts. Persistence beyond the
-    in-process registry awaits Member 1 candidate registration.
-    """
-    import uuid
-
-    subject_id = getattr(principal, "principal_id", None)
-    if (
-        getattr(principal, "is_authenticated", False) is not True
-        or not isinstance(subject_id, str)
-        or not subject_id
-    ):
-        raise PermissionError("A verified host principal is required.")
-    if subject_id != registered_subject_id:
-        raise PermissionError("Candidate access denied for this subject.")
-    if (
-        not isinstance(candidate_revision_id, str)
-        or not candidate_revision_id
-        or candidate_revision_id != candidate_revision_id.strip()
-    ):
-        raise ValueError("A registered candidate revision id is required.")
-    if (
-        not isinstance(expected_graph_digest, str)
-        or len(expected_graph_digest) != 64
-        or any(c not in "0123456789abcdef" for c in expected_graph_digest)
-    ):
-        raise ValueError("A registered candidate graph digest is required.")
-    if canonical_graph_digest(graph) != expected_graph_digest:
-        raise ValueError("Candidate graph digest mismatch.")
-    assert_candidate_side_effect_safe(graph)
-
-    registry = registry or _default_candidate_registry
-    input_digest = _input_digest(inputs)
-    idempotency_key = (candidate_revision_id, input_digest)
-    existing = registry.get(idempotency_key)
-    if existing is not None:
-        return existing
-
-    run_id = str(uuid.uuid4())
-    runner = M4EngineRunner(engine)
-    report = await runner.execute(
-        copy.deepcopy(dict(graph)),
-        copy.deepcopy(dict(inputs)),
-        run_id,
-        candidate_revision_id,
-    )
-    result = IsolatedCandidateResult(
-        run_id=run_id,
-        workflow_id=workflow_id,
-        candidate_revision_id=candidate_revision_id,
-        status=_status_str(report.status),
-        output_result=jsonable(report.result),
-        error_message=report.error_message,
-        error_code=_status_str(report.error_code) if report.error_code is not None else None,
-        failed_node_id=report.failed_node_id,
-        node_logs=jsonable(report.node_logs),
-        metrics=jsonable(report.metrics),
-        input_digest=input_digest,
-    )
-    registry.put(idempotency_key, result)
-    return result
+# Isolated candidate execution lives in app.services.member4_candidate_execution
+# (imported/re-exported above) so it can run without Member 1 imports.
 
 
 def build_authorized_execution_adapter(

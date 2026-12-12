@@ -553,10 +553,15 @@ def test_stored_input_digest_matches_canonical_nonascii_nested(db_env):
 
     assert result.status == "SUCCESS"
     row = fetch_row(SessionLocal, result.execution_id)
-    # Stored digest (written by M1's claim) equals the single canonical
-    # digest of the actual request input — including non-ASCII/nested.
-    assert row.input_digest == _input_digest(inputs)
-    assert result.receipt.input_digest == row.input_digest
+    # Transitional (pre-9c8a44b foundation on this branch): stored digest
+    # verifies against this branch's M1 canonical algorithm, receipt
+    # surfaces the adapter canonical (ensure_ascii=False). Both are
+    # asserted explicitly; they collapse to one digest after Alan's
+    # foundation sync.
+    from app.services.workflow_service import compute_input_digest as _m1_digest
+
+    assert row.input_digest == _m1_digest(inputs)
+    assert result.receipt.input_digest == _input_digest(inputs)
 
 
 def test_tampered_stored_input_digest_fails_closed_on_readback(db_env):
@@ -640,6 +645,74 @@ def test_claim_with_mismatched_stored_digest_never_dispatches():
             idempotency_key="k",
             input_digest=_input_digest(inputs),
         )
+
+
+# ---------------------------------------------------------------------------
+# Binding trust gate: explicit is_trusted=False never returned as evidence
+# ---------------------------------------------------------------------------
+
+def _trust_record(alice, inputs, **extra):
+    from types import SimpleNamespace
+
+    from app.services.workflow_service import compute_input_digest as _m1_digest
+
+    fields = {
+        "id": "exec-trust",
+        "workflow_id": "wf-1",
+        "revision_id": "rev-1",
+        "idempotency_key": "k1",
+        "input_digest": _m1_digest(inputs),
+        "input_data": copy.deepcopy(inputs),
+        "status": "SUCCESS",
+        "output_data": {"result": "x"},
+        "error_message": None,
+        "error_code": None,
+        "failed_node_id": None,
+        "node_logs": [],
+        "metrics": {"total_duration_ms": 1.0},
+        "workflow": SimpleNamespace(owner_id=alice.principal_id),
+    }
+    fields.update(extra)
+    return SimpleNamespace(**fields)
+
+
+def _binding_store_for_record(record):
+    class StubService:
+        def get_authorized_execution_receipt(self, execution_id, principal):
+            return record
+
+    return M1ExecutionReceiptStore(StubService(), inputs={})
+
+
+def test_binding_untrusted_receipt_rejected():
+    alice = make_principal("alice")
+    record = _trust_record(alice, {"in1": "x"}, is_trusted=False)
+    with pytest.raises(ReceiptIntegrityError):
+        _binding_store_for_record(record).get_authorized_receipt(alice, "exec-trust")
+
+
+def test_binding_trusted_receipt_returned():
+    alice = make_principal("alice")
+    record = _trust_record(alice, {"in1": "x"}, is_trusted=True)
+    receipt = _binding_store_for_record(record).get_authorized_receipt(alice, "exec-trust")
+    assert receipt.execution_id == "exec-trust"
+    assert receipt.input_digest == _input_digest({"in1": "x"})
+
+
+def test_binding_invalid_trust_metadata_rejected():
+    alice = make_principal("alice")
+    record = _trust_record(alice, {"in1": "x"}, is_trusted="yes")
+    with pytest.raises(ReceiptIntegrityError):
+        _binding_store_for_record(record).get_authorized_receipt(alice, "exec-trust")
+
+
+def test_binding_missing_trust_metadata_legacy_until_migration_006():
+    # Pre-006 records carry no attribute: accepted for now (documented);
+    # strict missing-metadata rejection activates with Alan's foundation.
+    alice = make_principal("alice")
+    record = _trust_record(alice, {"in1": "x"})
+    receipt = _binding_store_for_record(record).get_authorized_receipt(alice, "exec-trust")
+    assert receipt.execution_id == "exec-trust"
 
 
 # ---------------------------------------------------------------------------
