@@ -1,5 +1,6 @@
 """Pure Member 2 baseline serialization and integration contracts; storage and authorization stay with the host."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import json
@@ -8,6 +9,7 @@ import re
 from typing import Any, Callable, Dict, List, Literal, Optional, Protocol, Tuple, runtime_checkable
 
 from fastapi import Request
+from pydantic import ValidationError
 
 from app.schemas.requirement_analysis import (
     AcceptanceCriterion,
@@ -690,6 +692,41 @@ class Member1AuthorizedPlanAdapter:
     ) -> None:
         self._lookup_fn = lookup_fn
 
+    @staticmethod
+    def _extract_snapshot_dict(stored: Any) -> Dict[str, Any]:
+        """Decode a stored baseline/snapshot object safely without silently repairing corruption."""
+        if isinstance(stored, str):
+            try:
+                decoded = json.loads(stored)
+            except json.JSONDecodeError as exc:
+                raise PermissionError("Stored baseline snapshot is malformed JSON.") from exc
+            if not isinstance(decoded, Mapping):
+                raise PermissionError("Stored baseline JSON snapshot must be an object.")
+            payload: Dict[str, Any] = dict(decoded)
+        elif isinstance(stored, ExecutionPlanResponse):
+            return stored.model_dump(mode="json")
+        elif hasattr(stored, "model_dump"):
+            dumped = stored.model_dump(mode="json")
+            if not isinstance(dumped, Mapping):
+                raise PermissionError("Stored baseline model did not serialize to an object.")
+            payload = dict(dumped)
+        elif isinstance(stored, Mapping):
+            payload = dict(stored)
+        else:
+            raise PermissionError(f"Unsupported stored baseline snapshot type '{type(stored).__name__}'.")
+
+        if "plan_snapshot" in payload and payload["plan_snapshot"] is not None:
+            raw_snapshot = payload["plan_snapshot"]
+            if isinstance(raw_snapshot, str):
+                try:
+                    raw_snapshot = json.loads(raw_snapshot)
+                except json.JSONDecodeError as exc:
+                    raise PermissionError("Stored plan_snapshot string is malformed JSON.") from exc
+            if not isinstance(raw_snapshot, Mapping):
+                raise PermissionError("Stored plan_snapshot must be a JSON object.")
+            return dict(raw_snapshot)
+        return payload
+
     def read(self, request: Request, baseline_id: str, baseline_digest: str) -> Optional[ExecutionPlanResponse]:
         try:
             validate_baseline_reference(
@@ -701,13 +738,46 @@ class Member1AuthorizedPlanAdapter:
         if self._lookup_fn is None:
             raise PermissionError("Member 1 authoritative baseline storage is unavailable.")
 
+        # Allow DB outages / genuine lookup programming errors to propagate rather than masking them.
         stored = self._lookup_fn(request, baseline_id, baseline_digest)
         if stored is None:
             return None
 
-        payload = stored.model_dump(mode="json") if hasattr(stored, "model_dump") else dict(stored)
-        snapshot = payload.get("plan_snapshot") if "plan_snapshot" in payload and payload.get("plan_snapshot") is not None else payload
-        plan = snapshot if isinstance(snapshot, ExecutionPlanResponse) else ExecutionPlanResponse.model_validate(snapshot)
+        snapshot = self._extract_snapshot_dict(stored)
+        # Validate raw envelope readiness fields BEFORE Pydantic defaults/alias sync can repair missing values
+        if (
+            snapshot.get("schema_version") != "1.1.0"
+            or snapshot.get("contract_version") != "1.1.0"
+            or snapshot.get("status") != "ready"
+            or snapshot.get("plan_state") != "ready"
+            or snapshot.get("is_valid") is not True
+            or bool(snapshot.get("contradictions"))
+            or bool(snapshot.get("validation_errors"))
+            or bool(snapshot.get("unsupported_capabilities"))
+            or not isinstance(snapshot.get("tasks"), list)
+            or not snapshot["tasks"]
+            or not isinstance(snapshot.get("project_objective"), str)
+            or not snapshot["project_objective"].strip()
+        ):
+            raise PermissionError("Stored execution plan snapshot is incomplete or not in an executable ready state.")
+
+        try:
+            plan = ExecutionPlanResponse.model_validate(snapshot)
+        except (ValidationError, TypeError, ValueError) as exc:
+            raise PermissionError(f"Stored execution plan snapshot failed schema validation: {exc}") from exc
+
+        if (
+            plan.schema_version != "1.1.0"
+            or plan.contract_version != "1.1.0"
+            or plan.status != "ready"
+            or plan.plan_state != "ready"
+            or plan.is_valid is not True
+            or bool(plan.contradictions)
+            or bool(plan.validation_errors)
+            or bool(plan.unsupported_capabilities)
+            or not plan.tasks
+        ):
+            raise PermissionError("Stored execution plan snapshot is not in an executable ready state.")
 
         if plan.baseline_id != baseline_id or plan.baseline_digest != baseline_digest:
             raise PermissionError("Stored baseline identity or digest does not match requested reference.")

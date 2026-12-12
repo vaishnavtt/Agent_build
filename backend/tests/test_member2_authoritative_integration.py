@@ -424,3 +424,117 @@ def test_8_real_common_app_db_save_and_missing_member1_baseline_gap():
         # Documented M1 blocker: current assembly WorkflowRead omits requirements_baseline & revisions
         assert "requirements_baseline" not in reloaded
         assert client.delete(f"/api/v1/workflows/{wf['id']}").status_code in (200, 204)
+
+
+def test_9_authorized_plan_adapter_hardening_rejects_corrupt_and_nonready_snapshots(monkeypatch):
+    """
+    Verify Member1AuthorizedPlanAdapter.read fails closed on malformed, incomplete,
+    non-ready, or tampered stored snapshots without masking genuine lookup DB outages,
+    and ensures corrupted stored plans never reach official workflow generation.
+    """
+    ready_plan = analyze_offline(ECHO_PROMPT)
+    ready_json = ready_plan.model_dump(mode="json")
+    b_id = ready_plan.baseline_id
+    b_digest = ready_plan.baseline_digest
+
+    # 1. Valid ready plan succeeds and generates workflow (HTTP 201)
+    app = create_app()
+    app.state.authorized_plan_reader = Member1AuthorizedPlanAdapter(lookup_fn=lambda req, bid, bdig: ready_json)
+    with TestClient(app) as client:
+        ok = client.post("/api/v1/workflows/generate", json=ready_json, headers={"X-Principal-ID": "alice"})
+        assert ok.status_code == 201
+
+    # 11. Unconfigured reader on app.state still fails closed with HTTP 503
+    unconf_app = create_app()
+    with TestClient(unconf_app) as client:
+        assert client.post("/api/v1/workflows/generate", json=ready_json).status_code == 503
+
+    # 9. Cross-owner access preserved -> HTTP 403 PLAN_ACCESS_DENIED
+    def deny_owner(req, bid, bdig):
+        raise PermissionError("Cross-owner baseline access denied.")
+
+    app.state.authorized_plan_reader = Member1AuthorizedPlanAdapter(lookup_fn=deny_owner)
+    with TestClient(app) as client:
+        res_403 = client.post("/api/v1/workflows/generate", json=ready_json, headers={"X-Principal-ID": "bob"})
+        assert res_403.status_code == 403
+        assert res_403.json()["detail"]["code"] == "PLAN_ACCESS_DENIED"
+
+    # 10. Missing baseline preserved -> HTTP 404 AUTHORIZED_PLAN_NOT_FOUND
+    app.state.authorized_plan_reader = Member1AuthorizedPlanAdapter(lookup_fn=lambda req, bid, bdig: None)
+    with TestClient(app) as client:
+        res_404 = client.post("/api/v1/workflows/generate", json=ready_json, headers={"X-Principal-ID": "alice"})
+        assert res_404.status_code == 404
+        assert res_404.json()["detail"]["code"] == "AUTHORIZED_PLAN_NOT_FOUND"
+
+    # 12. Genuine lookup / DB outage must NOT be masked as PermissionError
+    def db_outage(req, bid, bdig):
+        raise ConnectionError("Database connection lost")
+
+    outage_adapter = Member1AuthorizedPlanAdapter(lookup_fn=db_outage)
+    with pytest.raises(ConnectionError, match="Database connection lost"):
+        outage_adapter.read(SimpleNamespace(headers={}), b_id, b_digest)
+
+    # Corrupted, incomplete, non-ready, invalid-state, and digest-mismatched snapshots
+    tampered_text = copy.deepcopy(ready_json)
+    tampered_text["original_text"] = "Tampered requirement text"
+
+    non_ready_status = copy.deepcopy(ready_json)
+    non_ready_status["status"] = "needs_clarification"
+
+    mismatched_plan_state = copy.deepcopy(ready_json)
+    mismatched_plan_state["plan_state"] = "needs_clarification"
+
+    none_plan_state = copy.deepcopy(ready_json)
+    none_plan_state["plan_state"] = None
+
+    invalid_flag = copy.deepcopy(ready_json)
+    invalid_flag["is_valid"] = False
+
+    contradictory_ready = copy.deepcopy(ready_json)
+    contradictory_ready["contradictions"] = ["Contradictory instruction detected"]
+
+    empty_tasks = copy.deepcopy(ready_json)
+    empty_tasks["tasks"] = []
+
+    wrong_schema = copy.deepcopy(ready_json)
+    wrong_schema["schema_version"] = "1.0.0"
+
+    wrong_digest = copy.deepcopy(ready_json)
+    wrong_digest["baseline_digest"] = "0" * 64
+
+    bad_snapshots = [
+        "{{not-valid-json",
+        {"plan_snapshot": "{{not-valid-json"},
+        ["unexpected", "list"],
+        12345,
+        {},
+        {"status": "ready"},
+        {"project_objective": "Obj", "tasks": "not-a-list"},
+        {"project_objective": "Obj", "is_valid": {"not": "bool"}},
+        non_ready_status,
+        mismatched_plan_state,
+        none_plan_state,
+        invalid_flag,
+        contradictory_ready,
+        empty_tasks,
+        wrong_schema,
+        wrong_digest,
+        tampered_text,
+    ]
+
+    # Assert invalid stored snapshots NEVER reach official_generation.generate_verified_plan
+    def fail_if_called(*args, **kwargs):
+        pytest.fail("generate_verified_plan must never be invoked for invalid stored plans")
+
+    monkeypatch.setattr("app.api.v1.endpoints.official_generation.generate_verified_plan", fail_if_called)
+
+    with TestClient(app) as client:
+        for bad in bad_snapshots:
+            adapter = Member1AuthorizedPlanAdapter(lookup_fn=lambda req, bid, bdig, s=bad: s)
+            with pytest.raises(PermissionError):
+                adapter.read(SimpleNamespace(headers={"X-Principal-ID": "alice"}), b_id, b_digest)
+
+            app.state.authorized_plan_reader = adapter
+            resp = client.post("/api/v1/workflows/generate", json=ready_json, headers={"X-Principal-ID": "alice"})
+            assert resp.status_code == 403
+            assert resp.json()["detail"]["code"] == "PLAN_ACCESS_DENIED"
