@@ -21,10 +21,19 @@ class Settings(BaseSettings):
         "http://localhost:3000",
     ]
 
-    # AI Configuration (Placeholders for Member 3 & Member 5)
+    # AI Configuration (Member 2 provider settings; GEMINI_DIAGNOSIS_MODEL preserved empty by default for M6)
     GEMINI_API_KEY: str = ""
-    GEMINI_DEFAULT_MODEL: str = "gemini-1.5-pro"
+    GEMINI_DEFAULT_MODEL: str = "gemini-2.5-flash"
+    GEMINI_REQUEST_TIMEOUT_SECONDS: int = 30
+    GEMINI_MAX_RETRIES: int = 2
     GEMINI_DIAGNOSIS_MODEL: str = ""
+    SUPPORTED_GEMINI_MODELS: List[str] = [
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+        "gemini-2.0-flash",
+        "gemini-1.5-pro",
+        "gemini-1.5-flash",
+    ]
 
     # Execution Engine Configuration (Member 5 & Member 6)
     DEFAULT_TIMEOUT_SECONDS: int = 300

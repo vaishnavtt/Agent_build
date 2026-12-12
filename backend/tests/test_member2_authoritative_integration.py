@@ -1,0 +1,316 @@
+"""
+Member 2 Final Shared Integration & Authorized Baseline Verification Tests.
+
+Covers all Phase 6-10 integration requirements on integration/member2-fixes:
+1. Official ready v1.1.0 plan & v1.0.0 baseline payload generation + canonical UTF-8 SHA-256 parity
+2. Stable REQ-* and AC* ID preservation, constraints & exclusions
+3. Contradiction & clarification blocking (status=needs_clarification, HTTP 422 on generation)
+4. Fail-closed HTTP 503 when AuthorizedPlanReader/AuthorizedPlanSource is unconfigured
+5. Agreed AuthorizedPlanSource.read(request, baseline_id, baseline_digest) integration with
+   POST /api/v1/workflows/generate producing the exact two-node Echo (Input -> Output)
+6. Repeat reads, restart-safe SQLite readback, unrelated-user denial (403), missing (404), tamper (409)
+7. Member 5 & Member 6 original requirement & acceptance-criterion preservation without regeneration
+"""
+
+import copy
+import json
+import sqlite3
+from types import SimpleNamespace
+from typing import Optional
+
+import jsonschema
+import pytest
+from fastapi import Request
+from fastapi.testclient import TestClient
+
+from app.api.v1.endpoints.official_generation import AuthorizedPlanReader
+from app.main import create_app
+from app.schemas.requirement_analysis import (
+    ExecutionPlanResponse,
+    OriginalRequirementsBaselinePayload,
+)
+from app.services.baseline_payload import (
+    AuthorizedPlanSource,
+    BaselineMutationError,
+    BaselineReferenceError,
+    CanonicalSerializationError,
+    build_authoritative_registration_envelope,
+    build_original_requirements_baseline_payload,
+    canonical_json,
+    compute_baseline_digests,
+    compute_sha256,
+    project_member5_structured_requirements,
+    project_member6_original_requirements,
+    verify_authorized_plan_readback,
+    verify_plan_digest_integrity,
+)
+from app.services.official_plan_assembly import analyze_offline
+from app.services.requirement_analysis_service import RequirementAnalysisService
+
+
+ECHO_PROMPT = (
+    "Build an echo workflow for pasted text in raw_text format with no Document Reader, "
+    "no LLM, no tools, no Human Approval, and no external effects."
+)
+CONTRADICTION_PROMPT = "Echo user text without LLM and also use LLM to summarize it."
+AMBIGUOUS_PROMPT = "Build an AI workflow for us"
+
+
+class SqliteBackedAuthorizedPlanSource:
+    """
+    Test harness simulating Member 1's persistent authoritative baseline store across restarts
+    implementing the exact agreed AuthorizedPlanSource / AuthorizedPlanReader protocol.
+    """
+
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS auth_baselines (
+                baseline_id TEXT PRIMARY KEY,
+                baseline_digest TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                plan_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    def register(self, plan: ExecutionPlanResponse, owner_id: str) -> dict:
+        envelope = build_authoritative_registration_envelope(plan)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT OR REPLACE INTO auth_baselines (baseline_id, baseline_digest, owner_id, plan_json) VALUES (?, ?, ?, ?)",
+            (
+                envelope["baseline_id"],
+                envelope["baseline_digest"],
+                owner_id,
+                json.dumps(envelope["plan_snapshot"], sort_keys=True),
+            ),
+        )
+        conn.commit()
+        conn.close()
+        return envelope
+
+    def read(self, request: Request, baseline_id: str, baseline_digest: str) -> Optional[ExecutionPlanResponse]:
+        principal = request.headers.get("X-Principal-ID") or "anonymous"
+        conn = sqlite3.connect(self.db_path)
+        row = conn.execute(
+            "SELECT baseline_digest, owner_id, plan_json FROM auth_baselines WHERE baseline_id = ?",
+            (baseline_id,),
+        ).fetchone()
+        conn.close()
+        if not row:
+            return None
+        stored_digest, owner_id, plan_json = row
+        if principal != owner_id:
+            raise PermissionError("Unauthorized baseline principal.")
+        if stored_digest != baseline_digest:
+            raise PermissionError("Digest mismatch.")
+        return ExecutionPlanResponse.model_validate(json.loads(plan_json))
+
+
+def test_1_official_ready_echo_plan_ids_exclusions_and_v1_payload():
+    plan = analyze_offline(ECHO_PROMPT)
+    assert plan.schema_version == "1.1.0"
+    assert plan.contract_version == "1.1.0"
+    assert plan.status == "ready"
+    assert plan.plan_state == "ready"
+    assert plan.is_valid is True
+    assert plan.source_mode == "deterministic_fallback"
+    assert [t.component for t in plan.tasks] == ["Input", "Output"]
+    assert [(c.source, c.target, c.source_handle, c.target_handle) for c in plan.connections] == [
+        ("T1", "T2", "output", "input")
+    ]
+    assert plan.tasks[1].config["outputFormat"] == "raw_text"
+
+    req_ids = [r.requirement_id for r in plan.requirements.requirement_records]
+    ac_ids = [ac.criterion_id or ac.id for ac in plan.acceptance_criteria]
+    assert req_ids == ["REQ-01", "REQ-02"]
+    assert ac_ids == ["AC1", "AC2"]
+    assert all(ac.requirement_id in req_ids for ac in plan.acceptance_criteria)
+
+    verified = verify_plan_digest_integrity(plan)
+    assert verified["baseline_id"] == plan.baseline_id
+    assert verified["baseline_digest"] == plan.baseline_digest
+
+    baseline_v1 = build_original_requirements_baseline_payload(plan, authority="member1_authoritative")
+    assert baseline_v1.baseline_schema_version == "1.0.0"
+    assert baseline_v1.execution_plan_schema_version == "1.1.0"
+    assert baseline_v1.baseline_id == plan.baseline_id
+    assert baseline_v1.baseline_digest == plan.baseline_digest
+    assert set(["llm", "document_reader", "human_approval", "tools"]).issubset(
+        set(baseline_v1.original_requirements.exclusions)
+    )
+    jsonschema.validate(instance=baseline_v1.model_dump(), schema=OriginalRequirementsBaselinePayload.model_json_schema())
+
+
+def test_2_canonical_sha256_determinism_and_tamper_rejection():
+    a = {"z": [1, 2], "a": "café"}
+    b = {"a": "café", "z": [1, 2]}
+    assert canonical_json(a) == canonical_json(b)
+    assert compute_sha256(a) == compute_sha256(b)
+
+    with pytest.raises(CanonicalSerializationError):
+        canonical_json({"nan": float("nan")})
+    with pytest.raises(CanonicalSerializationError):
+        canonical_json({1: "bad_key"})
+
+    plan = analyze_offline(ECHO_PROMPT).model_dump(mode="json")
+    tampered = copy.deepcopy(plan)
+    tampered["original_text"] = "Tampered requirement"
+    with pytest.raises(BaselineMutationError):
+        verify_plan_digest_integrity(tampered)
+
+
+def test_3_contradictions_and_clarifications_blocked_from_generation_and_registration():
+    contradiction = analyze_offline(CONTRADICTION_PROMPT)
+    assert contradiction.status == "needs_clarification"
+    assert contradiction.plan_state == "needs_clarification"
+    assert contradiction.is_valid is False
+    assert contradiction.tasks == []
+    assert contradiction.connections == []
+    assert len(contradiction.contradictions) >= 1
+
+    ambiguous = analyze_offline(AMBIGUOUS_PROMPT)
+    assert ambiguous.status == "needs_clarification"
+    assert ambiguous.tasks == []
+
+    for blocked_plan in (contradiction, ambiguous):
+        with pytest.raises(BaselineReferenceError):
+            build_authoritative_registration_envelope(blocked_plan)
+
+    with TestClient(create_app()) as client:
+        for blocked_plan in (contradiction, ambiguous):
+            resp = client.post("/api/v1/workflows/generate", json=blocked_plan.model_dump(mode="json"))
+            assert resp.status_code == 422
+
+        # Ready plan WITHOUT configured reader fails closed with 503
+        ready = analyze_offline(ECHO_PROMPT)
+        fail_closed = client.post("/api/v1/workflows/generate", json=ready.model_dump(mode="json"))
+        assert fail_closed.status_code == 503
+        assert fail_closed.json()["detail"]["code"] == "BASELINE_VERIFICATION_UNAVAILABLE"
+
+
+def test_4_authorized_plan_source_end_to_end_echo_repeat_restart_and_denial(tmp_path):
+    db_file = str(tmp_path / "m1_authoritative_sim.db")
+    plan = analyze_offline(ECHO_PROMPT)
+    plan_json = plan.model_dump(mode="json")
+
+    reader_boot1 = SqliteBackedAuthorizedPlanSource(db_file)
+    assert isinstance(reader_boot1, AuthorizedPlanSource)
+    envelope = reader_boot1.register(plan, owner_id="alice")
+    assert envelope["baseline_id"] == plan.baseline_id
+    assert envelope["baseline_digest"] == plan.baseline_digest
+
+    # Boot 1: Authorized generation, repeat reads, and denials
+    app1 = create_app()
+    app1.state.authorized_plan_reader = reader_boot1
+    with TestClient(app1) as client1:
+        assert callable(getattr(client1.app.state.authorized_plan_reader, "read", None))
+
+        # Authorized principal generates 2-node Input -> Output workflow
+        res1 = client1.post("/api/v1/workflows/generate", json=plan_json, headers={"X-Principal-ID": "alice"})
+        assert res1.status_code == 201
+        wf1 = res1.json()
+        assert [n["type"] for n in wf1["nodes"]] == ["Input", "Output"]
+        assert wf1["nodes"][1]["config"]["outputFormat"] == "raw_text"
+        assert [(e["sourceHandle"], e["targetHandle"]) for e in wf1["edges"]] == [("output", "input")]
+        assert wf1["requirements_baseline"] == {
+            "baseline_id": plan.baseline_id,
+            "baseline_digest": plan.baseline_digest,
+        }
+
+        # Repeat read consistency
+        res2 = client1.post("/api/v1/workflows/generate", json=plan_json, headers={"X-Principal-ID": "alice"})
+        assert res2.status_code == 201
+        wf2 = res2.json()
+        assert [n["type"] for n in wf2["nodes"]] == ["Input", "Output"]
+        assert wf2["requirements_baseline"] == wf1["requirements_baseline"]
+
+        # Unrelated user denied -> 403
+        denied = client1.post("/api/v1/workflows/generate", json=plan_json, headers={"X-Principal-ID": "bob"})
+        assert denied.status_code == 403
+        assert denied.json()["detail"]["code"] == "PLAN_ACCESS_DENIED"
+
+        # Tampered plan payload with registered baseline_id -> 409 mismatch
+        tampered_plan = copy.deepcopy(plan_json)
+        tampered_plan["original_text"] = "Silent override attempt"
+        mismatch = client1.post("/api/v1/workflows/generate", json=tampered_plan, headers={"X-Principal-ID": "alice"})
+        assert mismatch.status_code == 409
+
+        # Unknown baseline_id -> 404
+        missing_plan = copy.deepcopy(plan_json)
+        missing_plan["baseline_id"] = "bl-ffffffffffffffff"
+        missing = client1.post("/api/v1/workflows/generate", json=missing_plan, headers={"X-Principal-ID": "alice"})
+        assert missing.status_code == 404
+
+    # Boot 2 (simulated process restart using fresh FastAPI app and fresh reader over persisted SQLite DB)
+    reader_boot2 = SqliteBackedAuthorizedPlanSource(db_file)
+    app2 = create_app()
+    app2.state.authorized_plan_reader = reader_boot2
+    with TestClient(app2) as client2:
+        readback = reader_boot2.read(
+            SimpleNamespace(headers={"X-Principal-ID": "alice"}),
+            plan.baseline_id,
+            plan.baseline_digest,
+        )
+        verified_readback = verify_authorized_plan_readback(plan, readback)
+        assert verified_readback.model_dump(mode="json") == plan_json
+
+        res_restart = client2.post("/api/v1/workflows/generate", json=plan_json, headers={"X-Principal-ID": "alice"})
+        assert res_restart.status_code == 201
+        assert res_restart.json()["requirements_baseline"] == wf1["requirements_baseline"]
+
+        # Unrelated user still denied after restart
+        assert client2.post("/api/v1/workflows/generate", json=plan_json, headers={"X-Principal-ID": "eve"}).status_code == 403
+
+
+def test_5_member5_and_member6_criteria_preservation_without_regeneration():
+    plan = analyze_offline(
+        "Filter uploaded CSV rows where amount > 120 and require human approval before returning results."
+    )
+    assert plan.status == "ready"
+    orig_req_ids = [r.requirement_id for r in plan.requirements.requirement_records]
+    orig_ac_ids = [ac.criterion_id or ac.id for ac in plan.acceptance_criteria]
+
+    # Member 5 projection
+    m5_input = project_member5_structured_requirements(plan)
+    assert m5_input["baseline_id"] == plan.baseline_id
+    assert m5_input["baseline_digest"] == plan.baseline_digest
+    assert [r["requirement_id"] for r in m5_input["requirements"]["requirement_records"]] == orig_req_ids
+    assert [ac.get("criterion_id") or ac.get("id") for ac in m5_input["acceptance_criteria"]] == orig_ac_ids
+
+    # Member 6 projection
+    m6_orig = project_member6_original_requirements(plan)
+    assert m6_orig.baseline_id == plan.baseline_id
+    assert m6_orig.baseline_digest == plan.baseline_digest
+    assert m6_orig.description == plan.original_text
+    assert [c.criterion_id for c in m6_orig.acceptance_criteria] == orig_ac_ids
+
+
+def test_6_default_offline_false_preserves_mocked_gemini_and_legacy_route_profile():
+    # Ensure default RequirementAnalysisService.analyze_requirements() reaches mocked Gemini when offline=False
+    svc = RequirementAnalysisService()
+    mocked_payload = {
+        "project_objective": "Summarize text via mocked Gemini",
+        "inputs": ["text"],
+        "processing": ["Summarize"],
+        "outputs": ["summary"],
+        "tasks": [
+            {"task_id": "T1", "task_name": "In", "component": "Input", "dependencies": [], "input": "text", "expected_output": "text"},
+            {"task_id": "T2", "task_name": "LLM", "component": "LLM", "dependencies": ["T1"], "input": "text", "expected_output": "summary"},
+            {"task_id": "T3", "task_name": "Out", "component": "Output", "dependencies": ["T2"], "input": "summary", "expected_output": "summary"},
+        ],
+    }
+    import unittest.mock as mock
+    with mock.patch("app.services.requirement_analysis_service.call_gemini_json", return_value=mocked_payload) as m_gem:
+        res = svc.analyze_requirements("Summarize pasted text concisely.")
+        assert m_gem.called
+        assert res.status == "ready"
+
+    # Ensure assembly_routes=False keeps legacy route profile intact
+    with TestClient(create_app(assembly_routes=False)) as client:
+        assert "/api/v1/workflows/generate" not in client.get("/openapi.json").json()["paths"]
