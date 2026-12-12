@@ -1,3 +1,4 @@
+import { fetchWithApiSession } from '../utils/apiSession';
 import { canvasSignature, executeSavedRevision, openSavedRevision, parseExecutionInputs, stableJson, ProtectedWorkflowError, type RunIntent, type SavedRevision } from '../utils/authorizedExecution';
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import {
@@ -808,7 +809,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
     setIsReliabilityGenerating(true);
     try {
-      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/reliability/scenarios`, {
+      const response = await fetchWithApiSession(`/api/v1/workflows/${scope.workflowId}/reliability/scenarios`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ workflow_revision_id: scope.workflowRevisionId }),
@@ -850,7 +851,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setIsReliabilityRunning(true);
     setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'RUNNING', score: null, scoreWithheldReason: 'RUNNING — awaiting controlled server-side execution evidence.' } : previous);
     try {
-      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/reliability/run`, {
+      const response = await fetchWithApiSession(`/api/v1/workflows/${scope.workflowId}/reliability/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ workflow_revision_id: scope.workflowRevisionId }),

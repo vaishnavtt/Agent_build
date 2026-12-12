@@ -1,3 +1,4 @@
+import { fetchWithApiSession } from './apiSession';
 import type { Edge, Node } from '@xyflow/react';
 import type { ComponentType } from '../types';
 
@@ -165,7 +166,7 @@ function errorDetails(body: unknown): string {
 }
 
 export async function requestGeneratedWorkflow(baseUrl: string, plan: unknown, signal: AbortSignal) {
-  const response = await fetch(`${baseUrl}/workflows/generate`, {
+  const response = await fetchWithApiSession(`${baseUrl}/workflows/generate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(plan),

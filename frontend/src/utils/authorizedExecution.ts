@@ -1,3 +1,4 @@
+import { fetchWithApiSession } from './apiSession';
 import type { Edge, Node } from '@xyflow/react';
 import { decodeGeneratedWorkflow, serializeWorkflowEdge } from './workflowGeneration';
 
@@ -22,7 +23,7 @@ export class ProtectedWorkflowError extends Error {
 }
 
 async function request(path: string, init: RequestInit) {
-  const response = await fetch('/api/v1' + path, { ...init, credentials: 'same-origin' });
+  const response = await fetchWithApiSession('/api/v1' + path, { ...init, credentials: 'same-origin' });
   const body = await response.json().catch(() => null);
   if (!response.ok) {
     const status = response.status;
