@@ -1,0 +1,74 @@
+"""M5 trusted test-case lookup for M4 execution-time binding.
+
+This is a provider-backed boundary: callers supply no definition payload; the
+registered immutable baseline is the sole source of inputs and assertions.
+"""
+from dataclasses import dataclass
+
+from app.services.member4_execution_adapter import HostPrincipal, _input_digest
+from app.services.repair.receipt_verification import VerificationEvidenceSource
+from app.services.repair.recovery_contracts import RecoveryScope
+from app.services.testing.definition_digest import compute_test_definition_digest
+
+
+@dataclass(frozen=True)
+class RegisteredTestCaseContext:
+    case_id: str
+    workflow_id: str
+    workflow_revision_id: str
+    baseline_id: str
+    baseline_digest: str
+    definition_digest: str
+    input_digest: str
+    input_payload: dict
+    typed_assertions: tuple
+
+
+class RegisteredTestCaseLookup:
+    """Resolve one immutable registered case through the host-authorized source."""
+
+    def __init__(self, source: VerificationEvidenceSource) -> None:
+        self._source = source
+
+    def get_registered_case(
+        self, principal: HostPrincipal, scope: RecoveryScope, *, baseline_id: str,
+        baseline_digest: str, case_id: str, definition_digest: str, input_digest: str,
+    ) -> RegisteredTestCaseContext | None:
+        context = self.resolve_registered_case(
+            principal, scope, baseline_id=baseline_id, baseline_digest=baseline_digest,
+            case_id=case_id, definition_digest=definition_digest,
+        )
+        if context is None or input_digest != context.input_digest:
+            return None
+        return context
+
+    def resolve_registered_case(
+        self, principal: HostPrincipal, scope: RecoveryScope, *, baseline_id: str,
+        baseline_digest: str, case_id: str, definition_digest: str,
+    ) -> RegisteredTestCaseContext | None:
+        """Return only server-registered input and its canonical digest for M4.
+
+        M4 recomputes ``input_digest`` from the returned defensive input copy
+        before execution; no caller-provided input metadata is trusted here.
+        """
+        registered = self._source.get_baseline(principal, scope)
+        if registered is None or registered.subject_id != principal.principal_id:
+            return None
+        if registered.requirements_reference != (baseline_id, baseline_digest):
+            return None
+        for definition in registered.definitions:
+            case = definition.case
+            if case.test_case_id != case_id:
+                continue
+            actual_definition = compute_test_definition_digest(case)
+            actual_input = _input_digest(case.sample_input)
+            if definition.digest != actual_definition or definition_digest != actual_definition:
+                return None
+            return RegisteredTestCaseContext(
+                case_id=case_id, workflow_id=scope.workflow_id,
+                workflow_revision_id=scope.workflow_revision_id,
+                baseline_id=baseline_id, baseline_digest=baseline_digest,
+                definition_digest=actual_definition, input_digest=actual_input,
+                input_payload=dict(case.sample_input), typed_assertions=tuple(case.typed_assertions),
+            )
+        return None

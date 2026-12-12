@@ -22,6 +22,7 @@ from app.services.repair.recovery_contracts import BaselineTest, RecoveryScope, 
 from app.services.repair.service import WorkflowSnapshot
 from app.services.repair.structural import StructuralCandidateIdentity
 from app.services.testing.definition_digest import compute_test_definition_digest
+from app.services.testing.registered_case_registry import RegisteredTestCaseLookup
 
 from tests.test_official_plan_assembly import ECHO
 
@@ -143,6 +144,49 @@ def test_ordinary_receipt_evaluation_needs_no_recovery_or_execution_methods(setu
     assert original_failure.assertions == (("assertion-1", False),)
     assert reader.evaluate(SimpleNamespace(principal_id="other", is_authenticated=True),
                            setup.scope, setup.regression) is None
+
+
+def test_registered_case_lookup_requires_authoritative_scope_and_immutable_digests(setup):
+    lookup = RegisteredTestCaseLookup(setup.readers)
+    definition = setup.failed
+    baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
+    input_digest = _input_digest(definition.case.sample_input)
+    found = lookup.get_registered_case(
+        setup.principal, setup.scope, baseline_id=baseline_id, baseline_digest=baseline_digest,
+        case_id=definition.case.test_case_id, definition_digest=definition.digest, input_digest=input_digest,
+    )
+    assert found is not None
+    assert found.input_payload == definition.case.sample_input
+    assert found.typed_assertions == tuple(definition.case.typed_assertions)
+    found.input_payload["mutated"] = True
+    assert "mutated" not in definition.case.sample_input
+    for field, value in (("case_id", "unknown"), ("baseline_digest", "wrong"),
+                         ("definition_digest", "wrong"), ("input_digest", "wrong")):
+        kwargs = dict(baseline_id=baseline_id, baseline_digest=baseline_digest,
+                      case_id=definition.case.test_case_id, definition_digest=definition.digest,
+                      input_digest=input_digest)
+        kwargs[field] = value
+        assert lookup.get_registered_case(setup.principal, setup.scope, **kwargs) is None
+    assert lookup.get_registered_case(SimpleNamespace(principal_id="other", is_authenticated=True), setup.scope,
+                                      baseline_id=baseline_id, baseline_digest=baseline_digest,
+                                      case_id=definition.case.test_case_id, definition_digest=definition.digest,
+                                      input_digest=input_digest) is None
+
+
+def test_registered_case_resolver_returns_authoritative_input_without_client_digest(setup):
+    lookup = RegisteredTestCaseLookup(setup.readers)
+    definition = setup.failed
+    baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
+    resolved = lookup.resolve_registered_case(
+        setup.principal, setup.scope, baseline_id=baseline_id, baseline_digest=baseline_digest,
+        case_id=definition.case.test_case_id, definition_digest=definition.digest,
+    )
+    assert resolved is not None
+    assert resolved.input_digest == _input_digest(resolved.input_payload)
+    assert lookup.resolve_registered_case(
+        setup.principal, setup.scope, baseline_id=baseline_id, baseline_digest=baseline_digest,
+        case_id=definition.case.test_case_id, definition_digest="wrong",
+    ) is None
 
 
 @pytest.mark.parametrize(("output", "group"), [
