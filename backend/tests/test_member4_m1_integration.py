@@ -52,10 +52,13 @@ from app.services.member4_execution_adapter import (
 )
 from app.services.member4_execution_adapter import WorkflowRevisionUnavailable
 from app.services.member4_execution_bindings import (
+    CandidateExecutionRegistry,
     M1AuthorizedRevisionReader,
     M1ExecutionReceiptStore,
+    assert_candidate_side_effect_safe,
     build_authorized_execution_adapter,
     canonical_graph_digest,
+    execute_isolated_candidate,
 )
 from app.services.workflow_service import WorkflowService
 
@@ -759,3 +762,126 @@ def test_missing_registered_graph_digest_currently_allowed_pending_m1_registry()
     reader = _reader_with_revision(_sample_snapshot())
     revision = reader.get_authorized_revision(alice, "wf-1", "rev-1")
     assert revision.id == "rev-1"
+
+
+# ---------------------------------------------------------------------------
+# Isolated candidate execution for Member 6 (Phase 6)
+# ---------------------------------------------------------------------------
+
+def _candidate_graph(workflow_id="wf-1"):
+    return {
+        "id": workflow_id,
+        "schemaVersion": "1.0.0",
+        "metadata": {"id": workflow_id, "name": "Candidate WF"},
+        "configuration": {},
+        "nodes": copy.deepcopy(INPUT_OUTPUT_NODES),
+        "edges": copy.deepcopy(INPUT_OUTPUT_EDGES),
+    }
+
+
+def _run_candidate(principal, graph, inputs, *, engine=None, registry=None, digest=None, subject=None):
+    return asyncio.run(
+        execute_isolated_candidate(
+            principal=principal,
+            workflow_id="wf-1",
+            candidate_revision_id="candidate-rev-1",
+            graph=graph,
+            inputs=inputs,
+            expected_graph_digest=digest if digest is not None else canonical_graph_digest(graph),
+            registered_subject_id=subject if subject is not None else principal.principal_id,
+            engine=engine,
+            registry=registry or CandidateExecutionRegistry(),
+        )
+    )
+
+
+def test_candidate_valid_digest_executes_with_distinct_identity(db_env):
+    _engine, SessionLocal = db_env
+    alice = make_principal("alice")
+    workflow_id, revision_id = seed_workflow(SessionLocal, alice)
+    production = run_execute(
+        SessionLocal, alice, workflow_id, revision_id, "prod-key", {"in1": "production"}
+    )
+
+    engine = CountingEngine()
+    graph = _candidate_graph(workflow_id)
+    result = _run_candidate(alice, graph, {"in1": "cand"}, engine=engine)
+
+    assert result.status == "SUCCESS"
+    assert result.output_result["result"] == "cand"
+    assert result.candidate_revision_id == "candidate-rev-1"
+    assert result.run_id != production.execution_id
+    assert len(engine.calls) == 1
+    # Production receipt untouched; candidate created no M1 execution row
+    # (durable candidate persistence awaits M1 candidate registration).
+    row = fetch_row(SessionLocal, production.execution_id)
+    assert row.output_data == production.receipt.output_result
+    session = SessionLocal()
+    try:
+        assert session.query(WorkflowExecutionModel).filter_by(workflow_id=workflow_id).count() == 1
+    finally:
+        session.close()
+
+
+def test_candidate_digest_mismatch_and_missing_rejected_no_dispatch():
+    alice = make_principal("alice")
+    graph = _candidate_graph()
+    engine = CountingEngine()
+    tampered = copy.deepcopy(graph)
+    tampered["nodes"] = tampered["nodes"][:1]
+
+    with pytest.raises(ValueError):
+        _run_candidate(alice, tampered, {"in1": "x"}, engine=engine, digest=canonical_graph_digest(graph))
+    with pytest.raises(ValueError):
+        _run_candidate(alice, graph, {"in1": "x"}, engine=engine, digest="bad")
+    with pytest.raises(ValueError):
+        _run_candidate(alice, graph, {"in1": "x"}, engine=engine, digest="")
+    assert engine.calls == []
+
+
+def test_candidate_wrong_subject_rejected_no_dispatch():
+    alice = make_principal("alice")
+    bob = make_principal("bob")
+    engine = CountingEngine()
+    with pytest.raises(PermissionError):
+        _run_candidate(bob, _candidate_graph(), {"in1": "x"}, engine=engine, subject=alice.principal_id)
+    assert engine.calls == []
+
+
+@pytest.mark.parametrize("node_type", ["LLM", "Tool", "Document Reader", "Human Approval"])
+def test_candidate_side_effect_policy_rejects_unsafe_nodes(node_type):
+    graph = _candidate_graph()
+    graph["nodes"] = graph["nodes"] + [
+        {"id": "bad1", "type": node_type, "name": "Bad", "position": {"x": 2, "y": 0}, "config": {}}
+    ]
+    with pytest.raises(PermissionError):
+        assert_candidate_side_effect_safe(graph)
+
+
+def test_candidate_side_effect_attempt_rejected_before_dispatch():
+    alice = make_principal("alice")
+    graph = _candidate_graph()
+    graph["nodes"][1] = {
+        "id": "evil", "type": "LLM", "name": "LLM",
+        "position": {"x": 1, "y": 0}, "config": {},
+    }
+    engine = CountingEngine()
+    with pytest.raises(PermissionError):
+        _run_candidate(alice, graph, {"in1": "x"}, engine=engine)
+    assert engine.calls == []
+
+
+def test_candidate_duplicate_request_same_run_id_no_redispatch():
+    alice = make_principal("alice")
+    graph = _candidate_graph()
+    engine = CountingEngine()
+    registry = CandidateExecutionRegistry()
+
+    first = _run_candidate(alice, graph, {"in1": "dup"}, engine=engine, registry=registry)
+    second = _run_candidate(alice, graph, {"in1": "dup"}, engine=engine, registry=registry)
+    assert second.run_id == first.run_id
+    assert len(engine.calls) == 1
+
+    third = _run_candidate(alice, graph, {"in1": "changed"}, engine=engine, registry=registry)
+    assert third.run_id != first.run_id
+    assert len(engine.calls) == 2

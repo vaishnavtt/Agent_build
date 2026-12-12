@@ -438,6 +438,160 @@ class M4EngineRunner:
         return report
 
 
+# ---------------------------------------------------------------------------
+# Isolated candidate execution for Member 6 repair verification (Phase 6)
+# ---------------------------------------------------------------------------
+
+# Node types whose handlers perform only local, side-effect-free computation.
+# LLM (provider calls), Tool (outbound registry calls), Document Reader
+# (filesystem reads), and Human Approval (external/human side effects) are
+# deliberately excluded from candidate execution.
+CANDIDATE_SAFE_NODE_TYPES = frozenset({"Input", "Output", "Condition"})
+
+
+@dataclass(frozen=True)
+class IsolatedCandidateResult:
+    run_id: str
+    workflow_id: str
+    candidate_revision_id: str
+    status: str
+    output_result: Any
+    error_message: Optional[str]
+    error_code: Optional[str]
+    failed_node_id: Optional[str]
+    node_logs: Any
+    metrics: Any
+    input_digest: str
+
+
+class CandidateExecutionRegistry:
+    """In-process candidate idempotency registry.
+
+    Durable candidate persistence is BLOCKED on Member 1 candidate-revision
+    registration (see report): M1's execution claim validates revision ids
+    against ``workflow_revisions`` and ``revision_id`` is a foreign key, so
+    an unregistered candidate id cannot be claimed/persisted there without
+    an M1 interface. This registry only deduplicates within the process.
+    """
+
+    def __init__(self) -> None:
+        import threading
+
+        self._lock = threading.Lock()
+        self._by_key: dict = {}
+
+    def get(self, key):
+        with self._lock:
+            return self._by_key.get(key)
+
+    def put(self, key, result) -> None:
+        with self._lock:
+            self._by_key.setdefault(key, result)
+
+
+_default_candidate_registry = CandidateExecutionRegistry()
+
+
+def assert_candidate_side_effect_safe(graph: Any) -> None:
+    """Reject candidate graphs containing non-local/side-effectful nodes."""
+    if not isinstance(graph, Mapping):
+        raise ValueError("Candidate graph must be a JSON object.")
+    nodes = graph.get("nodes")
+    if not isinstance(nodes, list) or not nodes:
+        raise ValueError("Candidate graph has no nodes.")
+    unsafe = []
+    for node in nodes:
+        if not isinstance(node, Mapping):
+            raise ValueError("Candidate graph contains an invalid node.")
+        node_type = node.get("type")
+        if node_type not in CANDIDATE_SAFE_NODE_TYPES:
+            unsafe.append(str(node_type))
+    if unsafe:
+        raise PermissionError(
+            "Candidate execution blocked by side-effect policy for node types: "
+            + ", ".join(sorted(set(unsafe)))
+        )
+
+
+async def execute_isolated_candidate(
+    *,
+    principal,
+    workflow_id: str,
+    candidate_revision_id: str,
+    graph: Mapping[str, Any],
+    inputs: Mapping[str, Any],
+    expected_graph_digest: str,
+    registered_subject_id: str,
+    engine=None,
+    registry: Optional[CandidateExecutionRegistry] = None,
+) -> IsolatedCandidateResult:
+    """Execute a registered candidate graph in isolation.
+
+    Gates (all before dispatch): authenticated registered subject, exact
+    registered graph digest, and the side-effect node policy. The candidate
+    runs under a distinct server-generated run id and never touches
+    production execution identity or receipts. Persistence beyond the
+    in-process registry awaits Member 1 candidate registration.
+    """
+    import uuid
+
+    subject_id = getattr(principal, "principal_id", None)
+    if (
+        getattr(principal, "is_authenticated", False) is not True
+        or not isinstance(subject_id, str)
+        or not subject_id
+    ):
+        raise PermissionError("A verified host principal is required.")
+    if subject_id != registered_subject_id:
+        raise PermissionError("Candidate access denied for this subject.")
+    if (
+        not isinstance(candidate_revision_id, str)
+        or not candidate_revision_id
+        or candidate_revision_id != candidate_revision_id.strip()
+    ):
+        raise ValueError("A registered candidate revision id is required.")
+    if (
+        not isinstance(expected_graph_digest, str)
+        or len(expected_graph_digest) != 64
+        or any(c not in "0123456789abcdef" for c in expected_graph_digest)
+    ):
+        raise ValueError("A registered candidate graph digest is required.")
+    if canonical_graph_digest(graph) != expected_graph_digest:
+        raise ValueError("Candidate graph digest mismatch.")
+    assert_candidate_side_effect_safe(graph)
+
+    registry = registry or _default_candidate_registry
+    input_digest = _input_digest(inputs)
+    idempotency_key = (candidate_revision_id, input_digest)
+    existing = registry.get(idempotency_key)
+    if existing is not None:
+        return existing
+
+    run_id = str(uuid.uuid4())
+    runner = M4EngineRunner(engine)
+    report = await runner.execute(
+        copy.deepcopy(dict(graph)),
+        copy.deepcopy(dict(inputs)),
+        run_id,
+        candidate_revision_id,
+    )
+    result = IsolatedCandidateResult(
+        run_id=run_id,
+        workflow_id=workflow_id,
+        candidate_revision_id=candidate_revision_id,
+        status=_status_str(report.status),
+        output_result=jsonable(report.result),
+        error_message=report.error_message,
+        error_code=_status_str(report.error_code) if report.error_code is not None else None,
+        failed_node_id=report.failed_node_id,
+        node_logs=jsonable(report.node_logs),
+        metrics=jsonable(report.metrics),
+        input_digest=input_digest,
+    )
+    registry.put(idempotency_key, result)
+    return result
+
+
 def build_authorized_execution_adapter(
     db,
     *,
