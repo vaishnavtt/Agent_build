@@ -31,7 +31,8 @@ function Harness() {
   useEffect(() => {
     window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      setRequests((previous) => [...previous, `${init?.method || 'GET'} ${url}`]);
+      const body = typeof init?.body === 'string' ? ` ${init.body}` : '';
+      setRequests((previous) => [...previous, `${init?.method || 'GET'} ${url}${body}`]);
       if (url.includes('/health')) return Promise.resolve(response({ status: 'ok' }));
       if (url.includes('/reliability/scenarios')) return Promise.resolve(response(scenarios));
       if (url.includes('/reliability/run')) {

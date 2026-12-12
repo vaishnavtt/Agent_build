@@ -92,8 +92,16 @@ interface ReliabilityScope {
   workflowRevisionId: string;
   snapshotKey: string;
   view: number;
+  operation: ReliabilityOperation;
   sequence: number;
 }
+
+type ReliabilityOperation = 'generation' | 'run' | 'regression';
+
+type ReliabilityRequestSlot = {
+  controller: AbortController | null;
+  sequence: number;
+};
 
 interface WorkflowContextType {
   currentPage: PageView;
@@ -303,8 +311,11 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   currentExecutionIdRef.current = currentExecution?.id ?? null;
   const runSeqRef = useRef<number>(0);
   const workflowView = useRef(0);
-  const reliabilitySeqRef = useRef(0);
-  const reliabilityAbortRef = useRef<AbortController | null>(null);
+  const reliabilityRequestsRef = useRef<Record<ReliabilityOperation, ReliabilityRequestSlot>>({
+    generation: { controller: null, sequence: 0 },
+    run: { controller: null, sequence: 0 },
+    regression: { controller: null, sequence: 0 },
+  });
   const [activeRevision, setActiveRevision] = useState<ActiveRevision | null>(null);
   const activeRunSeqRef = useRef<number | null>(null);
   const [executionError, setExecutionError] = useState<string | null>(null);
@@ -637,26 +648,41 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     snapshotKey,
   }), []);
 
-  const beginReliabilityRequest = useCallback(() => {
-    reliabilityAbortRef.current?.abort();
-    const controller = new AbortController();
-    reliabilityAbortRef.current = controller;
-    return { controller, sequence: ++reliabilitySeqRef.current };
+  const cancelReliabilityRequest = useCallback((operation: ReliabilityOperation) => {
+    const slot = reliabilityRequestsRef.current[operation];
+    slot.sequence += 1;
+    slot.controller?.abort();
+    slot.controller = null;
+    if (operation === 'generation') setIsReliabilityGenerating(false);
+    if (operation === 'run') setIsReliabilityRunning(false);
   }, []);
 
-  const currentReliabilityScope = useCallback((sequence: number): ReliabilityScope | null => {
+  const cancelAllReliabilityRequests = useCallback(() => {
+    (Object.keys(reliabilityRequestsRef.current) as ReliabilityOperation[]).forEach(cancelReliabilityRequest);
+  }, [cancelReliabilityRequest]);
+
+  const beginReliabilityRequest = useCallback((operation: ReliabilityOperation) => {
+    const slot = reliabilityRequestsRef.current[operation];
+    slot.controller?.abort();
+    const controller = new AbortController();
+    slot.controller = controller;
+    return { controller, sequence: ++slot.sequence };
+  }, []);
+
+  const currentReliabilityScope = useCallback((operation: ReliabilityOperation, sequence: number): ReliabilityScope | null => {
     if (!activeRevision?.workflow_id || !activeRevision.workflow_revision_id) return null;
     return {
       workflowId: activeRevision.workflow_id,
       workflowRevisionId: activeRevision.workflow_revision_id,
       snapshotKey: reliabilitySnapshotKey(),
       view: workflowView.current,
+      operation,
       sequence,
     };
   }, [activeRevision, reliabilitySnapshotKey]);
 
   const isCurrentReliabilityScope = useCallback((scope: ReliabilityScope) => (
-    reliabilitySeqRef.current === scope.sequence &&
+    reliabilityRequestsRef.current[scope.operation].sequence === scope.sequence &&
     workflowView.current === scope.view &&
     reliabilitySnapshotKey() === scope.snapshotKey &&
     activeRevision?.workflow_id === scope.workflowId &&
@@ -734,23 +760,27 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   useEffect(() => {
     const currentSnapshot = reliabilitySnapshotKey();
     if (reliabilityLab && reliabilityLab.snapshotKey !== currentSnapshot && reliabilityLab.lifecycle !== 'STALE') {
-      reliabilitySeqRef.current += 1;
-      reliabilityAbortRef.current?.abort();
-      reliabilityAbortRef.current = null;
+      cancelAllReliabilityRequests();
       setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'STALE', score: null, scoreWithheldReason: 'Workflow changed after this Reliability Lab request. Generate scenarios again before treating any result as current evidence.' } : previous);
     }
-  }, [reliabilityLab, reliabilitySnapshotKey]);
+  }, [cancelAllReliabilityRequests, reliabilityLab, reliabilitySnapshotKey]);
 
   const generateReliabilityScenarios = useCallback(async () => {
-    const { controller, sequence } = beginReliabilityRequest();
-    const scope = currentReliabilityScope(sequence);
+    cancelReliabilityRequest('run');
+    const { controller, sequence } = beginReliabilityRequest('generation');
+    const scope = currentReliabilityScope('generation', sequence);
     if (!scope) {
       setReliabilityLab(unavailableReliability(reliabilitySnapshotKey(), reliabilityUnavailableReason));
       return;
     }
     setIsReliabilityGenerating(true);
     try {
-      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/reliability/scenarios`, { method: 'POST', signal: controller.signal });
+      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/reliability/scenarios`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workflow_revision_id: scope.workflowRevisionId }),
+        signal: controller.signal,
+      });
       if (!response.ok) throw new Error(`Reliability scenario generation is unavailable (${response.status}).`);
       const scenarios = await response.json();
       if (!isCurrentReliabilityScope(scope)) return;
@@ -764,12 +794,13 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Reliability scenario generation is unavailable.';
       if (isCurrentReliabilityScope(scope) && error instanceof Error && error.name !== 'AbortError') setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'UNAVAILABLE', score: null, scoreWithheldReason: message } : unavailableReliability(scope.snapshotKey, message));
-    } finally { if (reliabilitySeqRef.current === sequence) setIsReliabilityGenerating(false); }
-  }, [beginReliabilityRequest, currentReliabilityScope, isCurrentReliabilityScope, reliabilitySnapshotKey, unavailableReliability]);
+    } finally { if (isCurrentReliabilityScope(scope)) setIsReliabilityGenerating(false); }
+  }, [beginReliabilityRequest, cancelReliabilityRequest, currentReliabilityScope, isCurrentReliabilityScope, reliabilitySnapshotKey, unavailableReliability]);
 
   const runReliabilityLab = useCallback(async () => {
-    const { controller, sequence } = beginReliabilityRequest();
-    const scope = currentReliabilityScope(sequence);
+    cancelReliabilityRequest('generation');
+    const { controller, sequence } = beginReliabilityRequest('run');
+    const scope = currentReliabilityScope('run', sequence);
     if (!scope) {
       setReliabilityLab(unavailableReliability(reliabilitySnapshotKey(), reliabilityUnavailableReason));
       return;
@@ -779,7 +810,12 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setIsReliabilityRunning(true);
     setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'RUNNING', score: null, scoreWithheldReason: 'RUNNING — awaiting controlled server-side execution evidence.' } : previous);
     try {
-      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/reliability/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: controller.signal });
+      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/reliability/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workflow_revision_id: scope.workflowRevisionId }),
+        signal: controller.signal,
+      });
       if (!response.ok) throw new Error(`Reliability execution is unavailable (${response.status}).`);
       const report = await response.json();
       if (!isCurrentReliabilityScope(scope)) return;
@@ -791,18 +827,23 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Reliability execution is unavailable.';
       if (isCurrentReliabilityScope(scope) && error instanceof Error && error.name !== 'AbortError') setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'UNAVAILABLE', score: null, scoreWithheldReason: message } : unavailableReliability(scope.snapshotKey, message));
-    } finally { if (reliabilitySeqRef.current === sequence) setIsReliabilityRunning(false); }
-  }, [beginReliabilityRequest, currentReliabilityScope, isCurrentReliabilityScope, reliabilityLab, reliabilitySnapshotKey, unavailableReliability, validateReliabilityReport]);
+    } finally { if (isCurrentReliabilityScope(scope)) setIsReliabilityRunning(false); }
+  }, [beginReliabilityRequest, cancelReliabilityRequest, currentReliabilityScope, isCurrentReliabilityScope, reliabilityLab, reliabilitySnapshotKey, unavailableReliability, validateReliabilityReport]);
 
   const checkRegressionAvailability = useCallback(async () => {
-    const { controller, sequence } = beginReliabilityRequest();
-    const scope = currentReliabilityScope(sequence);
+    const { controller, sequence } = beginReliabilityRequest('regression');
+    const scope = currentReliabilityScope('regression', sequence);
     if (!scope) {
       setRegressionState({ status: 'unavailable', message: reliabilityUnavailableReason });
       return;
     }
     try {
-      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/regression/compare`, { method: 'POST', signal: controller.signal });
+      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/regression/compare`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workflow_revision_id: scope.workflowRevisionId }),
+        signal: controller.signal,
+      });
       const body = await response.json().catch(() => ({}));
       const message = String(body.detail || body.message || `HTTP ${response.status}`);
       if (!isCurrentReliabilityScope(scope)) return;
@@ -883,9 +924,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const changeExecutionView = useCallback((revision: ActiveRevision | null = null) => {
     workflowView.current += 1;
-    reliabilitySeqRef.current += 1;
-    reliabilityAbortRef.current?.abort();
-    reliabilityAbortRef.current = null;
+    cancelAllReliabilityRequests();
     currentExecutionIdRef.current = null;
     setCurrentExecution(null);
     setExecutionError(null);
@@ -898,7 +937,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setIsReliabilityRunning(false);
     setActiveRevision(revision);
     localStorage.removeItem('agentforge_last_exec');
-  }, []);
+  }, [cancelAllReliabilityRequests]);
 
   const undo = useCallback(() => {
     if (historyIndexRef.current > 0) {

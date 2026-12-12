@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { WorkflowProvider, useWorkflow } from '../context/WorkflowContext';
 import { WorkflowValidationPage } from '../components/validation/WorkflowValidationPage';
+import { EditorBottomPanel } from '../components/editor/EditorBottomPanel';
 
 const scenarioResponse = {
   workflow_id: 'workflow-a',
@@ -93,6 +94,7 @@ function Probe({ authorize = true }: { authorize?: boolean }) {
           snapshotKey: workflow.reliabilityLab?.snapshotKey ?? null,
           blocked: workflow.reliabilityLab?.blockedScenarios ?? null,
           failed: workflow.reliabilityLab?.failedScenarios ?? null,
+          isRunning: workflow.isReliabilityRunning,
           testStatuses: workflow.testCases.map((item) => item.status),
           regression: workflow.regressionState,
         })}
@@ -121,7 +123,7 @@ function installMember5Fetch({
   reliabilityRun?: Response | Promise<Response>;
   regression?: Response;
 }) {
-  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, _init?: RequestInit) => {
     const path = String(input);
     if (path.includes('/health')) return Promise.resolve(jsonResponse({ status: 'ok' }));
     if (path.endsWith('/api/v1/workflows')) return Promise.resolve(jsonResponse({ id: 'workflow-a' }));
@@ -344,5 +346,72 @@ describe('Member 5 frontend reliability safeguards', () => {
     await waitFor(() => expect(state().regression.status).toBe('unavailable'));
     expect(screen.getByText(/Regression unavailable:.*not found/)).toBeInTheDocument();
     expect(screen.queryByText('Verified regression success')).not.toBeInTheDocument();
+  });
+
+  it('sends the server-issued immutable revision in generation, execution, and regression requests', async () => {
+    installMember5Fetch({ reliabilityRun: Promise.resolve(jsonResponse(completedReport)) });
+    renderHarness();
+
+    fireEvent.click(screen.getByText('probe-generate'));
+    await waitFor(() => expect(state().lifecycle).toBe('NOT_RUN'));
+    fireEvent.click(screen.getByText('probe-run'));
+    await waitFor(() => expect(state().lifecycle).toBe('COMPLETE'));
+    fireEvent.click(screen.getByText('probe-regression'));
+    await waitFor(() => expect(state().regression.status).toBe('unavailable'));
+
+    const requestFor = (path: string) => vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes(path));
+    for (const path of ['/reliability/scenarios', '/reliability/run', '/regression/compare']) {
+      const request = requestFor(path);
+      expect(request).toBeDefined();
+      expect(JSON.parse(String(request?.[1]?.body))).toEqual({ workflow_revision_id: 'revision-a' });
+    }
+  });
+
+  it('releases only the completed run loading state when regression overlaps a delayed run', async () => {
+    let resolveRun: ((value: Response) => void) | undefined;
+    installMember5Fetch({ reliabilityRun: new Promise<Response>((resolve) => { resolveRun = resolve; }) });
+    renderHarness();
+
+    fireEvent.click(screen.getByText('probe-generate'));
+    await waitFor(() => expect(state().lifecycle).toBe('NOT_RUN'));
+    fireEvent.click(screen.getByText('probe-run'));
+    await waitFor(() => expect(state().isRunning).toBe(true));
+    fireEvent.click(screen.getByText('probe-regression'));
+    await waitFor(() => expect(state().regression.status).toBe('unavailable'));
+    expect(state().isRunning).toBe(true);
+
+    await act(async () => resolveRun?.(jsonResponse(completedReport)));
+    await waitFor(() => {
+      expect(state().lifecycle).toBe('COMPLETE');
+      expect(state().isRunning).toBe(false);
+    });
+  });
+
+  it('keeps a delayed failed run from leaving RUNNING stuck after an overlapping regression request', async () => {
+    let resolveRun: ((value: Response) => void) | undefined;
+    installMember5Fetch({ reliabilityRun: new Promise<Response>((resolve) => { resolveRun = resolve; }) });
+    renderHarness();
+
+    fireEvent.click(screen.getByText('probe-generate'));
+    await waitFor(() => expect(state().lifecycle).toBe('NOT_RUN'));
+    fireEvent.click(screen.getByText('probe-run'));
+    await waitFor(() => expect(state().isRunning).toBe(true));
+    fireEvent.click(screen.getByText('probe-regression'));
+    await waitFor(() => expect(state().regression.status).toBe('unavailable'));
+    await act(async () => resolveRun?.(jsonResponse({ detail: 'delayed execution failure' }, 503)));
+
+    await waitFor(() => {
+      expect(state().lifecycle).toBe('UNAVAILABLE');
+      expect(state().isRunning).toBe(false);
+    });
+  });
+
+  it('does not display a fabricated candidate score for a newly generated echo workflow', () => {
+    installMember5Fetch({});
+    render(<WorkflowProvider><EditorBottomPanel /></WorkflowProvider>);
+
+    expect(screen.getByText('No verified candidate result')).toBeInTheDocument();
+    expect(screen.queryByText(/8\.5\s*\/\s*10/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Sarah Jenkins')).not.toBeInTheDocument();
   });
 });
