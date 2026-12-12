@@ -196,6 +196,7 @@ def check_registered_verification(
     baseline_reference: tuple[str, str],
     definitions: Mapping[str, tuple[str, frozenset[str]]],
     receipts: tuple[RegisteredAssertionRun, ...],
+    case_run_ids: Mapping[str, str] | None = None,
 ) -> VerificationResult | None:
     """Join trusted receipts. Incomplete or untrusted evidence cannot yield PASSED.
 
@@ -212,6 +213,8 @@ def check_registered_verification(
     tests = baseline.failed_tests + baseline.regression_tests
     by_id = {test.test_id: test for test in tests}
     if not baseline.failed_tests or len(by_id) != len(tests) or set(definitions) != set(by_id):
+        return None
+    if case_run_ids is not None and set(case_run_ids) != set(by_id):
         return None
     graph = read_graph(candidate)
     reference = _baseline(graph)
@@ -230,7 +233,10 @@ def check_registered_verification(
             if (
                 test is None or receipt.test_id in reruns or receipt.subject_id != subject_id
                 or receipt.original_scope != scope or receipt.candidate != record.candidate
-                or receipt.baseline_reference != reference or receipt.candidate_run_id != execution.run_id
+                or receipt.baseline_reference != reference
+                or receipt.candidate_run_id != (
+                    execution.run_id if case_run_ids is None else case_run_ids[receipt.test_id]
+                )
                 or receipt.definition_revision_id != test.definition_revision_id
             ):
                 return None
