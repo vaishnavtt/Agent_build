@@ -102,7 +102,7 @@ class SqliteBackedAuthorizedPlanSource:
         return envelope
 
     def read(self, request: Request, baseline_id: str, baseline_digest: str) -> Optional[ExecutionPlanResponse]:
-        principal = request.headers.get("X-Principal-ID") or "anonymous"
+        principal = request.state.verified_principal.subject
         conn = sqlite3.connect(self.db_path)
         row = conn.execute(
             "SELECT baseline_digest, owner_id, plan_json FROM auth_baselines WHERE baseline_id = ?",
@@ -201,7 +201,7 @@ def test_3_contradictions_and_clarifications_blocked_from_generation_and_registr
         assert fail_closed.json()["detail"]["code"] == "BASELINE_VERIFICATION_UNAVAILABLE"
 
 
-def test_4_authorized_plan_source_end_to_end_echo_repeat_restart_and_denial(tmp_path):
+def test_4_authorized_plan_source_end_to_end_echo_repeat_restart_and_denial(tmp_path, supabase_auth_env):
     db_file = str(tmp_path / "m1_authoritative_sim.db")
     plan = analyze_offline(ECHO_PROMPT)
     plan_json = plan.model_dump(mode="json")
@@ -218,8 +218,13 @@ def test_4_authorized_plan_source_end_to_end_echo_repeat_restart_and_denial(tmp_
     with TestClient(app1) as client1:
         assert callable(getattr(client1.app.state.authorized_plan_reader, "read", None))
 
+        unauthenticated = client1.post(
+            "/api/v1/workflows/generate", json=plan_json, headers={"X-Principal-ID": "alice"}
+        )
+        assert unauthenticated.status_code == 401
+
         # Authorized principal generates 2-node Input -> Output workflow
-        res1 = client1.post("/api/v1/workflows/generate", json=plan_json, headers={"X-Principal-ID": "alice"})
+        res1 = client1.post("/api/v1/workflows/generate", json=plan_json, headers={"Authorization": "Bearer " + _sign_jwt(supabase_auth_env["priv1"], sub="alice")})
         assert res1.status_code == 201
         wf1 = res1.json()
         assert [n["type"] for n in wf1["nodes"]] == ["Input", "Output"]
@@ -231,27 +236,34 @@ def test_4_authorized_plan_source_end_to_end_echo_repeat_restart_and_denial(tmp_
         }
 
         # Repeat read consistency
-        res2 = client1.post("/api/v1/workflows/generate", json=plan_json, headers={"X-Principal-ID": "alice"})
+        res2 = client1.post("/api/v1/workflows/generate", json=plan_json, headers={"Authorization": "Bearer " + _sign_jwt(supabase_auth_env["priv1"], sub="alice")})
         assert res2.status_code == 201
         wf2 = res2.json()
         assert [n["type"] for n in wf2["nodes"]] == ["Input", "Output"]
         assert wf2["requirements_baseline"] == wf1["requirements_baseline"]
 
         # Unrelated user denied -> 403
-        denied = client1.post("/api/v1/workflows/generate", json=plan_json, headers={"X-Principal-ID": "bob"})
+        denied = client1.post("/api/v1/workflows/generate", json=plan_json, headers={"Authorization": "Bearer " + _sign_jwt(supabase_auth_env["priv1"], sub="bob")})
         assert denied.status_code == 403
         assert denied.json()["detail"]["code"] == "PLAN_ACCESS_DENIED"
+
+        wrong_digest = {**plan_json, "baseline_digest": "0" * 64}
+        alice = {"Authorization": "Bearer " + _sign_jwt(supabase_auth_env["priv1"], sub="alice")}
+        assert client1.post("/api/v1/workflows/generate", json=wrong_digest, headers=alice).status_code == 403
+        listing = client1.get("/api/v1/workflows", headers=alice)
+        assert listing.status_code == 200
+        assert listing.json() == []
 
         # Tampered plan payload with registered baseline_id -> 409 mismatch
         tampered_plan = copy.deepcopy(plan_json)
         tampered_plan["original_text"] = "Silent override attempt"
-        mismatch = client1.post("/api/v1/workflows/generate", json=tampered_plan, headers={"X-Principal-ID": "alice"})
+        mismatch = client1.post("/api/v1/workflows/generate", json=tampered_plan, headers={"Authorization": "Bearer " + _sign_jwt(supabase_auth_env["priv1"], sub="alice")})
         assert mismatch.status_code == 409
 
         # Unknown baseline_id -> 404
         missing_plan = copy.deepcopy(plan_json)
         missing_plan["baseline_id"] = "bl-ffffffffffffffff"
-        missing = client1.post("/api/v1/workflows/generate", json=missing_plan, headers={"X-Principal-ID": "alice"})
+        missing = client1.post("/api/v1/workflows/generate", json=missing_plan, headers={"Authorization": "Bearer " + _sign_jwt(supabase_auth_env["priv1"], sub="alice")})
         assert missing.status_code == 404
 
     # Boot 2 (simulated process restart using fresh FastAPI app and fresh reader over persisted SQLite DB)
@@ -260,19 +272,19 @@ def test_4_authorized_plan_source_end_to_end_echo_repeat_restart_and_denial(tmp_
     app2.state.authorized_plan_reader = reader_boot2
     with TestClient(app2) as client2:
         readback = reader_boot2.read(
-            SimpleNamespace(headers={"X-Principal-ID": "alice"}),
+            SimpleNamespace(state=SimpleNamespace(verified_principal=SimpleNamespace(subject="alice"))),
             plan.baseline_id,
             plan.baseline_digest,
         )
         verified_readback = verify_authorized_plan_readback(plan, readback)
         assert verified_readback.model_dump(mode="json") == plan_json
 
-        res_restart = client2.post("/api/v1/workflows/generate", json=plan_json, headers={"X-Principal-ID": "alice"})
+        res_restart = client2.post("/api/v1/workflows/generate", json=plan_json, headers={"Authorization": "Bearer " + _sign_jwt(supabase_auth_env["priv1"], sub="alice")})
         assert res_restart.status_code == 201
         assert res_restart.json()["requirements_baseline"] == wf1["requirements_baseline"]
 
         # Unrelated user still denied after restart
-        assert client2.post("/api/v1/workflows/generate", json=plan_json, headers={"X-Principal-ID": "eve"}).status_code == 403
+        assert client2.post("/api/v1/workflows/generate", json=plan_json, headers={"Authorization": "Bearer " + _sign_jwt(supabase_auth_env["priv1"], sub="eve")}).status_code == 403
 
 
 def test_5_member5_and_member6_criteria_preservation_without_regeneration():
@@ -433,7 +445,7 @@ def test_8_real_common_app_db_save_and_missing_member1_baseline_gap(supabase_aut
         assert client.delete(f"/api/v1/workflows/{wf['id']}").status_code in (200, 204)
 
 
-def test_9_authorized_plan_adapter_hardening_rejects_corrupt_and_nonready_snapshots(monkeypatch):
+def test_9_authorized_plan_adapter_hardening_rejects_corrupt_and_nonready_snapshots(monkeypatch, supabase_auth_env):
     """
     Verify Member1AuthorizedPlanAdapter.read fails closed on malformed, incomplete,
     non-ready, or tampered stored snapshots without masking genuine lookup DB outages,
@@ -448,7 +460,7 @@ def test_9_authorized_plan_adapter_hardening_rejects_corrupt_and_nonready_snapsh
     app = create_app()
     app.state.authorized_plan_reader = Member1AuthorizedPlanAdapter(lookup_fn=lambda req, bid, bdig: ready_json)
     with TestClient(app) as client:
-        ok = client.post("/api/v1/workflows/generate", json=ready_json, headers={"X-Principal-ID": "alice"})
+        ok = client.post("/api/v1/workflows/generate", json=ready_json, headers={"Authorization": "Bearer " + _sign_jwt(supabase_auth_env["priv1"], sub="alice")})
         assert ok.status_code == 201
 
     # 11. Unconfigured reader on app.state still fails closed with HTTP 503
@@ -462,14 +474,14 @@ def test_9_authorized_plan_adapter_hardening_rejects_corrupt_and_nonready_snapsh
 
     app.state.authorized_plan_reader = Member1AuthorizedPlanAdapter(lookup_fn=deny_owner)
     with TestClient(app) as client:
-        res_403 = client.post("/api/v1/workflows/generate", json=ready_json, headers={"X-Principal-ID": "bob"})
+        res_403 = client.post("/api/v1/workflows/generate", json=ready_json, headers={"Authorization": "Bearer " + _sign_jwt(supabase_auth_env["priv1"], sub="bob")})
         assert res_403.status_code == 403
         assert res_403.json()["detail"]["code"] == "PLAN_ACCESS_DENIED"
 
     # 10. Missing baseline preserved -> HTTP 404 AUTHORIZED_PLAN_NOT_FOUND
     app.state.authorized_plan_reader = Member1AuthorizedPlanAdapter(lookup_fn=lambda req, bid, bdig: None)
     with TestClient(app) as client:
-        res_404 = client.post("/api/v1/workflows/generate", json=ready_json, headers={"X-Principal-ID": "alice"})
+        res_404 = client.post("/api/v1/workflows/generate", json=ready_json, headers={"Authorization": "Bearer " + _sign_jwt(supabase_auth_env["priv1"], sub="alice")})
         assert res_404.status_code == 404
         assert res_404.json()["detail"]["code"] == "AUTHORIZED_PLAN_NOT_FOUND"
 
@@ -542,6 +554,6 @@ def test_9_authorized_plan_adapter_hardening_rejects_corrupt_and_nonready_snapsh
                 adapter.read(SimpleNamespace(headers={"X-Principal-ID": "alice"}), b_id, b_digest)
 
             app.state.authorized_plan_reader = adapter
-            resp = client.post("/api/v1/workflows/generate", json=ready_json, headers={"X-Principal-ID": "alice"})
+            resp = client.post("/api/v1/workflows/generate", json=ready_json, headers={"Authorization": "Bearer " + _sign_jwt(supabase_auth_env["priv1"], sub="alice")})
             assert resp.status_code == 403
             assert resp.json()["detail"]["code"] == "PLAN_ACCESS_DENIED"
