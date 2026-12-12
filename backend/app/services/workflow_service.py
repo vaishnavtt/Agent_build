@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -25,6 +26,7 @@ from app.schemas.workflow import (
     ExecutionClaimOutcome,
     ExecutionClaimRequest,
     ExecutionClaimResponse,
+    WorkflowCandidateRevisionCreate,
     WorkflowCreate,
     WorkflowExecutionCreate,
     WorkflowExecutionRead,
@@ -72,22 +74,29 @@ def compute_input_digest(input_payload: Optional[Dict[str, Any]]) -> str:
     return _input_digest(input_payload if input_payload is not None else {})
 
 
-def compute_graph_digest(snapshot: Optional[Dict[str, Any]]) -> str:
-    """Compute a deterministic SHA-256 hex digest for an immutable workflow graph snapshot."""
+def canonical_graph_digest(snapshot: Optional[Dict[str, Any]]) -> str:
+    """Compute SHA-256 fingerprint of a stored snapshot matching M4/M6 canonicalization."""
     data = snapshot if isinstance(snapshot, dict) else {}
-    graph_payload = {
-        "nodes": data.get("nodes") or [],
-        "edges": data.get("edges") or [],
-        "configuration": data.get("configuration") or {},
-    }
     canonical = json.dumps(
-        graph_payload,
+        data,
         sort_keys=True,
         separators=(",", ":"),
-        ensure_ascii=False,
         allow_nan=False,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_graph_digest(snapshot: Optional[Dict[str, Any]]) -> str:
+    """Alias for canonical_graph_digest."""
+    return canonical_graph_digest(snapshot)
+
+
+def _is_valid_sha256_hex(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
 
 
 class DigestMismatchError(Exception):
@@ -214,6 +223,7 @@ class WorkflowService:
             revision_number=1,
             version=db_obj.version,
             snapshot=db_obj.workflow_json,
+            graph_digest=canonical_graph_digest(db_obj.workflow_json),
             change_summary="Initial workflow creation",
             created_by=creator_id,
             is_active=True,
@@ -275,6 +285,7 @@ class WorkflowService:
             revision_number=next_rev_num,
             version=db_obj.version,
             snapshot=db_obj.workflow_json,
+            graph_digest=canonical_graph_digest(db_obj.workflow_json),
             change_summary=change_summary or "Workflow updated",
             created_by=modifier_id,
             is_active=True,
@@ -338,6 +349,121 @@ class WorkflowService:
             .first()
         )
 
+    def verify_revision_graph_digest(
+        self,
+        rev: WorkflowRevisionModel,
+        *,
+        require_registered: bool = False,
+    ) -> str:
+        """Verify stored revision snapshot against its independently registered graph_digest."""
+        expected = rev.graph_digest
+        if expected is None:
+            if require_registered or rev.is_candidate:
+                raise DigestMismatchError(
+                    f"Revision '{rev.id}' has no registered graph_digest."
+                )
+            return canonical_graph_digest(rev.snapshot)
+        if not _is_valid_sha256_hex(expected):
+            raise DigestMismatchError(
+                f"Revision '{rev.id}' has a malformed graph_digest."
+            )
+        actual = canonical_graph_digest(rev.snapshot)
+        if actual != expected:
+            raise DigestMismatchError(
+                f"Revision '{rev.id}' snapshot does not match registered graph_digest."
+            )
+        return actual
+
+    def register_candidate_revision(
+        self,
+        workflow_id: str,
+        candidate_in: WorkflowCandidateRevisionCreate,
+        *,
+        principal: VerifiedPrincipal,
+    ) -> WorkflowRevisionModel:
+        """Persistently register an isolated candidate revision without changing active_revision_id."""
+        if principal.is_authenticated is not True:
+            raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Verified principal required.")
+        wf = self.authorize_workflow(workflow_id, principal, include_inactive=False)
+        actor_id = principal.principal_id
+
+        if not isinstance(candidate_in.snapshot, dict) or not candidate_in.snapshot:
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Candidate snapshot must be a non-empty JSON object.",
+            )
+
+        try:
+            computed_digest = canonical_graph_digest(candidate_in.snapshot)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Candidate snapshot is not valid canonical JSON.",
+            ) from exc
+
+        if computed_digest != candidate_in.expected_graph_digest:
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail="Candidate graph digest does not match expected_graph_digest.",
+            )
+
+        source_rev_id = candidate_in.source_revision_id
+        source_rev = self.get_authorized_revision(
+            workflow_id, source_rev_id, principal, require_graph_digest=True,
+        )
+        if source_rev.is_candidate:
+            raise HTTPException(status_code=http_status.HTTP_409_CONFLICT, detail="Candidate source must be an original revision.")
+
+        def baseline_references(snapshot: dict) -> tuple:
+            metadata = snapshot.get("metadata")
+            return (
+                snapshot.get("requirements_baseline"),
+                metadata.get("requirements_baseline") if isinstance(metadata, dict) else None,
+            )
+
+        baseline = source_rev.requirements_baseline
+        if ((candidate_in.requirements_baseline is not None and candidate_in.requirements_baseline != baseline)
+                or baseline_references(candidate_in.snapshot) != baseline_references(source_rev.snapshot)):
+            raise HTTPException(status_code=http_status.HTTP_409_CONFLICT, detail="Candidate changes the original requirements baseline.")
+
+        max_rev_num = (
+            self.db.query(func.max(WorkflowRevisionModel.revision_number))
+            .filter(WorkflowRevisionModel.workflow_id == workflow_id)
+            .scalar()
+        ) or 0
+        next_rev_num = max(wf.current_revision_number or 0, max_rev_num) + 1
+        candidate_rev_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc)
+
+        # Advance current_revision_number only; never replace active_revision_id
+        wf.current_revision_number = next_rev_num
+        candidate_rev = WorkflowRevisionModel(
+            id=candidate_rev_id,
+            workflow_id=workflow_id,
+            revision_number=next_rev_num,
+            version=candidate_in.version or (source_rev.version if source_rev else wf.version),
+            snapshot=copy.deepcopy(candidate_in.snapshot),
+            graph_digest=computed_digest,
+            change_summary=candidate_in.change_summary or "Candidate revision registered",
+            created_by=actor_id,
+            is_active=False,
+            is_verified=False,
+            is_candidate=True,
+            source_revision_id=source_rev_id,
+            requirements_baseline=copy.deepcopy(baseline) if baseline is not None else None,
+            created_at=now,
+        )
+
+        try:
+            self.db.add(candidate_rev)
+            self.db.commit()
+            self.db.refresh(candidate_rev)
+            return candidate_rev
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            logger.error("Failed to register candidate revision: %s", type(exc).__name__)
+            raise
+
     def get_authorized_revision(
         self,
         workflow_id: str,
@@ -345,6 +471,7 @@ class WorkflowService:
         principal: VerifiedPrincipal,
         *,
         include_inactive: bool = True,
+        require_graph_digest: bool = False,
     ) -> WorkflowRevisionModel:
         """Verify principal + workflow ownership and return a normalized immutable revision."""
         wf = self.authorize_workflow(
@@ -356,6 +483,10 @@ class WorkflowService:
                 status_code=http_status.HTTP_404_NOT_FOUND,
                 detail=f"Revision '{revision_id}' not found for workflow '{workflow_id}'.",
             )
+        try:
+            self.verify_revision_graph_digest(rev, require_registered=require_graph_digest)
+        except DigestMismatchError as exc:
+            raise HTTPException(status_code=http_status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         normalized = normalize_workflow_snapshot(
             rev.snapshot, workflow_id=rev.workflow_id
         )
