@@ -23,6 +23,7 @@ from app.services.repair.service import WorkflowSnapshot
 from app.services.repair.structural import StructuralCandidateIdentity
 from app.services.testing.definition_digest import compute_test_definition_digest
 from app.services.testing.registered_case_registry import RegisteredTestCaseLookup
+from app.services.reliability.orchestration import ReliabilityOrchestrator
 
 from tests.test_official_plan_assembly import ECHO
 
@@ -187,6 +188,33 @@ def test_registered_case_resolver_returns_authoritative_input_without_client_dig
         setup.principal, setup.scope, baseline_id=baseline_id, baseline_digest=baseline_digest,
         case_id=definition.case.test_case_id, definition_digest="wrong",
     ) is None
+
+
+def test_orchestrator_projects_authoritative_not_run_scenarios_and_evaluates_receipts(setup):
+    service = ReliabilityOrchestrator(setup.readers, assertions=setup.assertions)
+    scenarios = service.scenarios(setup.principal, setup.scope)
+    assert scenarios is not None and len(scenarios) == 2
+    assert all(scenario.status == "NOT_RUN" for scenario in scenarios)
+    definition = setup.failed
+    baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
+    assert service.evaluate_case(setup.principal, setup.scope, baseline_id=baseline_id,
+        baseline_digest=baseline_digest, case_id=definition.case.test_case_id,
+        definition_digest=definition.digest, execution_id="original-run") == (("assertion-1", False),)
+    assert service.scenarios(SimpleNamespace(principal_id="other", is_authenticated=True), setup.scope) is None
+
+
+def test_durable_orchestration_requires_explicit_store_acknowledgement(setup):
+    class Store:
+        def __init__(self, accepted): self.accepted = accepted
+        def persist(self, *args): return self.accepted
+    definition = setup.failed
+    baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
+    kwargs = dict(baseline_id=baseline_id, baseline_digest=baseline_digest,
+                  case_id=definition.case.test_case_id, definition_digest=definition.digest,
+                  execution_id="original-run")
+    assert ReliabilityOrchestrator(setup.readers, assertions=setup.assertions).durable_evaluate_case(setup.principal, setup.scope, **kwargs) is None
+    assert ReliabilityOrchestrator(setup.readers, assertions=setup.assertions, store=Store(False)).durable_evaluate_case(setup.principal, setup.scope, **kwargs) is None
+    assert ReliabilityOrchestrator(setup.readers, assertions=setup.assertions, store=Store(True)).durable_evaluate_case(setup.principal, setup.scope, **kwargs) == (("assertion-1", False),)
 
 
 @pytest.mark.parametrize(("output", "group"), [

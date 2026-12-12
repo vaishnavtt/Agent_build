@@ -4,7 +4,7 @@ Routes deliberately resolve the exact immutable revision before reporting that
 the still-unwired authoritative baseline/receipt composition is unavailable.
 They never execute a workflow or accept caller-supplied evidence.
 """
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.core.security import PERM_WORKFLOW_READ, VerifiedPrincipal, require_permission
@@ -28,11 +28,27 @@ def _unavailable() -> None:
     )
 
 
+def _orchestrator(request: Request):
+    """Host composition may attach a real provider-backed orchestrator to app state."""
+    return getattr(request.app.state, "reliability_orchestrator", None)
+
+
 @router.post("/{workflow_id}/reliability/scenarios")
-def generate_scenarios(workflow_id: str, request: ReliabilityRevisionRequest,
+def generate_scenarios(workflow_id: str, request: ReliabilityRevisionRequest, http_request: Request,
                        db: Session = Depends(get_db),
                        principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_READ))):
-    _authorize_exact_revision(workflow_id, request, db, principal)
+    revision = _authorize_exact_revision(workflow_id, request, db, principal)
+    service = _orchestrator(http_request)
+    if service is not None:
+        from app.services.repair.recovery_contracts import RecoveryScope
+        scenarios = service.scenarios(principal, RecoveryScope(workflow_id=workflow_id,
+            workflow_revision_id=revision.id, execution_run_id="reliability-scenarios"))
+        if scenarios is not None:
+            return {"workflow_id": workflow_id, "workflow_revision_id": revision.id,
+                    "scenarios": [{"case_id": item.case_id, "definition_digest": item.definition_digest,
+                                   "input_digest": item.input_digest, "sample_input": item.input_payload,
+                                   "typed_assertions": [a.model_dump() for a in item.typed_assertions], "status": item.status}
+                                  for item in scenarios]}
     _unavailable()
 
 
