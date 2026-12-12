@@ -507,3 +507,71 @@ configuring any M5 evaluator to prove M4 receipt creation is independent.
 
 The December 14 milestone cannot be marked complete from this baseline. Its
 acceptance criteria remain blocked pending the dependencies and evidence above.
+
+## Addendum 2026-12-12 — M1 compatibility commit and M4 binding (uncommitted)
+
+Member 1 published `3c035d8` ("Complete Member 1 execution integration
+compatibility") on `integration/member1-fixes`. Verified M1 interfaces now
+include: `VerifiedPrincipal`/`HostPrincipal` + `get_current_principal`
+(JWKS-verified, headers ignored); `WorkflowService.get_authorized_revision(
+workflow_id, revision_id, principal)`; `WorkflowService.claim_execution(
+workflow_id, ExecutionClaimRequest) -> ExecutionClaimResponse` with
+outcomes `NEWLY_CLAIMED / IN_PROGRESS / COMPLETED / CONFLICT` (atomic on
+the `(workflow_id, idempotency_key)` unique constraint, digest + revision
+conflict detection, migration `005` adding `input_digest`, `metrics`,
+`error_code`, `failed_node_id`); `get_authorized_execution_receipt(
+execution_id, principal)`; snapshot normalization to top-level `id`/`name`;
+and `POST /workflows/{id}/executions/claim` (201/200/409).
+
+M4 binding implemented in the isolated worktree (uncommitted, pending
+review): `backend/app/services/member4_execution_bindings.py`
+(`M1AuthorizedRevisionReader`, `M1ExecutionReceiptStore`, `M4EngineRunner`),
+`backend/app/api/v1/endpoints/member4_authorized_execution.py`, the ported
+M4 engine (`backend/app/engine/**`, `backend/app/schemas/execution.py` from
+committed `member-4` HEAD `ef11b5c`; `engine/adapters.py` excluded — it
+depends on the old M4 `ExecutionService`), and
+`backend/tests/test_member4_m1_integration.py`. No second ledger: claim,
+revision, receipt, and auth remain M1-owned.
+
+Acceptance results (file-backed SQLite, real engine, CPython 3.12.16, no
+compatibility shims): 9 passed, 1 xfailed (strict, see blocker 1).
+Authorized Input→Output execution, exact-revision dispatch (rev1 after rev2
+update), concurrent duplicate = one dispatch, completed retry replay,
+input/revision digest conflicts, failure evidence (`INPUT_VALIDATION_ERROR`
+on missing required input), restart readback, cross-user denial, and
+M5-independence (`reliability_report` stays null) all pass. M4 adapter
+fixture suite: 35 passed. M1 suites on 3.12: executions/revisions/security/
+database/health 51 passed and migrations 12 passed (the
+`resolve_database_url` %3A failure seen under a Python 3.10 harness does
+not reproduce on 3.12 and is not an M1 defect). The M4 engine also needs
+`pypdf` (document reader), declared in `backend/requirements.txt` by the
+wiring commit.
+
+**Open M1-owned blockers for Alan (not changed by M4):**
+
+1. **Terminal-evidence tampering (security).** `PATCH
+   /api/v1/executions/{id}` → `WorkflowService.update_execution` lets any
+   ordinary owner (all hold `PERM_EXECUTION_WRITE`) rewrite output/metrics/
+   status of terminal receipts; proven by the strict-xfail test (PATCH
+   returns 200 and persists forged output). No fix has been applied to
+   M1-owned files pending coordination. Proposed fix: thread the principal
+   into `update_execution`/endpoint; reject evidence-field and
+   terminal-state writes unless the caller is a server-side service
+   principal (`create_service_principal`, in-process only — the M4 binding
+   is that trusted writer and needs no HTTP route); add a terminal-state
+   immutability guard in the service.
+2. **Snapshot name leak.** `get_authorized_revision` normalizes with the
+   *current* workflow name, so rev1 readback after a rename reports the
+   rev2 name. The M4 binding normalizes from the stored snapshot instead;
+   Alan should prefer stored `metadata.name`.
+3. **Digest canonicalization differs** for non-ASCII inputs (M1
+   `ensure_ascii=True` + `default=str` vs adapter `ensure_ascii=False`,
+   strict JSON). The binding maps between them; aligning M1's
+   `compute_input_digest` would remove the mapping.
+4. `execution_duration` unit is undocumented in M1; the binding stores
+   measured seconds (`total_duration_ms / 1000`). Alan to confirm.
+
+The M4-owned batch (binding, endpoint, engine port, tests) is published on
+`integration/member4-fixes` on top of a merge of M1 `3c035d8`; blocker 1
+remains open for Alan and criterion 6 is **not** claimed complete. No part
+of this batch is merged into `integration/assembly-dec10`.
