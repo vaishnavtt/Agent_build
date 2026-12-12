@@ -30,6 +30,7 @@ from app.schemas.workflow import (
     WorkflowExecutionUpdate,
 )
 from app.services.member4_execution_adapter import (
+    AuthorizedExecution,
     ClaimState,
     ExecutionClaim,
     Member4AuthorizedExecutionAdapter,
@@ -38,6 +39,11 @@ from app.services.member4_execution_adapter import (
     _input_digest,
 )
 from app.services.repair.graph_policy import fingerprint as canonical_graph_digest
+from app.services.member4_candidate_execution import (
+    CandidateExecutionPolicy,
+    assert_candidate_side_effect_safe,
+    enforce_candidate_graph_policy,
+)
 from app.services.workflow_service import WorkflowService
 
 _TERMINAL_OK = frozenset({"SUCCESS", "FAILED", "REJECTED", "CANCELLED"})
@@ -104,12 +110,14 @@ class M1AuthorizedRevisionReader:
         service: WorkflowService,
         *,
         require_registered_graph_digest: bool = False,
+        allow_candidate: bool = False,
     ) -> None:
         self._service = service
-        # Until Member 1 exposes a registered graph-digest column, missing
-        # digest evidence cannot yet be rejected in production without
-        # breaking all execution; strict mode rejects it (see report).
+        # Production readers exclude candidate revisions by default; the
+        # durable candidate path opts in explicitly with strict digest
+        # verification (registered graph_digest required).
         self._require_registered_graph_digest = require_registered_graph_digest
+        self._allow_candidate = allow_candidate
 
     def _verify_registered_graph_digest(self, revision: Any) -> None:
         expected = _registered_graph_digest(revision)
@@ -154,7 +162,9 @@ class M1AuthorizedRevisionReader:
                 raise PermissionError("Workflow access denied.") from exc
             raise
         revision = self._service.get_revision(workflow.id, revision_id)
-        if revision is None or getattr(revision, 'is_candidate', False):
+        if revision is None or (
+            getattr(revision, "is_candidate", False) and not self._allow_candidate
+        ):
             return None
         # Verified against the independently registered digest (when one is
         # registered) BEFORE the adapter can claim or dispatch.
@@ -166,6 +176,9 @@ class M1AuthorizedRevisionReader:
             id=revision.id,
             workflow_id=revision.workflow_id,
             snapshot=snapshot,
+            is_candidate=bool(getattr(revision, "is_candidate", False)),
+            graph_digest=getattr(revision, "graph_digest", None),
+            source_revision_id=getattr(revision, "source_revision_id", None),
         )
 
 
@@ -428,6 +441,128 @@ class M4EngineRunner:
 
 # Isolated candidate execution lives in app.services.member4_candidate_execution
 # (imported/re-exported above) so it can run without Member 1 imports.
+
+
+class _CandidatePolicyRunner:
+    """Runner wrapper enforcing candidate policy around the M4 engine runner."""
+
+    def __init__(self, engine=None, policy: Optional[CandidateExecutionPolicy] = None) -> None:
+        self._inner = M4EngineRunner(engine)
+        self._policy = policy or CandidateExecutionPolicy()
+
+    @property
+    def dispatch_count(self) -> int:
+        return self._inner.dispatch_count
+
+    def _failed_report(self, workflow, execution_id, workflow_revision_id, message, code):
+        from app.schemas.execution import (
+            ExecutionMetrics,
+            ExecutionReportResponse,
+            ExecutionStatus,
+        )
+
+        workflow_id = workflow.get("id") or workflow.get("metadata", {}).get("id")
+        now = datetime.now(timezone.utc).isoformat()
+        return ExecutionReportResponse(
+            execution_id=execution_id,
+            workflow_id=workflow_id,
+            workflow_revision_id=workflow_revision_id,
+            status=ExecutionStatus.FAILED,
+            start_time=now,
+            end_time=now,
+            total_duration_ms=0.0,
+            result=None,
+            error_message=message,
+            error_code=code,
+            failed_node_id=None,
+            node_logs=[],
+            metrics=ExecutionMetrics(execution_id=execution_id, workflow_id=workflow_id),
+        )
+
+    async def execute(self, workflow, inputs, execution_id, workflow_revision_id):
+        assert_candidate_side_effect_safe(workflow)
+        import asyncio as _asyncio
+        import json as _json
+
+        try:
+            report = await _asyncio.wait_for(
+                self._inner.execute(workflow, inputs, execution_id, workflow_revision_id),
+                timeout=self._policy.timeout_seconds,
+            )
+        except _asyncio.TimeoutError:
+            return self._failed_report(
+                workflow,
+                execution_id,
+                workflow_revision_id,
+                "Candidate execution timed out.",
+                "EXECUTION_TIMEOUT",
+            )
+        output_size = len(
+            _json.dumps(jsonable(report.result), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        )
+        if output_size > self._policy.max_output_bytes:
+            failed = self._failed_report(
+                workflow,
+                execution_id,
+                workflow_revision_id,
+                "Candidate execution output exceeds the maximum size.",
+                "OUTPUT_LIMIT_EXCEEDED",
+            )
+            failed.node_logs = report.node_logs
+            failed.metrics = report.metrics
+            failed.total_duration_ms = report.total_duration_ms
+            return failed
+        return report
+
+
+async def execute_registered_candidate_durable(
+    db,
+    *,
+    principal,
+    workflow_id: str,
+    candidate_revision_id: str,
+    idempotency_key: str,
+    inputs: Mapping[str, Any],
+    engine=None,
+    policy: Optional[CandidateExecutionPolicy] = None,
+) -> AuthorizedExecution:
+    """Execute a durably registered candidate revision through M1 claim+persist.
+
+    Gates before dispatch: owner authorization + exact immutable revision
+    (candidate-aware reader), persisted registered graph-digest verification
+    (strict), candidate identity, and bounded candidate policy (safe nodes,
+    counts, sizes; timeout/output limits in the runner wrapper). Execution
+    flows through the production adapter (M1 atomic claim, engine, trusted
+    terminal persistence, authorized readback). Active production revision
+    and baseline are never modified; the candidate is never promoted.
+    """
+    effective_policy = policy or CandidateExecutionPolicy()
+    service = WorkflowService(db)
+    reader = M1AuthorizedRevisionReader(
+        service, require_registered_graph_digest=True, allow_candidate=True
+    )
+    revision = reader.get_authorized_revision(
+        principal, workflow_id, candidate_revision_id
+    )
+    if revision is None:
+        raise WorkflowRevisionUnavailable(
+            "The authorized immutable workflow revision is unavailable."
+        )
+    if not revision.is_candidate:
+        raise PermissionError("Revision is not a registered candidate revision.")
+    enforce_candidate_graph_policy(revision.snapshot, inputs, effective_policy)
+    adapter = Member4AuthorizedExecutionAdapter(
+        revisions=reader,
+        receipts=M1ExecutionReceiptStore(service, inputs=inputs),
+        runner=_CandidatePolicyRunner(engine, effective_policy),
+    )
+    return await adapter.execute(
+        principal=principal,
+        workflow_id=workflow_id,
+        workflow_revision_id=candidate_revision_id,
+        idempotency_key=idempotency_key,
+        inputs=inputs,
+    )
 
 
 def build_authorized_execution_adapter(
