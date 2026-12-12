@@ -11,7 +11,7 @@ const workflowId = 'browser-workflow-a';
 const revisionA = 'browser-revision-a';
 const revisionB = 'browser-revision-b';
 const scenarioIds = ['browser-normal', 'browser-edge'];
-const scenarios = { workflow_id: workflowId, total_scenarios: 2, scenarios_by_category: { normal: [{ scenario_id: scenarioIds[0] }], robustness: [], edge: [{ scenario_id: scenarioIds[1] }] } };
+const scenarios = { workflow_id: workflowId, workflow_revision_id: revisionA, total_scenarios: 2, scenarios_by_category: { normal: [{ scenario_id: scenarioIds[0] }], robustness: [], edge: [{ scenario_id: scenarioIds[1] }] } };
 const result = (scenario_id: string, passed = true) => ({ scenario_id, status: passed ? 'PASSED' : 'FAILED', passed, execution_id: `receipt-${scenario_id}`, duration_ms: 1, typed_assertions: [{ assertion_type: 'exact_match' }], assertion_results: [{ assertion_type: 'exact_match', passed }] });
 const valid = () => ({ workflow_id: workflowId, workflow_snapshot_id: revisionA, total_scenarios: 2, executed_scenarios: 2, not_run_scenarios: 0, blocked_scenarios: 0, passed_scenarios: 2, failed_scenarios: 0, reliability_score: 92, execution_mode: 'member4_engine', score_breakdown: { is_complete: true }, scenario_results: scenarioIds.map((id) => result(id)), summary: 'Controlled browser fixture only; not authoritative execution.' });
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });

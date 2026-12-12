@@ -53,6 +53,7 @@ class ReliabilityScenarioGenerationResponse(BaseModel):
     """Response returned by POST /api/v1/workflows/{workflow_id}/reliability/scenarios."""
 
     workflow_id: str
+    workflow_revision_id: str = Field(min_length=1, max_length=128)
     workflow_name: str
     input_type_detected: str
     input_required: bool

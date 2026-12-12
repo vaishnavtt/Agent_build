@@ -7,6 +7,7 @@ import { EditorBottomPanel } from '../components/editor/EditorBottomPanel';
 
 const scenarioResponse = {
   workflow_id: 'workflow-a',
+  workflow_revision_id: 'revision-a',
   total_scenarios: 2,
   scenarios_by_category: {
     normal: [{ scenario_id: 'scenario-normal' }],
@@ -94,6 +95,8 @@ function Probe({ authorize = true }: { authorize?: boolean }) {
           snapshotKey: workflow.reliabilityLab?.snapshotKey ?? null,
           blocked: workflow.reliabilityLab?.blockedScenarios ?? null,
           failed: workflow.reliabilityLab?.failedScenarios ?? null,
+          passed: workflow.reliabilityLab?.passedScenarios ?? null,
+          definitionIds: workflow.reliabilityLab?.generatedScenarioIds ?? [],
           isRunning: workflow.isReliabilityRunning,
           testStatuses: workflow.testCases.map((item) => item.status),
           regression: workflow.regressionState,
@@ -413,5 +416,68 @@ describe('Member 5 frontend reliability safeguards', () => {
     expect(screen.getByText('No verified candidate result')).toBeInTheDocument();
     expect(screen.queryByText(/8\.5\s*\/\s*10/)).not.toBeInTheDocument();
     expect(screen.queryByText('Sarah Jenkins')).not.toBeInTheDocument();
+  });
+});
+
+describe('Member 5 reliability evidence acceptance', () => {
+  it('withholds a contradictory aggregate even when the server supplies a numeric score', async () => {
+    const results = completedReport.scenario_results.map(item => ({
+      ...item, status: 'FAILED', passed: false,
+      assertion_results: item.assertion_results.map(assertion => ({ ...assertion, passed: false })),
+    }));
+    installMember5Fetch({ reliabilityRun: Promise.resolve(jsonResponse({ ...completedReport, scenario_results: results })) });
+    renderHarness();
+    fireEvent.click(screen.getByText('probe-generate'));
+    await waitFor(() => expect(state().lifecycle).toBe('NOT_RUN'));
+    fireEvent.click(screen.getByText('probe-run'));
+    await waitFor(() => {
+      expect(state().lifecycle).toBe('UNAVAILABLE');
+      expect(state().score).toBeNull();
+      expect(state().failed).toBe(0);
+    });
+  });
+
+  it.each([401, 403])('clears prior passed counts, score and definitions after HTTP %i', async (status) => {
+    installMember5Fetch({ reliabilityRun: Promise.resolve(jsonResponse(completedReport)) });
+    const acceptedFetch = globalThis.fetch;
+    let revoke = false;
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+      revoke && String(input).includes('/regression/compare')
+        ? Promise.resolve(jsonResponse({}, status)) : acceptedFetch(input, init)));
+    renderHarness(true);
+    fireEvent.click(screen.getByText('probe-generate'));
+    await waitFor(() => expect(state().lifecycle).toBe('NOT_RUN'));
+    fireEvent.click(screen.getByText('probe-run'));
+    await waitFor(() => expect(state().lifecycle).toBe('COMPLETE'));
+    revoke = true;
+    fireEvent.click(screen.getByText('probe-regression'));
+    await waitFor(() => {
+      expect(state().lifecycle).toBe('UNAVAILABLE');
+      expect(state().score).toBeNull();
+      expect(state().regression).toBeNull();
+      expect(state().passed).toBe(0);
+      expect(state().failed).toBe(0);
+      expect(state().definitionIds).toEqual([]);
+      expect(screen.getByText('Passed').querySelector('strong')).toHaveTextContent('0');
+      expect(screen.getByText(status === 401 ? /Sign in is required/ : /Access to reliability evidence was denied/)).toBeInTheDocument();
+    });
+    const count = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/reliability/run')).length;
+    fireEvent.click(screen.getByText('probe-run'));
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/reliability/run'))).toHaveLength(count);
+  });
+
+  it.each([undefined, 'different-revision'])('rejects scenario definitions with revision %s', async (workflow_revision_id) => {
+    installMember5Fetch({});
+    const acceptedFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes('/reliability/scenarios')
+        ? Promise.resolve(jsonResponse({ ...scenarioResponse, workflow_revision_id })) : acceptedFetch(input, init)));
+    renderHarness(true);
+    fireEvent.click(screen.getByText('probe-generate'));
+    await waitFor(() => {
+      expect(state().lifecycle).toBe('UNAVAILABLE');
+      expect(state().score).toBeNull();
+      expect(screen.getByText(/Scenario definitions do not match the active immutable workflow revision/)).toBeInTheDocument();
+    });
   });
 });
