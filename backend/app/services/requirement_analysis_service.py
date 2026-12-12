@@ -3097,7 +3097,8 @@ class RequirementAnalysisService:
         description: str,
         clarification_answers: Optional[Dict[str, str]] = None,
         context: Optional[Dict[str, Any]] = None,
-        *, offline: bool = True,
+        *,
+        offline: bool = False,
     ) -> ExecutionPlanResponse:
         """Executes the 7-node LangGraph AI requirement analysis workflow."""
         initial_context = context or {}
