@@ -1,3 +1,4 @@
+import { fetchWithApiSession } from '../../utils/apiSession.ts';
 export interface RepairScope {
   workflow_id: string;
   workflow_revision_id: string;
@@ -61,7 +62,7 @@ export interface RepairOutcome {
 }
 
 export async function getRepairReadiness(signal?: AbortSignal): Promise<RepairReadiness> {
-  const response = await fetch('/api/v1/repair/readiness', { signal });
+  const response = await fetchWithApiSession('/api/v1/repair/readiness', { signal });
   if (!response.ok) throw new Error('Could not load repair readiness.');
   const body: RepairReadiness = await response.json();
   if (typeof body?.diagnosis_available !== 'boolean' || typeof body.recovery_available !== 'boolean'
@@ -73,7 +74,7 @@ export async function getRepairReadiness(signal?: AbortSignal): Promise<RepairRe
 
 export async function requestRepair(action: 'diagnose' | 'recover', scope: RepairScope, signal?: AbortSignal): Promise<RepairOutcome> {
   if (!isRepairScope(scope)) throw new Error('A complete recorded failure identity is required.');
-  const response = await fetch(`/api/v1/repair/${action}`, {
+  const response = await fetchWithApiSession(`/api/v1/repair/${action}`, {
     method: 'POST',
     signal,
     headers: { 'Content-Type': 'application/json' },

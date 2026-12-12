@@ -1,3 +1,4 @@
+import { fetchWithApiSession } from '../../utils/apiSession.ts';
 import type { RepairOutcome, RepairScope } from './repairApi';
 
 export interface HistoryRecord extends Omit<RepairOutcome, 'explanation'> {
@@ -15,7 +16,7 @@ export type HistoryState =
 export async function loadHistory(scope: RepairScope, offset: number, signal: AbortSignal): Promise<HistoryState> {
   const query = new URLSearchParams({ workflow_id: scope.workflow_id, workflow_revision_id: scope.workflow_revision_id,
     execution_run_id: scope.execution_run_id, offset: String(offset), limit: '10' });
-  const response = await fetch('/api/v1/repair/history?' + query, { signal, cache: 'no-store' });
+  const response = await fetchWithApiSession('/api/v1/repair/history?' + query, { signal, cache: 'no-store' });
   if (!response.ok) {
     const messages: Record<number, string> = {
       401: 'Sign in to view repair history.', 403: 'Access to this history was denied.',

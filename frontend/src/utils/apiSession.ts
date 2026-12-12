@@ -4,15 +4,46 @@ type ApiSessionReader = () => Promise<ApiSession | null>;
 const base = 'https://agentforge.invalid';
 let reader: ApiSessionReader | null | undefined;
 let generation = new AbortController();
+let revision = 0;
+const listeners = new Set<() => void>();
+const sessionCache = new Map<string, string>();
+
+export const getApiSessionRevision = () => revision;
+export const hasHostApiSession = () => reader !== undefined;
+
+export function subscribeApiSession(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+// Opted-in hosts keep drafts and remembered run IDs in the current session only.
+export const apiSessionCache = {
+  getItem(key: string): string | null {
+    return hasHostApiSession() ? sessionCache.get(key) ?? null : localStorage.getItem(key);
+  },
+  setItem(key: string, value: string): void {
+    if (hasHostApiSession()) sessionCache.set(key, value);
+    else localStorage.setItem(key, value);
+  },
+  removeItem(key: string): void {
+    if (hasHostApiSession()) sessionCache.delete(key);
+    else localStorage.removeItem(key);
+  },
+};
 
 /**
  * The trusted host installs its authenticated session reader. Null means signed
  * out. Omitting a reader retains the current same-origin gateway transport.
+ * Call on account changes or sign-out. The same reader can refresh the token
+ * for its own account without replacing the UI session.
  */
 export function setApiSessionReader(next: ApiSessionReader | null | undefined): void {
   generation.abort();
   generation = new AbortController();
   reader = next;
+  sessionCache.clear();
+  revision += 1;
+  for (const listener of listeners) listener();
 }
 
 export async function fetchWithApiSession(path: string, init: RequestInit = {}): Promise<Response> {
