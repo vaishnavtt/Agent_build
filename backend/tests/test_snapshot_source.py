@@ -169,7 +169,7 @@ def test_snapshot_source_requires_no_schema_change_and_keeps_single_migration_he
     eng = create_engine(db_url)
     with eng.connect() as conn:
         head = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert head == "008_recovery_verification_bindings"
+        assert head == "009_baseline_authoritative_binding"
     cols = {c["name"] for c in inspect(eng).get_columns("workflow_revisions")}
     assert {
         "id",

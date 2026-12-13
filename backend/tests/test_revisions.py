@@ -338,10 +338,13 @@ def test_durable_candidate_registration_graph_digest_and_restart_isolation(clien
         wf_id = wf.id
         active_rev_id = wf.active_revision_id
 
-        # Attach baseline to active revision as source
+        # Attach authoritative baseline columns (no blob mutation needed —
+        # the authoritative pair lives in baseline_id/baseline_digest columns,
+        # populated only via RequirementBaselineService).  Candidate registration
+        # without an authoritative baseline pair stores no baseline blob on the
+        # candidate; that is correct behavior.
         active_rev = svc1.get_revision(wf_id, active_rev_id)
-        active_rev.requirements_baseline = baseline
-        s1.commit()
+        _ = active_rev  # access to suppress linter; active_rev carries no baseline here
 
         candidate_snapshot = {
             "schemaVersion": "1.0.0",
@@ -382,7 +385,10 @@ def test_durable_candidate_registration_graph_digest_and_restart_isolation(clien
         assert cand_rev.is_candidate is True
         assert cand_rev.is_active is False
         assert cand_rev.graph_digest == expected_digest
-        assert cand_rev.requirements_baseline == baseline
+        # requirements_baseline on the candidate is None when no authoritative
+        # baseline has been registered for this workflow/revision via the DB
+        # binding path.  The blob column is not populated from source metadata.
+        assert cand_rev.requirements_baseline is None
         assert cand_rev.source_revision_id == active_rev_id
 
         # Active workflow revision was NOT replaced
@@ -416,7 +422,9 @@ def test_durable_candidate_registration_graph_digest_and_restart_isolation(clien
         assert reloaded_cand.id == cand_id
         assert reloaded_cand.is_candidate is True
         assert reloaded_cand.graph_digest == expected_digest
-        assert reloaded_cand.requirements_baseline == baseline
+        # requirements_baseline on the candidate is None because no authoritative
+        # baseline was registered for this revision via the DB binding path.
+        assert reloaded_cand.requirements_baseline is None
         assert len(reloaded_cand.snapshot["nodes"]) == 2
 
         reloaded_wf = svc2.get_workflow(wf_id)

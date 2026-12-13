@@ -307,6 +307,11 @@ class WorkflowModifier:
         bump = patch.get("bump_version") or "patch"
         if bump not in {"major", "minor", "patch"}:
             raise ValueError(f"Invalid bump_version '{bump}'. Must be 'major', 'minor', or 'patch'.")
+        if {"requirements_baseline", "baseline_id", "baseline_digest"}.intersection(patch):
+            raise ValueError(
+                "Baseline identity is immutable: patches cannot modify 'requirements_baseline', "
+                "'baseline_id', or 'baseline_digest'."
+            )
 
         for item in patch.get("update_configs", []):
             current = self.update_node_config(current, item["node_id"], item["config"], bump_version=bump)

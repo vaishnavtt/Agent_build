@@ -375,7 +375,7 @@ def test_alembic_cli_relative_ini_url_runs_real_env_py_with_spaced_paths(tmp_pat
     )
     with eng.connect() as conn:
         ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert ver == "008_recovery_verification_bindings"
+        assert ver == "009_baseline_authoritative_binding"
     eng.dispose()
 
     # Verify no unexpected database files were created in other_cwd or temp_backend

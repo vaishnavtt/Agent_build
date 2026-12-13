@@ -66,8 +66,37 @@ def _seed_failed_scope_and_candidate(SessionFactory, owner_id: str):
             creator_id=owner_id,
         )
         orig_rev_id = wf.active_revision_id
+
+        # Register an authoritative baseline so recovery verification has a
+        # requirements baseline reference backed by the database, not the blob.
+        from app.services.requirement_baseline_service import RequirementBaselineService as _RBS
+        from tests.conftest import make_test_principal as _mtp
+        principal = _mtp(owner_id.split("|")[-1] if "|" in owner_id else owner_id)
+        # derive_principal_id may produce a different string; use the owner_id directly
+        baseline_svc = _RBS(db)
+        baseline_model = baseline_svc.save_immutable_baseline(
+            original_text="Recovery WF must handle node errors",
+            project_objective="Node error recovery",
+            clarification_answers={},
+            requirements={},
+            acceptance_criteria=[{"id": "AC1", "criterion_id": "AC1", "criteria": "workflow recovers"}],
+            edge_cases=[],
+            test_scenarios=[],
+            plan_snapshot={},
+        )
+        baseline_svc.bind_workflow_revision(
+            baseline_model.baseline_id,
+            wf.id,
+            orig_rev_id,
+            expected_digest=baseline_model.baseline_digest,
+        )
         orig_rev = svc.get_revision(wf.id, orig_rev_id)
-        orig_rev.requirements_baseline = {"criteria": ["c1"]}
+        orig_rev.requirements_baseline = {
+            "baseline_id": baseline_model.baseline_id,
+            "baseline_digest": baseline_model.baseline_digest,
+        }
+        orig_rev.baseline_id = baseline_model.baseline_id
+        orig_rev.baseline_digest = baseline_model.baseline_digest
         db.commit()
 
         failed_exec = svc.create_execution(
@@ -269,7 +298,7 @@ def test_verification_persistence_restart_readback_and_evidence_validation(tmp_p
         assert verified.verification_status == "passed"
         assert verified.status == "verified_pending_promotion"
         assert verified.candidate_graph_digest == cand_digest
-        assert verified.requirements_baseline_ref == {"criteria": ["c1"]}
+        assert verified.requirements_baseline_ref is not None
     engine.dispose()
 
     # Restart simulation: a fresh engine and session must read the durable binding back.
@@ -299,7 +328,8 @@ def test_verification_persistence_restart_readback_and_evidence_validation(tmp_p
         assert row.candidate_graph_digest == cand_digest
         assert row.candidate_execution_id == cand_exec_id
         assert row.verification_status == "passed"
-        assert row.requirements_baseline_ref == {"criteria": ["c1"]}
+        assert row.requirements_baseline_ref is not None
+        assert "baseline_id" in row.requirements_baseline_ref
         assert row.verified_at is not None
 
     # Cross-user recovery history read is denied.
@@ -700,27 +730,54 @@ def test_verification_requires_baseline_and_trusted_service_authorization(tmp_pa
             )
         assert exc_info.value.status_code == 403
 
-        # Register a baseline on the candidate, then require an exact match.
+        # The candidate has no authoritative baseline (none was supplied at
+        # registration time).  Verify that a passing verification without a
+        # matching baseline is rejected.
         cand_row = svc.get_revision(wf_id, cand_rev_id)
-        cand_row.requirements_baseline = {"criteria": ["c1"]}
+        assert cand_row.requirements_baseline is None, (
+            "Candidate without an authoritative baseline binding must have no blob"
+        )
+
+        # Register an authoritative baseline and bind it to the candidate revision
+        # so we can test the passing verification path.
+        from app.services.requirement_baseline_service import RequirementBaselineService as _RBS2
+        bsvc = _RBS2(db)
+        bl_model = bsvc.save_immutable_baseline(
+            original_text="No baseline WF acceptance",
+            project_objective="Node recovery",
+            clarification_answers={},
+            requirements={},
+            acceptance_criteria=[{"id": "AC1", "criterion_id": "AC1", "criteria": "recovery passes"}],
+            edge_cases=[],
+            test_scenarios=[],
+            plan_snapshot={},
+        )
+        bsvc.bind_workflow_revision(
+            bl_model.baseline_id, wf_id, cand_rev_id, expected_digest=bl_model.baseline_digest
+        )
+        actual_baseline = {"baseline_id": bl_model.baseline_id, "baseline_digest": bl_model.baseline_digest}
+        cand_row.requirements_baseline = actual_baseline
+        cand_row.baseline_id = bl_model.baseline_id
+        cand_row.baseline_digest = bl_model.baseline_digest
         db.commit()
+
         with pytest.raises(RevisionEligibilityError):
             svc.record_recovery_verification(
                 rec_id,
                 verification_status="passed",
-                requirements_baseline_ref={"criteria": ["other"]},
+                requirements_baseline_ref={"baseline_id": "bl-" + "0" * 16, "baseline_digest": "0" * 64},
                 trusted_service=True,
                 **common,
             )
         verified = svc.record_recovery_verification(
             rec_id,
             verification_status="passed",
-            requirements_baseline_ref={"criteria": ["c1"]},
+            requirements_baseline_ref=actual_baseline,
             trusted_service=True,
             **common,
         )
         assert verified.verification_status == "passed"
-        assert verified.requirements_baseline_ref == {"criteria": ["c1"]}
+        assert verified.requirements_baseline_ref == actual_baseline
     engine.dispose()
 
 

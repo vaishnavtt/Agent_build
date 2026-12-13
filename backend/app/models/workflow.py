@@ -185,6 +185,8 @@ class WorkflowRevisionModel(Base):
     is_candidate = Column(Boolean, default=False, nullable=False)
     source_revision_id = Column(String(36), nullable=True)
     requirements_baseline = Column(JSON, nullable=True)
+    baseline_id = Column(String(64), nullable=True, index=True)
+    baseline_digest = Column(String(64), nullable=True, index=True)
     last_execution_id = Column(String(36), nullable=True)
 
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False, index=True)

@@ -1,4 +1,8 @@
 """SQLAlchemy database models."""
+from .requirement_baseline import (
+    RequirementBaselineModel,
+    WorkflowBaselineBindingModel,
+)
 from .workflow import (
     OrphanedWorkflowExecutionModel,
     OrphanedWorkflowRecoveryModel,
@@ -7,7 +11,6 @@ from .workflow import (
     WorkflowRecoveryModel,
     WorkflowRevisionModel,
 )
-
 __all__ = [
     "WorkflowModel",
     "WorkflowRevisionModel",
@@ -15,4 +18,6 @@ __all__ = [
     "WorkflowExecutionModel",
     "OrphanedWorkflowExecutionModel",
     "OrphanedWorkflowRecoveryModel",
+    "RequirementBaselineModel",
+    "WorkflowBaselineBindingModel",
 ]
