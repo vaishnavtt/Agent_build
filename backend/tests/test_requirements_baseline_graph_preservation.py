@@ -142,3 +142,54 @@ def test_6_execution_plan_1_1_0_and_integrated_member3_generator_preservation():
         strict_published_format=True,
     )
     assert preserved.model_dump() == published_pair
+
+
+@pytest.mark.parametrize("placement", ["nested", "duplicate", "conflicting"])
+def test_react_flow_import_rejects_noncanonical_baseline_placement(placement):
+    from app.services.workflow.generator import workflow_generator
+
+    payload = {"metadata": {"requirements_baseline": dict(PUBLISHED_TEST_BASELINE)}}
+    if placement != "nested":
+        payload["requirements_baseline"] = dict(PUBLISHED_TEST_BASELINE)
+    if placement == "conflicting":
+        payload["requirements_baseline"]["baseline_digest"] = "f" * 64
+
+    with pytest.raises(ValueError, match="React Flow baseline must appear only at the top level"):
+        workflow_generator.from_react_flow(payload)
+
+
+@pytest.mark.parametrize(
+    ("node_type", "inputs", "outputs"),
+    [
+        ("Input", [], ["output"]),
+        ("LLM", ["prompt", "context"], ["response", "tokens"]),
+        ("Document Reader", ["filePath"], ["content", "metadata"]),
+        ("Tool", ["params"], ["result", "error"]),
+        ("Condition", ["input"], ["true", "false"]),
+        ("Human Approval", ["payload"], ["approved", "rejected"]),
+        ("Output", ["input"], []),
+    ],
+)
+def test_component_registry_ports_survive_react_flow_export(node_type, inputs, outputs):
+    from app.schemas.canonical_workflow import WorkflowCreate, WorkflowNodeSchema
+    from app.services.workflow.components import component_library
+
+    component = component_library.get(node_type)
+    assert component is not None
+    assert component.defaultInputs == inputs
+    assert component.defaultOutputs == outputs
+    node = WorkflowNodeSchema(
+        id="stable-node",
+        type=node_type,
+        name=node_type,
+        position={"x": 0, "y": 0},
+        config=component.validate_config(component.defaultConfig),
+        inputHandles=inputs,
+        outputHandles=outputs,
+    )
+    canvas = WorkflowGenerator().to_react_flow(WorkflowCreate(name=node_type, nodes=[node]))
+    rendered = canvas["nodes"][0]
+    assert rendered["id"] == node.id
+    assert rendered["data"]["inputHandles"] == inputs
+    assert rendered["data"]["outputHandles"] == outputs
+    assert rendered["data"]["config"] == node.config
