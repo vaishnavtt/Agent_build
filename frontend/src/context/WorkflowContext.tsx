@@ -886,7 +886,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return;
     }
     try {
-      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/regression/compare`, {
+      const response = await fetchWithApiSession(`/api/v1/workflows/${scope.workflowId}/regression/compare`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ workflow_revision_id: scope.workflowRevisionId }),

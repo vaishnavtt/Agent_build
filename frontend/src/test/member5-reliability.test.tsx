@@ -1,3 +1,4 @@
+import { setApiSessionReader } from '../utils/apiSession';
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -367,6 +368,31 @@ describe('Member 5 frontend reliability safeguards', () => {
       const request = requestFor(path);
       expect(request).toBeDefined();
       expect(JSON.parse(String(request?.[1]?.body))).toEqual({ workflow_revision_id: 'revision-a' });
+    }
+  });
+
+  it('uses the opted-in bearer transport for all three reliability requests', async () => {
+    installMember5Fetch({ reliabilityRun: Promise.resolve(jsonResponse(completedReport)) });
+    setApiSessionReader(async () => ({ accessToken: 'mock.local.session', expiresAt: Date.now() / 1000 + 60 }));
+    try {
+      renderHarness();
+      fireEvent.click(screen.getByText('probe-generate'));
+      await waitFor(() => expect(state().lifecycle).toBe('NOT_RUN'));
+      fireEvent.click(screen.getByText('probe-run'));
+      await waitFor(() => expect(state().lifecycle).toBe('COMPLETE'));
+      fireEvent.click(screen.getByText('probe-regression'));
+      await waitFor(() => expect(state().regression.status).toBe('unavailable'));
+      for (const path of ['/reliability/scenarios', '/reliability/run', '/regression/compare']) {
+        const matched = vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes(path));
+        expect(matched, path).toBeDefined();
+        const [url, options] = matched!;
+        expect(new Headers(options?.headers).get('Authorization'), path).toBe('Bearer mock.local.session');
+        expect(options?.credentials).toBe('omit');
+        expect(String(url)).not.toContain('mock.local.session');
+        expect(String(options?.body)).not.toContain('mock.local.session');
+      }
+    } finally {
+      setApiSessionReader(undefined);
     }
   });
 
