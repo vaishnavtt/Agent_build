@@ -99,6 +99,10 @@ export interface ExecutionStep {
 }
 
 export interface ExecutionRecord {
+  revisionId?: string;
+  output?: unknown;
+  metrics?: Record<string, unknown>;
+  errorCode?: string;
   repairScope?: import('../components/activity/repairApi').RepairScope;
   id: string;
   agentId: string;

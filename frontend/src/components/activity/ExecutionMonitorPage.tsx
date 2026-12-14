@@ -130,7 +130,7 @@ export const ExecutionMonitorPage: React.FC = () => {
 
           {/* Re-run button */}
           <button
-            onClick={() => runAgentExecution()}
+            onClick={() => backendStatus === 'demo' ? runAgentExecution(true) : setCurrentPage('editor')}
             disabled={isExecuting}
             className="px-5 py-2 rounded-full bg-[#B15F2C] hover:bg-[#CF8047] text-white text-xs font-semibold shadow-sm transition-all flex items-center gap-2"
           >
@@ -172,6 +172,16 @@ export const ExecutionMonitorPage: React.FC = () => {
       )}
 
       {/* Live Execution Error Banner (no synthetic execution ID) */}
+      {currentExecution?.revisionId && (
+        <section aria-label="Authorized execution receipt" className="rounded-xl border p-4 space-y-2">
+          <p>Workflow revision {currentExecution.revisionId}</p>
+          {currentExecution.output !== undefined && <><h3>Actual output</h3><pre className="overflow-auto">{JSON.stringify(currentExecution.output, null, 2)}</pre></>}
+          {currentExecution.metrics && <><h3>Runner metrics (milliseconds)</h3><pre className="overflow-auto">{JSON.stringify(currentExecution.metrics, null, 2)}</pre></>}
+          {currentExecution.errorCode && <p>{currentExecution.errorCode}: {currentExecution.errorSnippet}</p>}
+          <p>Reliability verification unavailable without authorized test definitions.</p>
+        </section>
+      )}
+
       {!currentExecution && executionError && (
         <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 flex items-start gap-3">
           <AlertCircle className="w-5 h-5 text-rose-600 flex-shrink-0 mt-0.5" />

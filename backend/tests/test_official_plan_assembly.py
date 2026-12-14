@@ -55,3 +55,23 @@ def test_repair_router_is_present_but_unconfigured():
         for action in ("diagnose", "recover"):
             assert client.post(f"/api/v1/repair/{action}", json=scope).status_code == 503
         assert client.get("/api/v1/repair/history", params=scope).status_code == 503
+
+
+@pytest.mark.parametrize("requirement", [
+    "Create a workflow that accepts a text input and returns the same text unchanged.",
+    "Build a workflow to receive input text and output the same text unmodified.",
+])
+def test_direct_text_identity_generates_raw_input_to_output(requirement):
+    plan = analyze_offline(requirement)
+    assert plan.status == "ready"
+    graph = generate_verified_plan(plan.model_dump(mode="json"), authorized_plan=plan)
+    assert [node.type for node in graph.nodes] == ["Input", "Output"]
+    assert graph.nodes[1].config["outputFormat"] == "raw_text"
+    assert [(edge.sourceHandle, edge.targetHandle) for edge in graph.edges] == [("output", "input")]
+    assert plan.original_text == requirement
+
+
+def test_plain_text_identity_detection_does_not_ignore_extra_processing():
+    requirement = "Accept text and return the same text unchanged. Also summarize the input."
+    plan = analyze_offline(requirement)
+    assert plan.status != "ready" or any(task.component == "LLM" for task in plan.tasks)

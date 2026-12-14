@@ -35,27 +35,39 @@ export const WorkflowValidationPage: React.FC = () => {
     runTestCases,
     generateRequirementTests,
     isTesting,
+    reliabilityLab,
+    isReliabilityGenerating,
+    generateReliabilityScenarios,
+    isReliabilityRunning,
+    runReliabilityLab,
+    regressionState,
+    checkRegressionAvailability,
     setCurrentPage,
     executeAutoRepair,
   } = useWorkflow();
 
   const [activeTab, setActiveTab] = useState<'overview' | 'structural' | 'requirements' | 'tests'>('overview');
 
-  if (backendStatus !== 'demo') {
-    return (
-      <section className="max-w-5xl mx-auto space-y-3">
-        <h1 className="text-2xl font-extrabold">Workflow verification</h1>
-        <p>Verification is unavailable until the reliability service is connected.</p>
-      </section>
-    );
-  }
-
   const errorCount = validationIssues.filter((i) => i.severity === 'error').length;
   const warningCount = validationIssues.filter((i) => i.severity === 'warning').length;
 
+  // Structural validation is deliberately separate from execution-backed
+  // reliability.  In connected mode, demo-derived validation state must not
+  // claim that a workflow has been executed or is verified to run.
+  const isDemoMode = backendStatus === 'demo';
   const readinessPercent = validationMetrics?.overallReadiness ?? (errorCount > 0 ? 60 : warningCount > 0 ? 85 : 100);
   const isAllGood = errorCount === 0 && warningCount === 0;
   const hasErrors = errorCount > 0;
+  const hasCompleteExecutionEvidence = Boolean(
+    reliabilityLab &&
+    reliabilityLab.lifecycle === 'COMPLETE' &&
+    reliabilityLab.score !== null &&
+    reliabilityLab.executedScenarios > 0 &&
+    reliabilityLab.notRunScenarios === 0 &&
+    reliabilityLab.blockedScenarios === 0 &&
+    reliabilityLab.passedScenarios + reliabilityLab.failedScenarios === reliabilityLab.executedScenarios &&
+    reliabilityLab.executionMode === 'member4_engine',
+  );
 
   return (
     <div className="max-w-5xl mx-auto space-y-8 pb-12 select-none page-fade-in">
@@ -70,7 +82,7 @@ export const WorkflowValidationPage: React.FC = () => {
           </p>
         </div>
         <span className="text-[11px] font-bold text-[#B15F2C]">
-          Demo · Simulated checks
+          {isDemoMode ? 'Demo · Simulated structural checks' : 'Connected mode · structural checks only'}
         </span>
       </div>
 
@@ -122,8 +134,10 @@ export const WorkflowValidationPage: React.FC = () => {
                 {hasErrors
                   ? 'Something needs attention'
                   : warningCount > 0
-                  ? 'Ready with minor suggestions'
-                  : 'Your assistant is verified and ready to run'}
+                  ? 'Structural checks need review'
+                  : hasCompleteExecutionEvidence
+                  ? 'Structural checks and execution evidence are current'
+                  : 'Structural checks are complete; execution evidence is required'}
               </span>
               <span
                 className={`text-xs font-extrabold px-3 py-1 rounded-full ${
@@ -134,15 +148,17 @@ export const WorkflowValidationPage: React.FC = () => {
                     : 'bg-emerald-100 text-emerald-800'
                 }`}
               >
-                {readinessPercent}% Ready
+                Structural: {readinessPercent}%
               </span>
             </div>
             <p className="text-xs text-[#777777] mt-1.5 max-w-xl leading-relaxed">
               {hasErrors
-                ? 'One or more steps are missing instructions or links. Click "Fix Automatically" below and AgentForge AI will repair it instantly!'
+                ? 'One or more structural checks need attention. Review the workflow before relying on execution results.'
                 : warningCount > 0
-                ? 'Your assistant will execute, but you can review minor suggestions for maximum precision.'
-                : 'All building blocks, connections, and simulated scenarios passed with zero errors.'}
+                ? 'Review these structural suggestions. They are not execution-backed reliability evidence.'
+                : hasCompleteExecutionEvidence
+                ? 'The displayed reliability score is backed by complete, scope-matched controlled execution evidence.'
+                : 'Structural validation does not establish execution readiness. Generate and run scope-bound scenarios to obtain trusted reliability evidence.'}
             </p>
           </div>
         </div>
@@ -540,6 +556,29 @@ export const WorkflowValidationPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      <section className="p-6 rounded-3xl bg-white border border-[#EAE8E5] shadow-card space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-extrabold text-[#111111]">Reliability Lab</h2>
+            <p className="text-xs text-[#777777]">Server-side evidence only; generated definitions are not execution results.</p>
+          </div>
+          <div className="flex gap-2">
+            <ElevatedButton variant="secondary" size="sm" onClick={() => void generateReliabilityScenarios()} loading={isReliabilityGenerating}>Generate Scenarios</ElevatedButton>
+            <ElevatedButton variant="primary" size="sm" onClick={() => void runReliabilityLab()} loading={isReliabilityRunning} disabled={!reliabilityLab || reliabilityLab.lifecycle === 'STALE'}>Run Generated Scenarios</ElevatedButton>
+            <ElevatedButton variant="secondary" size="sm" onClick={() => void checkRegressionAvailability()}>Check Regression Evidence</ElevatedButton>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+          <div><strong>{reliabilityLab?.passedScenarios ?? 0}</strong><br />Passed</div>
+          <div><strong>{reliabilityLab?.failedScenarios ?? 0}</strong><br />Failed</div>
+          <div><strong>{reliabilityLab?.blockedScenarios ?? 0}</strong><br />Blocked / unavailable</div>
+          <div><strong>{reliabilityLab?.notRunScenarios ?? 0}</strong><br />NOT_RUN</div>
+          <div><strong>{reliabilityLab?.score ?? 'WITHHELD'}</strong><br />Functional reliability</div>
+        </div>
+        <p className="text-xs text-[#777777]">{reliabilityLab?.lifecycle ?? 'NOT_RUN'}{reliabilityLab?.scoreWithheldReason ? ` — ${reliabilityLab.scoreWithheldReason}` : ''}</p>
+        {regressionState && <p className="text-xs text-[#777777]">{regressionState.status === 'unavailable' ? 'Regression unavailable:' : 'Regression evidence:'} {regressionState.message}</p>}
+      </section>
 
       {/* Bottom Navigation */}
       <div className="flex items-center justify-between pt-2">

@@ -53,6 +53,7 @@ class ReliabilityScenarioGenerationResponse(BaseModel):
     """Response returned by POST /api/v1/workflows/{workflow_id}/reliability/scenarios."""
 
     workflow_id: str
+    workflow_revision_id: str = Field(min_length=1, max_length=128)
     workflow_name: str
     input_type_detected: str
     input_required: bool
@@ -101,7 +102,20 @@ class ScenarioResult(BaseModel):
     _controlled_execution_evidence: bool = PrivateAttr(default=False)
 
 
-class ReliabilityRunRequest(BaseModel):
+class ReliabilityRevisionRequest(BaseModel):
+    """Mandatory immutable scope for connected Reliability Lab operations.
+
+    The server resolves this identifier through the authorized workflow service;
+    it is never derived from a client graph fingerprint or substituted with the
+    currently active revision.
+    """
+
+    workflow_revision_id: str = Field(..., min_length=1, max_length=128, pattern=r"^\S(?:.*\S)?$")
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ReliabilityRunRequest(ReliabilityRevisionRequest):
     """Request body for executing reliability scenarios against a workflow.
 
     Rejects extra fields so caller-supplied fabricated PASSED/FAILED results cannot be injected.
@@ -113,7 +127,7 @@ class ReliabilityRunRequest(BaseModel):
     max_scenarios: int = Field(default=20, ge=1, le=50)
     timeout_seconds: float = Field(default=10.0, gt=0.1, le=60.0)
 
-    model_config = ConfigDict(extra="forbid", json_schema_extra={"example": {}})
+    model_config = ConfigDict(extra="forbid", json_schema_extra={"example": {"workflow_revision_id": "server-issued-revision"}})
 
 
 class CategoryScoreDetail(BaseModel):

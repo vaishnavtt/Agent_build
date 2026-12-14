@@ -168,6 +168,7 @@ class ReceiptStore:
                 failed_node_id=report.failed_node_id,
                 node_logs=report.node_logs,
                 metrics=report.metrics,
+                is_trusted=True,
             )
             if self.corrupt_output_after_persist:
                 self._receipts[claim.execution_id].output_result = {"fabricated": True}

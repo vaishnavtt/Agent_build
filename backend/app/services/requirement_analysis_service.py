@@ -446,10 +446,24 @@ def _detect_output_format(original_text: str, clarification_answers: Dict[str, s
     if orig_wants_markdown or bool(re.search(r"\bmarkdown\b", ans_l)):
         return "markdown", []
 
-    if bool(re.search(r"\b(?:echo|verbatim|passthrough|pass-through|pass\s+through)\b", orig_stripped)):
+    if _is_plain_text_identity_request(orig_stripped) or re.search(r"\b(?:echo|verbatim|passthrough|pass-through|pass\s+through)\b", orig_stripped):
         return "raw_text", []
 
     return "markdown", []
+
+
+_PLAIN_TEXT_IDENTITY_REQUEST = re.compile(
+    r"(?:(?:create|build|make|design) (?:a |an )?workflow (?:that |to ))?"
+    r"(?:accepts?|receives?|takes?) (?:a |the )?(?:text input|input text|text)"
+    r" and (?:returns?|outputs?|emits?) (?:the )?(?:same |input )?text"
+    r" (?:unchanged|unmodified|verbatim)[.!?]?",
+    re.IGNORECASE,
+)
+
+
+def _is_plain_text_identity_request(text: str) -> bool:
+    """Recognize a direct identity request without ignoring additional instructions."""
+    return _PLAIN_TEXT_IDENTITY_REQUEST.fullmatch(" ".join(text.split())) is not None
 
 
 def _detect_tool_capabilities(
@@ -783,7 +797,8 @@ def _heuristic_requirement_analysis(
     )
     is_echo = (
         (
-            _has_keyword(p_lower, ["echo", "pass through", "pass-through", "passthrough", "verbatim", "pass straight", "directly to output"])
+            _is_plain_text_identity_request(p_lower)
+            or _has_keyword(p_lower, ["echo", "pass through", "pass-through", "passthrough", "verbatim", "pass straight", "directly to output"])
             or "llm" in excluded_caps
         )
         and not is_weather
@@ -1769,7 +1784,8 @@ def _heuristic_task_decomposition(
     )
     is_echo = bool(requirements.get("is_echo")) or (
         (
-            _has_keyword(p_lower, ["echo", "pass through", "pass-through", "passthrough", "verbatim", "pass straight", "directly to output"])
+            _is_plain_text_identity_request(p_lower)
+            or _has_keyword(p_lower, ["echo", "pass through", "pass-through", "passthrough", "verbatim", "pass straight", "directly to output"])
             or "llm" in excluded_caps
         )
         and not has_doc

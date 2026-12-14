@@ -146,9 +146,18 @@ export const EditorBottomPanel: React.FC = () => {
         <div className="h-56 overflow-y-auto p-4 bg-white text-xs">
           {/* Results Tab */}
           {activeTab === 'results' && (
-            <div role="status" className="rounded-2xl border border-[#EAE8E5] bg-[#F7F6F4] p-4">
-              <p className="font-extrabold text-[#111111]">Execution results unavailable</p>
-              <p className="mt-1 text-[#777777]">Results require a verified execution receipt for this workflow revision.</p>
+            <div role="status" className="space-y-3">
+              <div className="flex items-center justify-between pb-2 border-b border-[#EAE8E5]">
+                <div className="flex items-center gap-2">
+                  <span className="font-extrabold text-[#111111]">Candidate evaluation</span>
+                </div>
+                <span className="text-[11px] text-[#777777]">Execution results unavailable</span>
+              </div>
+
+              <div className="p-3.5 rounded-2xl bg-[#F7F6F4] border border-[#EAE8E5] space-y-1 shadow-subtle">
+                <p className="font-bold text-[#777777] text-[10px] uppercase tracking-wider">No verified candidate result</p>
+                <p className="text-[11px] text-[#777777] leading-relaxed font-medium">Results require a verified execution receipt for this workflow revision.</p>
+              </div>
             </div>
           )}
 
