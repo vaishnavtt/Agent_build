@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useSyncExternalStore } from 'react';
+import { getApiSessionRevision, subscribeApiSession } from './utils/apiSession';
 import { WorkflowProvider, useWorkflow } from './context/WorkflowContext';
 import { Sidebar } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
@@ -68,8 +69,9 @@ const AppContent: React.FC = () => {
 };
 
 export function App() {
+  const session = useSyncExternalStore(subscribeApiSession, getApiSessionRevision);
   return (
-    <WorkflowProvider>
+    <WorkflowProvider key={session}>
       <AppContent />
     </WorkflowProvider>
   );

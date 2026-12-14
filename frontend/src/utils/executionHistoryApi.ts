@@ -1,3 +1,4 @@
+import { fetchWithApiSession } from './apiSession.ts';
 import type { ExecutionRecord } from '../types';
 
 type HistoryFailure = 'sign-in' | 'denied' | 'auth-unavailable' | 'unavailable' | 'unreachable' | 'failed';
@@ -47,7 +48,7 @@ export async function classifyExecutionReadError(response: Response): Promise<Hi
 export async function readExecutionHistory(signal: AbortSignal): Promise<HistoryResult> {
   let response: Response;
   try {
-    response = await fetch('/api/v1/executions?limit=20', { signal });
+    response = await fetchWithApiSession('/api/v1/executions?limit=20', { signal });
   } catch {
     return { status: 'unreachable' };
   }

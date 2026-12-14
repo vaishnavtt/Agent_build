@@ -1,3 +1,4 @@
+import { apiSessionCache, fetchWithApiSession, hasHostApiSession } from '../utils/apiSession';
 import { canvasSignature, executeSavedRevision, openSavedRevision, parseExecutionInputs, stableJson, ProtectedWorkflowError, type RunIntent, type SavedRevision } from '../utils/authorizedExecution';
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import {
@@ -428,7 +429,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setIsExecuting(false);
       }
       currentExecutionIdRef.current = null;
-      localStorage.removeItem('agentforge_last_exec');
+      apiSessionCache.removeItem('agentforge_last_exec');
       setExecutionHistory([]);
       setCurrentExecution(null);
     }
@@ -440,7 +441,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // logs so the monitor reflects server state, not stale browser state.
   const reloadCurrentExecution = useCallback(async () => {
     if (backendStatusRef.current !== 'connected') return;
-    const execId = localStorage.getItem('agentforge_last_exec');
+    const execId = apiSessionCache.getItem('agentforge_last_exec');
     if (!execId || !isServerExecutionId(execId)) return;
     const startExecutionId = currentExecutionIdRef.current;
     const accessEpoch = historyAccessEpoch.current;
@@ -448,16 +449,17 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     try {
       let res: Response;
       try {
-        res = await fetch(`/api/v1/executions/${execId}`);
-      } catch {
+        res = await fetchWithApiSession(`/api/v1/executions/${execId}`);
+      } catch (error) {
+        if (hasHostApiSession() || (error instanceof Error && error.name === 'AbortError')) throw error;
         res = await fetch(`http://localhost:8000/api/v1/executions/${execId}`);
       }
       if (!res.ok) {
         const failure = await classifyExecutionReadError(res);
         if (workflowView.current !== view || accessEpoch !== historyAccessEpoch.current ||
-            localStorage.getItem('agentforge_last_exec') !== execId) return;
+            apiSessionCache.getItem('agentforge_last_exec') !== execId) return;
         if (failure === 'sign-in' || failure === 'denied' || failure === 'auth-unavailable') {
-          localStorage.removeItem('agentforge_last_exec');
+          apiSessionCache.removeItem('agentforge_last_exec');
           setCurrentExecution(current => current?.id === execId ? null : current);
           setExecutionError(executionHistoryMessage[failure].replace('execution history', 'this execution'));
         }
@@ -467,7 +469,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       if (
         backendStatusRef.current !== 'connected' ||
-        workflowView.current !== view || localStorage.getItem('agentforge_last_exec') !== execId ||
+        workflowView.current !== view || apiSessionCache.getItem('agentforge_last_exec') !== execId ||
         (currentExecutionIdRef.current !== null &&
           currentExecutionIdRef.current !== execId &&
           currentExecutionIdRef.current !== startExecutionId)
@@ -480,8 +482,9 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         try {
           let lres: Response;
           try {
-            lres = await fetch(`/api/v1/executions/${execId}/logs`);
-          } catch {
+            lres = await fetchWithApiSession(`/api/v1/executions/${execId}/logs`);
+          } catch (error) {
+            if (hasHostApiSession() || (error instanceof Error && error.name === 'AbortError')) throw error;
             lres = await fetch(`http://localhost:8000/api/v1/executions/${execId}/logs`);
           }
           if (lres.ok) logs = await lres.json();
@@ -492,7 +495,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       if (
         backendStatusRef.current !== 'connected' ||
-        workflowView.current !== view || localStorage.getItem('agentforge_last_exec') !== execId ||
+        workflowView.current !== view || apiSessionCache.getItem('agentforge_last_exec') !== execId ||
         (currentExecutionIdRef.current !== null &&
           currentExecutionIdRef.current !== execId &&
           currentExecutionIdRef.current !== startExecutionId)
@@ -808,7 +811,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
     setIsReliabilityGenerating(true);
     try {
-      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/reliability/scenarios`, {
+      const response = await fetchWithApiSession(`/api/v1/workflows/${scope.workflowId}/reliability/scenarios`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ workflow_revision_id: scope.workflowRevisionId }),
@@ -850,7 +853,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setIsReliabilityRunning(true);
     setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'RUNNING', score: null, scoreWithheldReason: 'RUNNING — awaiting controlled server-side execution evidence.' } : previous);
     try {
-      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/reliability/run`, {
+      const response = await fetchWithApiSession(`/api/v1/workflows/${scope.workflowId}/reliability/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ workflow_revision_id: scope.workflowRevisionId }),
@@ -883,7 +886,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return;
     }
     try {
-      const response = await fetch(`/api/v1/workflows/${scope.workflowId}/regression/compare`, {
+      const response = await fetchWithApiSession(`/api/v1/workflows/${scope.workflowId}/regression/compare`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ workflow_revision_id: scope.workflowRevisionId }),
@@ -994,7 +997,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setIsReliabilityGenerating(false);
     setIsReliabilityRunning(false);
     setActiveRevision(revision);
-    localStorage.removeItem('agentforge_last_exec');
+    apiSessionCache.removeItem('agentforge_last_exec');
     void refreshExecutionHistory();
   }, [cancelAllReliabilityRequests, refreshExecutionHistory]);
 
@@ -1049,7 +1052,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const saveWorkflow = useCallback(() => {
     try {
-      localStorage.setItem('agentforge_active_workflow', JSON.stringify({
+      apiSessionCache.setItem('agentforge_active_workflow', JSON.stringify({
         nodes, edges: edges.map((edge) => ({ ...edge, ...serializeWorkflowEdge(edge) })),
         activeAgentName, activePrompt, ...workflowMetadata.current,
       }));
@@ -1061,7 +1064,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const reloadLocalWorkflow = useCallback(() => {
     try {
-      const raw = localStorage.getItem('agentforge_active_workflow');
+      const raw = apiSessionCache.getItem('agentforge_active_workflow');
       if (raw === null) throw new Error('There is no saved local workflow.');
       const saved = JSON.parse(raw);
       const workflow = decodeLocalWorkflow(saved);
@@ -1176,7 +1179,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setIsExecuting(true);
     setExecutionError(null);
     setCurrentExecution(null);
-    localStorage.removeItem('agentforge_last_exec');
+    apiSessionCache.removeItem('agentforge_last_exec');
     setCurrentPage('activity');
     try {
       const receipt = await executeSavedRevision(intent, request.signal);
@@ -1202,14 +1205,14 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       };
       setExecutionHistory(history => [record, ...history.filter(item => item.id !== record.id)]);
       setCurrentExecution(record);
-      localStorage.setItem('agentforge_last_exec', record.id);
+      apiSessionCache.setItem('agentforge_last_exec', record.id);
     } catch (error) {
       if (!isCurrent()) return;
       if (error instanceof ProtectedWorkflowError && [401, 403, 503].includes(error.status)) {
         if (error.status !== 503 || error.message === 'Authentication is unavailable.') {
           historyAccessEpoch.current += 1;
           setExecutionHistory([]);
-          localStorage.removeItem('agentforge_last_exec');
+          apiSessionCache.removeItem('agentforge_last_exec');
           savedGraph.current = null;
           lastIntent.current = null;
         }
@@ -1537,7 +1540,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
           let res: Response | null = null;
           try {
-            res = await fetch('/api/v1/executions/run', {
+            res = await fetchWithApiSession('/api/v1/executions/run', {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -1546,8 +1549,9 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               },
               body: JSON.stringify(payload),
             });
-          } catch {
+          } catch (error) {
             if (!isLiveRunCurrent() || !isCurrentView()) return;
+            if (hasHostApiSession() || (error instanceof Error && error.name === 'AbortError')) throw error;
             res = await fetch('http://localhost:8000/api/v1/executions/run', {
               method: 'POST',
               headers: {
@@ -1627,7 +1631,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             setCurrentExecution(record);
             // M4-26: persist the server-issued run ID so a page reload can
             // re-fetch the exact execution by ID.
-            localStorage.setItem('agentforge_last_exec', report.execution_id);
+            apiSessionCache.setItem('agentforge_last_exec', report.execution_id);
 
             setIsExecuting(false);
 
@@ -1800,12 +1804,13 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       };
       let res: Response | null = null;
       try {
-        res = await fetch(url, {
+        res = await fetchWithApiSession(url, {
           method: 'POST',
           headers: authHeaders,
           body: JSON.stringify({ comment: comment || 'Approved by user via UI' }),
         });
-      } catch {
+      } catch (error) {
+        if (hasHostApiSession() || (error instanceof Error && error.name === 'AbortError')) throw error;
         res = await fetch(`http://localhost:8000${url}`, {
           method: 'POST',
           headers: authHeaders,
@@ -1875,12 +1880,13 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       };
       let res: Response | null = null;
       try {
-        res = await fetch(url, {
+        res = await fetchWithApiSession(url, {
           method: 'POST',
           headers: authHeaders,
           body: JSON.stringify({ comment: comment || 'Rejected by user via UI' }),
         });
-      } catch {
+      } catch (error) {
+        if (hasHostApiSession() || (error instanceof Error && error.name === 'AbortError')) throw error;
         res = await fetch(`http://localhost:8000${url}`, {
           method: 'POST',
           headers: authHeaders,
