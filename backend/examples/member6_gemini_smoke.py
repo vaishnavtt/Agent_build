@@ -24,6 +24,16 @@ def main() -> int:
     ))
     if reply.issue or not reply.text:
         print(f"Gemini smoke test unavailable: {reply.issue or 'empty_response'}.")
+        if details := reply.error_details:
+            if details.http_status is not None:
+                print(f"HTTP status: {details.http_status}")
+            if details.google_status is not None:
+                print(f"Google API status: {details.google_status}")
+            print(details.description)
+            if details.rejected_fields:
+                print("Rejected fields: " + ", ".join(details.rejected_fields))
+            if details.reasons:
+                print("Google error reasons: " + ", ".join(details.reasons))
         return 1
     try:
         GeminiHypothesis.model_validate_json(reply.text, strict=True)

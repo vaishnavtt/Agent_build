@@ -1,5 +1,7 @@
 """Optional Gemini transport and restricted request and response contracts."""
 
+import json
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from time import perf_counter
@@ -87,10 +89,22 @@ class ProviderUsage:
 
 
 @dataclass(frozen=True)
+class ProviderErrorDetails:
+    """Only allowlisted metadata and application-written text."""
+
+    http_status: int | None
+    google_status: str | None
+    description: str
+    rejected_fields: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ProviderReply:
     text: str | None = field(default=None, repr=False)
     issue: ProviderIssue | None = None
     usage: ProviderUsage = field(default_factory=ProviderUsage)
+    error_details: ProviderErrorDetails | None = None
 
 
 class GeminiProvider(Protocol):
@@ -105,6 +119,13 @@ _SYSTEM_INSTRUCTION = (
     "Return only the requested JSON fields. Never propose patches, values, tools, or code."
 )
 _TIMEOUT_MS = 8_000
+_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+_MAX_RESPONSE_BYTES = 64 * 1024
+_MAX_ADVISORY_CHARS = 4096
+_PLACEHOLDER_KEY = re.compile(
+    r"placeholder|your(?:[ _-]+gemini)?[ _-]*api[ _-]*key|replace.?me|paste.?here|changeme|dummy",
+    re.I,
+)
 
 
 class GeminiDiagnosisProvider:
@@ -119,52 +140,102 @@ class GeminiDiagnosisProvider:
         return cls(api_key=settings.GEMINI_API_KEY, model=settings.GEMINI_DIAGNOSIS_MODEL)
 
     def generate(self, context: GeminiDiagnosticContext) -> ProviderReply:
-        if not self._api_key:
+        if not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", self._api_key) or _PLACEHOLDER_KEY.search(self._api_key):
             return ProviderReply(issue=ProviderIssue.MISSING_API_KEY)
-        if not self._model:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", self._model):
             return ProviderReply(issue=ProviderIssue.MISSING_MODEL)
-        try:
-            genai, errors, types = _load_sdk()
-        except Exception:
-            return ProviderReply(issue=ProviderIssue.SDK_UNAVAILABLE)
 
-        started = None
+        payload = {
+            "contents": [{"parts": [{"text": context.model_dump_json(exclude_none=True)}]}],
+            "systemInstruction": {"parts": [{"text": _SYSTEM_INSTRUCTION}]},
+            "generationConfig": {
+                "responseFormat": {"text": {
+                    "mimeType": "APPLICATION_JSON",
+                    "schema": GeminiHypothesis.model_json_schema(),
+                }},
+                "maxOutputTokens": 1024,
+            },
+        }
+        started = perf_counter()
         try:
-            with genai.Client(
-                api_key=self._api_key,
-                vertexai=False,
-                http_options=types.HttpOptions(
-                    timeout=_TIMEOUT_MS, retry_options=types.HttpRetryOptions(attempts=1)
-                ),
-            ) as client:
-                config = types.GenerateContentConfig(
-                    system_instruction=_SYSTEM_INSTRUCTION,
-                    response_mime_type="application/json",
-                    response_json_schema=GeminiHypothesis.model_json_schema(),
-                    tools=[],
-                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                    max_output_tokens=1024,
-                )
-                contents = context.model_dump_json(exclude_none=True)
-                generate = client.models.generate_content
-                started = perf_counter()
-                response = generate(model=self._model, contents=contents, config=config)
-                usage = _usage(started, response.usage_metadata)
-                if not response.text or not response.text.strip():
-                    return ProviderReply(issue=ProviderIssue.EMPTY_RESPONSE, usage=usage)
-                return ProviderReply(text=response.text, usage=usage)
-        except errors.APIError as exc:
-            issue = _api_issue(exc)
+            with httpx.Client(
+                transport=httpx.HTTPTransport(retries=0, trust_env=False), trust_env=False,
+                timeout=httpx.Timeout(_TIMEOUT_MS / 1000), follow_redirects=False,
+            ) as client, client.stream(
+                "POST", f"{_API_BASE}/{self._model}:generateContent", json=payload,
+                headers={"x-goog-api-key": self._api_key, "accept-encoding": "identity"},
+            ) as response:
+                body = _read_response(response)
+                if not response.is_success:
+                    issue, details = _api_error(response.status_code, body)
+                    return ProviderReply(issue=issue, usage=_usage(started), error_details=details)
+                if not isinstance(body, dict):
+                    return ProviderReply(issue=ProviderIssue.INVALID_RESPONSE, usage=_usage(started))
+                return _advisory_reply(body, started)
         except (httpx.TimeoutException, TimeoutError):
             issue = ProviderIssue.TIMEOUT
         except (httpx.RequestError, OSError):
             issue = ProviderIssue.NETWORK_FAILURE
-        except ValidationError:
-            issue = ProviderIssue.REQUEST_REJECTED
         except Exception:
-            # The optional SDK boundary must not expose raw exception messages.
+            # Never expose exception messages, which can contain request data.
             issue = ProviderIssue.PROVIDER_UNAVAILABLE
         return ProviderReply(issue=issue, usage=_usage(started))
+
+
+def _read_response(response: httpx.Response) -> dict | None:
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        return None
+    data = bytearray()
+    for chunk in response.iter_bytes(chunk_size=8192):
+        data.extend(chunk)
+        if len(data) > _MAX_RESPONSE_BYTES:
+            return None
+    try:
+        body = json.loads(data)
+    except (ValueError, UnicodeError):
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def _candidate_text(body: dict) -> tuple[str | None, ProviderIssue | None]:
+    feedback = body.get("promptFeedback")
+    if isinstance(feedback, dict) and feedback.get("blockReason"):
+        return None, ProviderIssue.INVALID_RESPONSE
+    candidates = body.get("candidates")
+    if not candidates:
+        return None, ProviderIssue.EMPTY_RESPONSE
+    if not isinstance(candidates, list) or len(candidates) != 1 or not isinstance(candidates[0], dict):
+        return None, ProviderIssue.INVALID_RESPONSE
+    candidate = candidates[0]
+    if candidate.get("finishReason") != "STOP":
+        return None, ProviderIssue.INVALID_RESPONSE
+    content = candidate.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if not parts:
+        return None, ProviderIssue.EMPTY_RESPONSE
+    if not isinstance(parts, list) or any(
+        not isinstance(part, dict) or not isinstance(part.get("text"), str)
+        or part.keys() - {"text", "thought", "thoughtSignature"}
+        or type(part.get("thought", False)) is not bool
+        for part in parts
+    ):
+        return None, ProviderIssue.INVALID_RESPONSE
+    text = "".join(part["text"] for part in parts if not part.get("thought"))
+    return (text, None) if text.strip() else (None, ProviderIssue.EMPTY_RESPONSE)
+
+
+def _advisory_reply(body: dict, started: float) -> ProviderReply:
+    usage = _usage(started, body.get("usageMetadata"))
+    text, issue = _candidate_text(body)
+    if issue is not None or text is None:
+        return ProviderReply(issue=issue or ProviderIssue.EMPTY_RESPONSE, usage=usage)
+    if len(text) > _MAX_ADVISORY_CHARS:
+        return ProviderReply(issue=ProviderIssue.INVALID_RESPONSE, usage=usage)
+    try:
+        GeminiHypothesis.model_validate_json(text, strict=True)
+    except ValidationError:
+        return ProviderReply(issue=ProviderIssue.INVALID_RESPONSE, usage=usage)
+    return ProviderReply(text=text, usage=usage)
 
 
 def _load_sdk():
@@ -174,38 +245,82 @@ def _load_sdk():
     return genai, errors, types
 
 
-def _api_issue(error) -> ProviderIssue:
-    code = error.code
-    envelope = getattr(error, "details", None)
-    if isinstance(envelope, dict):
-        envelope = envelope.get("error", envelope)
-    details = envelope.get("details") if isinstance(envelope, dict) else None
-    invalid_key = isinstance(details, list) and any(
-        isinstance(item, dict) and item.get("reason") == "API_KEY_INVALID" for item in details
+_GOOGLE_ERROR_STATUSES = frozenset({
+    "INVALID_ARGUMENT", "FAILED_PRECONDITION", "OUT_OF_RANGE", "UNAUTHENTICATED",
+    "PERMISSION_DENIED", "NOT_FOUND", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED",
+    "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "CANCELLED", "UNKNOWN",
+})
+_GOOGLE_ERROR_REASONS = frozenset({
+    "API_KEY_INVALID", "API_KEY_SERVICE_BLOCKED", "API_KEY_HTTP_REFERRER_BLOCKED",
+    "API_KEY_IP_ADDRESS_BLOCKED", "SERVICE_DISABLED", "BILLING_DISABLED",
+    "CONSUMER_INVALID", "LOCATION_POLICY_VIOLATED",
+})
+_REJECTION_FIELDS = {
+    name.replace("_", "").lower(): name
+    for name in (
+        "model", "contents", "systemInstruction", "tools", "toolConfig", "generationConfig",
+        "generationConfig.responseMimeType", "generationConfig.responseSchema",
+        "generationConfig.responseJsonSchema", "generationConfig.maxOutputTokens",
+        "generationConfig.thinkingConfig", "generationConfig.temperature",
+        "generationConfig.responseJsonSchema.properties.answer",
+        "generationConfig.responseFormat", "generationConfig.responseFormat.text",
+        "generationConfig.responseFormat.text.mimeType", "generationConfig.responseFormat.text.schema",
+        *(f"generationConfig.responseJsonSchema.properties.{name}" for name in GeminiHypothesis.model_fields),
+        *(f"generationConfig.responseFormat.text.schema.properties.{name}" for name in GeminiHypothesis.model_fields),
     )
-    if code in (401, 403) or invalid_key:
-        return ProviderIssue.AUTHENTICATION_FAILED
-    if code == 429:
-        return ProviderIssue.RATE_LIMITED
-    if code in (408, 504):
-        return ProviderIssue.TIMEOUT
-    if code in (400, 415, 422):
-        return ProviderIssue.REQUEST_REJECTED
-    return ProviderIssue.PROVIDER_UNAVAILABLE
+}
+
+
+def _api_error(code: int, envelope: dict | None) -> tuple[ProviderIssue, ProviderErrorDetails]:
+    envelope = envelope.get("error", envelope) if isinstance(envelope, dict) else None
+    details = envelope.get("details") if isinstance(envelope, dict) else None
+    blocks = [item for item in details if isinstance(item, dict)] if isinstance(details, list) else []
+    reasons = {
+        reason for item in blocks
+        if item.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo"
+        and isinstance(reason := item.get("reason"), str) and reason in _GOOGLE_ERROR_REASONS
+    }
+    if code in (401, 403) or "API_KEY_INVALID" in reasons:
+        issue, description = ProviderIssue.AUTHENTICATION_FAILED, "Google rejected the credentials or access."
+    elif code == 429:
+        issue, description = ProviderIssue.RATE_LIMITED, "Google reported a quota or rate limit."
+    elif code in (408, 504):
+        issue, description = ProviderIssue.TIMEOUT, "Google reported a request timeout."
+    elif code in (400, 415, 422):
+        issue, description = ProviderIssue.REQUEST_REJECTED, "Google rejected the request."
+    else:
+        issue, description = ProviderIssue.PROVIDER_UNAVAILABLE, "Google could not complete the request."
+
+    status = envelope.get("status") if isinstance(envelope, dict) else None
+    status = status if isinstance(status, str) and status in _GOOGLE_ERROR_STATUSES else None
+    rejected_fields = set()
+    for block in blocks:
+        if block.get("@type") != "type.googleapis.com/google.rpc.BadRequest":
+            continue
+        violations = block.get("fieldViolations")
+        for violation in violations if isinstance(violations, list) else ():
+            name = violation.get("field") if isinstance(violation, dict) else None
+            if isinstance(name, str) and (field := _REJECTION_FIELDS.get(name.replace("_", "").lower())):
+                rejected_fields.add(field)
+    if rejected_fields and issue is ProviderIssue.REQUEST_REJECTED:
+        description = "Google flagged one or more request fields as invalid."
+    elif status == "FAILED_PRECONDITION" and issue is ProviderIssue.REQUEST_REJECTED:
+        description = "Google reported an unmet precondition for this request."
+    return issue, ProviderErrorDetails(code, status, description, tuple(sorted(rejected_fields)), tuple(sorted(reasons)))
 
 
 def _usage(started: float | None, metadata=None) -> ProviderUsage:
     if started is None:
         return ProviderUsage()
 
-    def token_count(name: str) -> int | None:
-        count = getattr(metadata, name, None)
+    def token_count(rest_name: str, sdk_name: str) -> int | None:
+        count = metadata.get(rest_name) if isinstance(metadata, dict) else getattr(metadata, sdk_name, None)
         return count if type(count) is int and count >= 0 else None
 
     return ProviderUsage(
         calls=1,
         duration_seconds=perf_counter() - started,
-        prompt_tokens=token_count("prompt_token_count"),
-        candidate_tokens=token_count("candidates_token_count"),
-        total_tokens=token_count("total_token_count"),
+        prompt_tokens=token_count("promptTokenCount", "prompt_token_count"),
+        candidate_tokens=token_count("candidatesTokenCount", "candidates_token_count"),
+        total_tokens=token_count("totalTokenCount", "total_token_count"),
     )

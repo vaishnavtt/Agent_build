@@ -1,7 +1,6 @@
-"""Deterministic tests with fake providers and SDK clients. No network calls."""
+"""Deterministic tests with fake providers and intercepted REST calls."""
 
 import json
-from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
@@ -378,35 +377,19 @@ def test_unexpected_provider_exception_is_not_exposed(provider, definitions, fai
     assert "synthetic-private-key" not in repr(outcome)
 
 
-class FakeApiError(Exception):
-    def __init__(self, code, details=None):
-        self.code = code
-        self.details = details
-        super().__init__("private provider error")
-
-
 @pytest.fixture
-def sdk(monkeypatch):
-    state = SimpleNamespace(client_options=[], requests=[], response=None, error=None)
+def rest(monkeypatch):
+    state = SimpleNamespace(calls=[], status=200, body={}, headers={}, error=None)
 
-    def generate_content(**kwargs):
-        state.requests.append(kwargs)
-        if state.error:
+    def intercept(_transport, request):
+        state.calls.append(request)
+        if state.error is not None:
             raise state.error
-        return state.response
+        if isinstance(state.body, bytes):
+            return httpx.Response(state.status, content=state.body, request=request, headers=state.headers)
+        return httpx.Response(state.status, json=state.body, request=request, headers=state.headers)
 
-    @contextmanager
-    def client(**kwargs):
-        state.client_options.append(kwargs)
-        yield SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
-
-    types = SimpleNamespace(
-        HttpOptions=SimpleNamespace, HttpRetryOptions=SimpleNamespace,
-        GenerateContentConfig=SimpleNamespace, AutomaticFunctionCallingConfig=SimpleNamespace,
-    )
-    monkeypatch.setattr(gemini_diagnosis, "_load_sdk", lambda: (
-        SimpleNamespace(Client=client), SimpleNamespace(APIError=FakeApiError), types,
-    ))
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", intercept)
     return state
 
 
@@ -418,96 +401,140 @@ def request_context():
     )
 
 
-def test_sdk_request_separates_instructions_and_reports_real_metadata(
-    sdk, hypothesis, definitions, failure, requirements, context, caplog
+def response_with(text="OK", finish="STOP", usage=None):
+    return {
+        "candidates": [{"finishReason": finish, "content": {"parts": [{"text": text}]}}],
+        "usageMetadata": usage or {},
+    }
+
+
+def test_rest_wire_payload_and_live_entry_point_use_the_same_router(
+    rest, hypothesis, definitions, failure, requirements, context, caplog,
 ):
-    sdk.response = SimpleNamespace(
-        text=json.dumps(hypothesis),
-        usage_metadata=SimpleNamespace(prompt_token_count=21, candidates_token_count=0, total_token_count=37),
-    )
-    adapter = GeminiDiagnosisProvider(api_key="synthetic-key-for-client-only", model="configured-test-model")
+    rest.body = response_with(json.dumps(hypothesis), usage={
+        "promptTokenCount": 21, "candidatesTokenCount": 23, "totalTokenCount": 44,
+    })
+    adapter = GeminiDiagnosisProvider(api_key="offline-network-credential", model="gemini-3.5-flash-lite")
     outcome = DiagnosisRouter(definitions, adapter).diagnose_with_details(failure, requirements, context=context)
-    request, = sdk.requests
-    client_options, = sdk.client_options
-    config = request["config"]
-
     assert outcome.status == DiagnosisStatus.ADVISORY
-    assert request["model"] == "configured-test-model"
-    assert config.response_mime_type == "application/json"
-    assert config.response_json_schema["additionalProperties"] is False
-    assert config.response_json_schema["$defs"]["NodeReference"]["enum"] == ["affected_node"]
-    assert config.response_json_schema["$defs"]["NodeReference"].get("const") is None
-    assert "Return only the requested JSON fields" in config.system_instruction
-    assert config.tools == []
-    assert config.automatic_function_calling.disable is True
-    assert client_options["http_options"].timeout == 8000
-    assert client_options["http_options"].retry_options.attempts == 1
-    assert json.loads(request["contents"])["node_ref"] == "affected_node"
-    for private_data in (
-        "private", "synthetic-secret", "synthetic uploaded document", "synthetic-key-for-client-only"
-    ):
-        assert private_data not in request["contents"]
-        assert private_data not in caplog.text
-    assert outcome.usage.calls == 1
-    assert outcome.usage.duration_seconds >= 0
-    assert outcome.usage.prompt_tokens == 21
-    assert outcome.usage.candidate_tokens == 0
-    assert outcome.usage.total_tokens == 37
+    assert outcome.hypothesis.model_dump(mode="json") == hypothesis
+    assert outcome.diagnosis.requires_human_intervention and not outcome.diagnosis.repairable
+    assert outcome.usage == ProviderUsage(1, outcome.usage.duration_seconds, 21, 23, 44)
+    request, = rest.calls
+    assert request.method == "POST"
+    assert str(request.url) == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+    assert request.headers["x-goog-api-key"] == "offline-network-credential"
+    assert "authorization" not in request.headers
+    assert request.extensions["timeout"] == dict.fromkeys(("connect", "read", "write", "pool"), 8)
+    payload = json.loads(request.content)
+    assert set(payload) == {"contents", "systemInstruction", "generationConfig"}
+    assert set(payload["contents"][0]) == {"parts"}
+    context_payload = json.loads(payload["contents"][0]["parts"][0]["text"])
+    assert context_payload["node_ref"] == "affected_node"
+    config = payload["generationConfig"]
+    assert set(config) == {"responseFormat", "maxOutputTokens"}
+    assert config["maxOutputTokens"] == 1024
+    assert config["responseFormat"] == {"text": {
+        "mimeType": "APPLICATION_JSON",
+        "schema": gemini_diagnosis.GeminiHypothesis.model_json_schema(),
+    }}
+    for marker in ("private", "synthetic-secret", "synthetic uploaded document", "offline-network-credential"):
+        assert marker not in request.content.decode()
+        assert marker not in caplog.text
 
 
 @pytest.mark.parametrize(
-    ("api_key", "model", "issue"),
-    [("", "configured", ProviderIssue.MISSING_API_KEY), ("synthetic-key", " ", ProviderIssue.MISSING_MODEL)],
+    ("status", "expected"),
+    [(400, ProviderIssue.REQUEST_REJECTED), (401, ProviderIssue.AUTHENTICATION_FAILED),
+     (403, ProviderIssue.AUTHENTICATION_FAILED), (404, ProviderIssue.PROVIDER_UNAVAILABLE),
+     (429, ProviderIssue.RATE_LIMITED), (500, ProviderIssue.PROVIDER_UNAVAILABLE),
+     (503, ProviderIssue.PROVIDER_UNAVAILABLE), (307, ProviderIssue.PROVIDER_UNAVAILABLE)],
 )
-def test_missing_sdk_configuration_uses_no_provider_calls(sdk, request_context, api_key, model, issue):
-    reply = GeminiDiagnosisProvider(api_key=api_key, model=model).generate(request_context)
-    assert reply.issue == issue
-    assert reply.usage == ProviderUsage()
-    assert sdk.client_options == []
-
-
-def test_unavailable_sdk_uses_no_provider_calls(request_context, monkeypatch):
-    def missing_sdk():
-        raise ImportError("private dependency error")
-
-    monkeypatch.setattr(gemini_diagnosis, "_load_sdk", missing_sdk)
-    reply = GeminiDiagnosisProvider(api_key="synthetic-key", model="configured").generate(request_context)
-    assert reply.issue == ProviderIssue.SDK_UNAVAILABLE
-    assert reply.usage == ProviderUsage()
+def test_transport_rejects_http_errors_without_retry_redirect_or_fallback(rest, request_context, status, expected):
+    secret = "private-provider-credential"
+    rest.status = status
+    rest.headers = {"location": "https://unrelated.invalid/should-not-be-called"}
+    rest.body = {"error": {"status": "INVALID_ARGUMENT", "message": secret, "details": [
+        {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "SERVICE_DISABLED", "metadata": {"secret": secret}},
+        {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": secret},
+        {"@type": "type.googleapis.com/google.rpc.BadRequest", "fieldViolations": [
+            {"field": "generation_config.response_json_schema.properties.affected_field", "description": secret},
+            {"field": secret},
+        ]},
+    ]}}
+    adapter = GeminiDiagnosisProvider(api_key=secret, model="gemini-3.5-flash-lite")
+    reply = adapter.generate(request_context)
+    assert reply.issue is expected and reply.text is None
+    assert reply.usage.calls == 1 and reply.usage.total_tokens is None
+    if status >= 400:
+        assert reply.error_details.http_status == status
+    assert reply.error_details.google_status == "INVALID_ARGUMENT"
+    assert reply.error_details.reasons == ("SERVICE_DISABLED",)
+    assert reply.error_details.rejected_fields == ("generationConfig.responseJsonSchema.properties.affected_field",)
+    assert secret not in repr(reply)
+    request, = rest.calls
+    assert request.url.host == "generativelanguage.googleapis.com"
 
 
 @pytest.mark.parametrize(
-    ("error", "issue"),
-    [
-        (FakeApiError(401), ProviderIssue.AUTHENTICATION_FAILED),
-        (FakeApiError(403), ProviderIssue.AUTHENTICATION_FAILED),
-        (FakeApiError(400, {"error": {"details": [{"reason": "API_KEY_INVALID"}]}}), ProviderIssue.AUTHENTICATION_FAILED),
-        (FakeApiError(429), ProviderIssue.RATE_LIMITED),
-        (FakeApiError(503), ProviderIssue.PROVIDER_UNAVAILABLE),
-        (FakeApiError(400), ProviderIssue.REQUEST_REJECTED),
-        (httpx.ReadTimeout("private timeout"), ProviderIssue.TIMEOUT),
-        (httpx.ConnectError("private network error"), ProviderIssue.NETWORK_FAILURE),
-    ],
+    ("error", "expected"),
+    [(httpx.ReadTimeout("private"), ProviderIssue.TIMEOUT),
+     (httpx.ConnectError("private"), ProviderIssue.NETWORK_FAILURE)],
 )
-def test_sdk_errors_are_controlled_and_do_not_retry(sdk, request_context, error, issue):
-    sdk.error = error
-    reply = GeminiDiagnosisProvider(api_key="synthetic-key", model="configured").generate(request_context)
-
-    assert reply.issue == issue
-    assert reply.text is None
-    assert reply.usage.calls == 1
-    assert reply.usage.duration_seconds >= 0
-    assert reply.usage.total_tokens is None
+def test_network_errors_fail_closed_without_retry(rest, request_context, error, expected):
+    rest.error = error
+    reply = GeminiDiagnosisProvider(api_key="offline-credential", model="gemini-3.5-flash-lite").generate(request_context)
+    assert reply.issue is expected and len(rest.calls) == 1
     assert "private" not in repr(reply)
-    assert len(sdk.requests) == 1
 
 
-def test_empty_sdk_response_preserves_only_available_usage(sdk, request_context):
-    sdk.response = SimpleNamespace(text=None, usage_metadata=SimpleNamespace(total_token_count=5))
-    reply = GeminiDiagnosisProvider(api_key="synthetic-key", model="configured").generate(request_context)
+@pytest.mark.parametrize(("key", "model", "issue"), [
+    ("", "gemini-3.5-flash-lite", ProviderIssue.MISSING_API_KEY),
+    ("YOUR_API_KEY_HERE", "gemini-3.5-flash-lite", ProviderIssue.MISSING_API_KEY),
+    ("your_gemini_api_key_here", "gemini-3.5-flash-lite", ProviderIssue.MISSING_API_KEY),
+    ("key with internal whitespace", "gemini-3.5-flash-lite", ProviderIssue.MISSING_API_KEY),
+    ("offline-credential", " gemini/other ", ProviderIssue.MISSING_MODEL),
+])
+def test_invalid_provider_configuration_never_sends(rest, request_context, key, model, issue):
+    reply = GeminiDiagnosisProvider(api_key=key, model=model).generate(request_context)
+    assert reply.issue is issue and reply.usage.calls == 0 and rest.calls == []
 
-    assert reply.issue == ProviderIssue.EMPTY_RESPONSE
-    assert reply.usage.calls == 1
-    assert reply.usage.prompt_tokens is None
-    assert reply.usage.candidate_tokens is None
-    assert reply.usage.total_tokens == 5
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ({}, ProviderIssue.EMPTY_RESPONSE),
+    (response_with("  ", usage={"totalTokenCount": 5}), ProviderIssue.EMPTY_RESPONSE),
+    (response_with("OK", "MAX_TOKENS"), ProviderIssue.INVALID_RESPONSE),
+    (response_with("OK", "SAFETY"), ProviderIssue.INVALID_RESPONSE),
+    (response_with("OK", "OTHER"), ProviderIssue.INVALID_RESPONSE),
+    ({"promptFeedback": {"blockReason": "SAFETY"}}, ProviderIssue.INVALID_RESPONSE),
+    ({"candidates": [{"finishReason": "STOP", "content": {"parts": [{"functionCall": {"name": "test"}}]}}]},
+     ProviderIssue.INVALID_RESPONSE),
+    (response_with("OK"), ProviderIssue.INVALID_RESPONSE),
+    (response_with("{broken"), ProviderIssue.INVALID_RESPONSE),
+    pytest.param(b"{" + b" " * (64 * 1024) + b"}", ProviderIssue.INVALID_RESPONSE, id="oversized"),
+])
+def test_rejects_missing_incomplete_unsafe_and_oversized_responses(rest, request_context, body, expected):
+    rest.body = body
+    reply = GeminiDiagnosisProvider(api_key="offline-credential", model="gemini-3.5-flash-lite").generate(request_context)
+    assert reply.issue is expected and reply.text is None and len(rest.calls) == 1
+
+
+def test_provider_extracts_complete_plain_text_candidate():
+    assert gemini_diagnosis._candidate_text(response_with()) == ("OK", None)
+
+
+@pytest.mark.parametrize("change", [
+    {"category": "unsafe"}, {"affected_node_ref": 17}, {"evidence_refs": ["output_shape_mismatch"] * 5},
+    {"unapproved_repair": True}, {"human_investigation_recommended": "true"},
+])
+def test_provider_retains_strict_advisory_schema(rest, request_context, hypothesis, change):
+    rest.body = response_with(json.dumps({**hypothesis, **change}))
+    reply = GeminiDiagnosisProvider(api_key="offline-credential", model="gemini-3.5-flash-lite").generate(request_context)
+    assert reply.issue is ProviderIssue.INVALID_RESPONSE and len(rest.calls) == 1
+
+
+def test_provider_rejects_missing_required_nullable_field(rest, request_context, hypothesis):
+    del hypothesis["affected_field"]
+    rest.body = response_with(json.dumps(hypothesis))
+    reply = GeminiDiagnosisProvider(api_key="offline-credential", model="gemini-3.5-flash-lite").generate(request_context)
+    assert reply.issue is ProviderIssue.INVALID_RESPONSE and len(rest.calls) == 1
