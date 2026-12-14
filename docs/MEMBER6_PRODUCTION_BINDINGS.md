@@ -63,3 +63,11 @@ M1 and M5 need a scoped append/read provider for verification evidence. Its immu
 Consumers should reuse VerificationBaseline, CandidateEvidence, RegisteredCaseExecution and VerificationResult. Promotion must resolve that evidence through an authorized read and atomically compare the expected active revision. A single passing execution or a caller-supplied success flag cannot authorize promotion. No production promotion, rollback or recovery binding is enabled.
 
 The editor's saved-workflow path uses same-origin protected requests and the existing bearer verifier. Live deployment still needs an authorized sign-in/session owner, issuer and JWKS URL (or SUPABASE_URL), audience and algorithm configuration, and a same-origin session transport to the existing bearer dependency. No test credential is stored in the frontend.
+
+## Gemini advisory transport
+
+Member 6 uses the Gemini Developer API over HTTPS with `GEMINI_DIAGNOSIS_MODEL` and the existing environment-managed API key. The REST request uses only one structured-output envelope, `generationConfig.responseFormat.text`. The key is sent in the authentication header; the request contains only cleared diagnostic enums and, where independently allowed, a configuration field name. Automatic retries, redirects, tools, and function execution are disabled. The response is bounded and checked for a complete terminal candidate before strict Pydantic and router policy validation.
+
+On December 14, 2026, `gemini-3.5-flash-lite` returned a strictly validated synthetic assertion-mismatch advisory through the existing diagnosis router. The advisory recommended reviewing the original assertion, required human review, and did not grant repair authority. This verifies diagnosis with synthetic evidence. Production recovery, promotion, restore, and rollback remain unavailable until the bindings above are accepted.
+
+The legacy `AUTO_REPAIR_MAX_ATTEMPTS` setting does not control the recovery engine. The repair contract enforces a maximum of two automatic attempts, and cross-request enforcement still requires the durable attempt provider. Other members' `GEMINI_DEFAULT_MODEL` behavior is unchanged.
