@@ -47,3 +47,35 @@ def test_composition_requires_explicit_availability_and_separate_slots():
 def test_empty_bindings_report_all_production_dependencies():
     blockers = set(production_composition_blockers(RepairBindings()))
     assert {item.value for item in Dependency if item is not Dependency.RECOVERY_RUNTIME} <= blockers
+
+
+def test_unconfigured_routes_never_call_legacy_verifier_or_lifecycle(monkeypatch):
+    from app.services.repair.receipt_verification import ReceiptBackedRecoveryVerification
+    from app.services.workflow_service import WorkflowService
+
+    calls = []
+    def forbidden(*args, **kwargs):
+        calls.append(True)
+        raise AssertionError("Unconfigured production must not invoke recovery evidence or lifecycle")
+
+    monkeypatch.setattr(ReceiptBackedRecoveryVerification, "verify", forbidden)
+    monkeypatch.setattr(WorkflowService, "promote_revision", forbidden)
+    monkeypatch.setattr(WorkflowService, "restore_revision", forbidden)
+    app = create_app()
+    assert not hasattr(app.state, "repair_service")
+    assert not hasattr(app.state, "reliability_orchestrator")
+    scope = DemoTeam().scope.model_dump()
+    with TestClient(app) as client:
+        readiness = client.get("/api/v1/repair/readiness").json()
+        assert sum(value == "not_configured" for value in readiness["dependencies"].values()) == 12
+        assert readiness["diagnosis_available"] is False
+        assert readiness["recovery_available"] is False
+        for endpoint in ("diagnose", "recover"):
+            response = client.post(f"/api/v1/repair/{endpoint}", json=scope)
+            assert response.status_code == 503
+            assert response.json()["promotion"] is None
+            assert response.json()["restored_revision"] is None
+        assert client.get("/api/v1/repair/history", params=scope).status_code == 503
+    assert calls == []
+    assert not any("promot" in path.lower() or "rollback" in path.lower()
+                   or "restore" in path.lower() for path in app.openapi()["paths"])
