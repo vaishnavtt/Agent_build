@@ -16,6 +16,7 @@ must never be exposed as an HTTP operation to ordinary workflow owners.
 from __future__ import annotations
 
 import copy
+import hashlib
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -31,10 +32,14 @@ from app.schemas.workflow import (
 )
 from app.services.member4_execution_adapter import (
     AuthorizedExecution,
+    AuthorizedRevisionReader,
     ClaimState,
     ExecutionClaim,
+    ExecutionRunner,
     Member4AuthorizedExecutionAdapter,
     ReceiptIntegrityError,
+    RegisteredCaseBinding,
+    RegisteredCaseClaimProvider,
     WorkflowRevisionUnavailable,
     _input_digest,
 )
@@ -185,7 +190,12 @@ class M1AuthorizedRevisionReader:
 
 @dataclass(frozen=True)
 class M1PersistedReceipt:
-    """Receipt shape required by the M4 adapter, mapped from an M1 row."""
+    """Receipt shape required by the M4 adapter, mapped from an M1 row.
+
+    ``case_id``/``definition_digest`` are read from the M1 row only when the
+    durable columns exist (they are optional interface fields pending the
+    Member 1 migration). They are never fabricated here.
+    """
 
     execution_id: str
     owner_id: str
@@ -201,6 +211,8 @@ class M1PersistedReceipt:
     node_logs: Any
     metrics: Any
     is_trusted: bool
+    case_id: Optional[str] = None
+    definition_digest: Optional[str] = None
 
 
 class M1ExecutionReceiptStore:
@@ -372,6 +384,10 @@ class M1ExecutionReceiptStore:
             failed_node_id=record.failed_node_id,
             node_logs=record.node_logs,
             metrics=record.metrics,
+            # Present only once Member 1 lands the durable case binding
+            # columns; absent columns therefore read as unbound (fail closed).
+            case_id=getattr(record, "case_id", None),
+            definition_digest=getattr(record, "definition_digest", None),
         )
 
 
@@ -666,6 +682,22 @@ def resolve_registered_case_for_execution(
     return context
 
 
+def registered_case_idempotency_key(scope: RecoveryScope, case_id: str) -> str:
+    """Deterministic server-derived claim key for one registered case run.
+
+    Material is the original recovery scope plus the case ID — deliberately
+    *not* the definition digest or input digest, so a changed definition or
+    input under the same case/run surfaces as a durable claim CONFLICT instead
+    of silently creating a second execution. Exact replay reuses the row.
+    """
+    if not Member4AuthorizedExecutionAdapter._valid_identifier(case_id):
+        raise ReceiptIntegrityError("A valid registered case ID is required.")
+    material = "\x1f".join(
+        (scope.workflow_id, scope.workflow_revision_id, scope.execution_run_id, case_id)
+    )
+    return "m4case:" + hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
 async def execute_registered_case(
     *,
     lookup: Optional[RegisteredCaseLookup],
@@ -675,17 +707,23 @@ async def execute_registered_case(
     baseline_digest: str,
     case_id: str,
     definition_digest: str,
-) -> Any:
-    """Fail-closed case-bound execution boundary (preflight only).
+    receipts: Optional[RegisteredCaseClaimProvider] = None,
+    revisions: Optional[AuthorizedRevisionReader] = None,
+    runner: Optional[ExecutionRunner] = None,
+) -> AuthorizedExecution:
+    """Case-bound execution boundary over the single M1 ledger.
 
-    The shared execution receipt schema has no durable ``case_id`` /
-    ``definition_digest`` persistence yet (Member 1 migration required), so
-    a case-bound execution cannot yet be persisted truthfully. This entry
-    point therefore resolves and validates the registered case, then
-    refuses to claim or dispatch until that approved persistence contract
-    lands. It accepts no caller-supplied input payload or digest.
+    Resolution and validation always run first (trusted registry context only;
+    no caller-supplied payload or digest is accepted). Execution proceeds only
+    when the injected store actually implements atomic claim-time case binding;
+    otherwise this refuses to claim or dispatch.
+
+    ``receipts`` must be the same execution receipt store used for ordinary
+    execution — this function never creates a second ledger. ``revisions`` is
+    the authorized immutable-revision reader and ``runner`` the M4 engine
+    runner; production wiring composes them, no HTTP route installs them.
     """
-    resolve_registered_case_for_execution(
+    context = resolve_registered_case_for_execution(
         lookup=lookup,
         principal=principal,
         scope=scope,
@@ -694,9 +732,48 @@ async def execute_registered_case(
         case_id=case_id,
         definition_digest=definition_digest,
     )
-    raise ReceiptIntegrityError(
-        "Case-bound execution requires approved durable receipt binding "
-        "(case_id/definition_digest persistence); refusing to dispatch."
+    if receipts is None or not callable(getattr(receipts, "claim_registered_case", None)):
+        raise ReceiptIntegrityError(
+            "Case-bound execution requires approved durable receipt binding "
+            "(case_id/definition_digest persistence); refusing to dispatch."
+        )
+    if revisions is None or not callable(
+        getattr(revisions, "get_authorized_revision", None)
+    ):
+        raise ReceiptIntegrityError(
+            "Case-bound execution requires an authorized immutable revision reader; "
+            "refusing to dispatch."
+        )
+
+    binding = RegisteredCaseBinding(
+        case_id=_context_field(context, "case_id"),
+        definition_digest=_context_field(context, "definition_digest"),
+    )
+    if (context.workflow_id, context.workflow_revision_id) != (
+        scope.workflow_id,
+        scope.workflow_revision_id,
+    ):
+        raise ReceiptIntegrityError(
+            "Registered case context does not match the authorized scope."
+        )
+    payload = copy.deepcopy(dict(_context_field(context, "input_payload")))
+    # Independent recomputation: the registry payload must hash to the digest
+    # the registry and claim will both be bound to.
+    if _input_digest(payload) != _context_field(context, "input_digest"):
+        raise ReceiptIntegrityError("Registered case input digest does not match its payload.")
+
+    adapter = Member4AuthorizedExecutionAdapter(
+        revisions=revisions,
+        receipts=receipts,
+        runner=runner if runner is not None else M4EngineRunner(),
+    )
+    return await adapter.execute(
+        principal=principal,
+        workflow_id=scope.workflow_id,
+        workflow_revision_id=scope.workflow_revision_id,
+        idempotency_key=registered_case_idempotency_key(scope, binding.case_id),
+        inputs=payload,
+        registered_case=binding,
     )
 
 

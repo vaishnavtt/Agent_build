@@ -1,0 +1,844 @@
+"""Registered-case execution boundary — CONTRACT / INTERFACE tests.
+
+Every provider, reply and receipt double in this module is a fixture stand-in
+for the Member 1 authoritative ledger extension (nullable ``case_id`` /
+``definition_digest`` columns plus atomic claim-time binding). These tests
+prove the Member 4 boundary behaviour only. They are **not** production
+acceptance: no authoritative persistence provider exists yet, so
+``execute_registered_case`` still refuses to dispatch without one.
+"""
+
+import asyncio
+import copy
+from dataclasses import dataclass, replace
+from types import SimpleNamespace
+
+import pytest
+
+from app.schemas.testing import TestCaseSchema as Member5TestCase
+from app.schemas.testing import TypedOutputAssertion
+from app.services.member4_execution_adapter import (
+    CaseBindingError,
+    ClaimState,
+    ExecutionClaim,
+    IdempotencyConflict,
+    Member4AuthorizedExecutionAdapter,
+    ReceiptIntegrityError,
+    RegisteredCaseBinding,
+    RegisteredCaseReceiptReader,
+    WorkflowRevisionUnavailable,
+    _input_digest,
+)
+from app.services.member4_execution_bindings import (
+    execute_registered_case,
+    registered_case_idempotency_key,
+)
+from app.services.repair.receipt_verification import (
+    ImmutableTestDefinition,
+    TerminalReceiptAssertions,
+)
+from app.services.repair.recovery_contracts import BaselineTest, RecoveryScope
+from app.services.testing.definition_digest import compute_test_definition_digest
+
+WORKFLOW_ID = "workflow-1"
+REVISION_ID = "revision-1"
+ORIGINAL_RUN = "original-run"
+CASE_ID = "case-1"
+BASELINE_ID = "bl-0123456789abcdef"
+BASELINE_DIGEST = "a" * 64
+PAYLOAD = {"in1": "മലയാളം-🚀"}
+EXPECTED = "മലയാളം-🚀"
+
+NODES = [
+    {"id": "in1", "type": "Input", "name": "Input", "position": {"x": 0, "y": 0}, "config": {"required": True}},
+    {"id": "out1", "type": "Output", "name": "Output", "position": {"x": 1, "y": 0}, "config": {}},
+]
+EDGES = [{"id": "e1", "source": "in1", "target": "out1"}]
+
+SCOPE = RecoveryScope(
+    workflow_id=WORKFLOW_ID, workflow_revision_id=REVISION_ID, execution_run_id=ORIGINAL_RUN
+)
+
+
+@dataclass(frozen=True)
+class Principal:
+    principal_id: str = "owner"
+    is_authenticated: bool = True
+
+
+OWNER = Principal("owner")
+
+
+def make_definition(case_id: str = CASE_ID) -> ImmutableTestDefinition:
+    case = Member5TestCase(
+        test_case_id=case_id,
+        name=case_id,
+        description="Registered-case boundary definition",
+        category="normal",
+        sample_input=copy.deepcopy(PAYLOAD),
+        expected_behavior="Preserve the approved output",
+        criterion_id=f"criterion-{case_id}",
+        generation_source="structured_requirement",
+        typed_assertions=[
+            TypedOutputAssertion(
+                assertion_type="exact_value", target_field="result", expected_value=EXPECTED
+            )
+        ],
+    )
+    reference = BaselineTest(test_id=case_id, definition_revision_id=f"definition-{case_id}")
+    return ImmutableTestDefinition(reference, compute_test_definition_digest(case), case)
+
+
+DEFINITION = make_definition()
+DEFINITION_DIGEST = DEFINITION.digest
+
+
+@dataclass(frozen=True)
+class Revision:
+    id: str
+    workflow_id: str
+    snapshot: dict
+
+
+class RevisionReader:
+    """CONTRACT DOUBLE: authorized immutable revision reader."""
+
+    def __init__(self, owner_id: str = "owner", workflow_id: str = WORKFLOW_ID, revision_id: str = REVISION_ID):
+        self.owner_id = owner_id
+        self.revision = Revision(
+            id=revision_id,
+            workflow_id=workflow_id,
+            snapshot={
+                "id": workflow_id,
+                "name": "Registered case workflow",
+                "revision_id": revision_id,
+                "nodes": copy.deepcopy(NODES),
+                "edges": copy.deepcopy(EDGES),
+            },
+        )
+        self.calls = 0
+
+    def get_authorized_revision(self, principal, workflow_id, revision_id):
+        self.calls += 1
+        if principal.is_authenticated is not True:
+            raise PermissionError("A verified host principal is required.")
+        if principal.principal_id != self.owner_id:
+            raise PermissionError("Workflow access denied.")
+        if (workflow_id, revision_id) != (self.revision.workflow_id, self.revision.id):
+            return None
+        return self.revision
+
+
+class Runner:
+    """CONTRACT DOUBLE: M4 engine runner; counts dispatches."""
+
+    def __init__(self, status: str = "SUCCESS", result: dict | None = None):
+        self.status = status
+        self.result = {"result": EXPECTED} if result is None else result
+        self.dispatch_count = 0
+        self.calls: list[tuple] = []
+
+    async def execute(self, workflow, inputs, execution_id, workflow_revision_id):
+        self.dispatch_count += 1
+        self.calls.append((copy.deepcopy(inputs), execution_id, workflow_revision_id))
+        return SimpleNamespace(
+            execution_id=execution_id,
+            workflow_id=workflow.get("id"),
+            workflow_revision_id=workflow_revision_id,
+            status=self.status,
+            result=copy.deepcopy(self.result),
+            error_message=None,
+            error_code=None,
+            failed_node_id=None,
+            node_logs=[{"node_id": "in1", "status": "SUCCESS"}],
+            metrics={"total_duration_ms": 12.0},
+        )
+
+
+class RegisteredCaseStore:
+    """CONTRACT DOUBLE: atomic claim-time binding over one ledger.
+
+    This is deliberately not a persistence implementation. ``claim_overrides``
+    and ``receipt_overrides`` let a test simulate a provider that returns
+    inconsistent claims or receipts, which the M4 boundary must reject.
+    """
+
+    def __init__(self) -> None:
+        self.claims: dict[str, ExecutionClaim] = {}
+        self.receipts: dict[str, SimpleNamespace] = {}
+        self.persisted_reports: list = []
+        self.reads = 0
+        self.claim_overrides: dict = {}
+        self.receipt_overrides: dict = {}
+        self.untrusted = False
+        self.deny_principals: set[str] = set()
+        self._sequence = 0
+
+    # -- provider surface -------------------------------------------------
+    def claim(self, **kwargs):
+        raise AssertionError("ordinary claim used for a registered-case execution")
+
+    def claim_registered_case(
+        self,
+        *,
+        owner_id,
+        workflow_id,
+        workflow_revision_id,
+        idempotency_key,
+        input_digest,
+        case_id,
+        definition_digest,
+    ):
+        requested = (
+            owner_id,
+            workflow_id,
+            workflow_revision_id,
+            idempotency_key,
+            input_digest,
+            case_id,
+            definition_digest,
+        )
+        existing = self.claims.get(idempotency_key)
+        if existing is not None:
+            bound = (
+                existing.owner_id,
+                existing.workflow_id,
+                existing.workflow_revision_id,
+                existing.idempotency_key,
+                existing.input_digest,
+                existing.case_id,
+                existing.definition_digest,
+            )
+            if bound != requested:
+                return replace(existing, state=ClaimState.CONFLICT)
+            state = (
+                ClaimState.COMPLETED
+                if existing.state is ClaimState.COMPLETED
+                else ClaimState.IN_PROGRESS
+            )
+            return replace(existing, state=state)
+
+        self._sequence += 1
+        claim = ExecutionClaim(
+            state=ClaimState.CLAIMED,
+            execution_id=f"run-{self._sequence}",
+            owner_id=owner_id,
+            workflow_id=workflow_id,
+            workflow_revision_id=workflow_revision_id,
+            idempotency_key=idempotency_key,
+            input_digest=input_digest,
+            case_id=case_id,
+            definition_digest=definition_digest,
+        )
+        self.claims[idempotency_key] = claim
+        return replace(claim, **self.claim_overrides)
+
+    def seed_claim(self, claim: ExecutionClaim) -> None:
+        self.claims[claim.idempotency_key] = claim
+
+    def persist_terminal(self, claim, report):
+        self.persisted_reports.append(report)
+        self.claims[claim.idempotency_key] = replace(claim, state=ClaimState.COMPLETED)
+        evidence = {
+            "execution_id": claim.execution_id,
+            "owner_id": claim.owner_id,
+            "workflow_id": claim.workflow_id,
+            "workflow_revision_id": claim.workflow_revision_id,
+            "idempotency_key": claim.idempotency_key,
+            "input_digest": claim.input_digest,
+            "status": report.status,
+            "output_result": report.result,
+            "error_message": report.error_message,
+            "error_code": report.error_code,
+            "failed_node_id": report.failed_node_id,
+            "node_logs": report.node_logs,
+            "metrics": report.metrics,
+            "is_trusted": not self.untrusted,
+            "case_id": claim.case_id,
+            "definition_digest": claim.definition_digest,
+        }
+        evidence.update(self.receipt_overrides)
+        self.receipts[claim.execution_id] = SimpleNamespace(**evidence)
+
+    def get_authorized_receipt(self, principal, execution_id):
+        self.reads += 1
+        if principal.is_authenticated is not True:
+            raise PermissionError("A verified host principal is required.")
+        receipt = self.receipts.get(execution_id)
+        if receipt is None:
+            return None
+        if principal.principal_id in self.deny_principals or principal.principal_id != receipt.owner_id:
+            raise PermissionError("Execution receipt access denied.")
+        return receipt
+
+
+class PlainStore:
+    """CONTRACT DOUBLE: ordinary-only store (no atomic case binding)."""
+
+    def __init__(self, claim_case_id: str | None = None, claim_definition: str | None = None):
+        self._claim_case_id = claim_case_id
+        self._claim_definition = claim_definition
+        self.receipts: dict[str, SimpleNamespace] = {}
+        self.claim_count = 0
+
+    def claim(self, *, owner_id, workflow_id, workflow_revision_id, idempotency_key, input_digest):
+        self.claim_count += 1
+        return ExecutionClaim(
+            state=ClaimState.CLAIMED,
+            execution_id="run-plain",
+            owner_id=owner_id,
+            workflow_id=workflow_id,
+            workflow_revision_id=workflow_revision_id,
+            idempotency_key=idempotency_key,
+            input_digest=input_digest,
+            case_id=self._claim_case_id,
+            definition_digest=self._claim_definition,
+        )
+
+    def persist_terminal(self, claim, report):
+        self.receipts[claim.execution_id] = SimpleNamespace(
+            execution_id=claim.execution_id,
+            owner_id=claim.owner_id,
+            workflow_id=claim.workflow_id,
+            workflow_revision_id=claim.workflow_revision_id,
+            idempotency_key=claim.idempotency_key,
+            input_digest=claim.input_digest,
+            status=report.status,
+            output_result=report.result,
+            error_message=report.error_message,
+            error_code=report.error_code,
+            failed_node_id=report.failed_node_id,
+            node_logs=report.node_logs,
+            metrics=report.metrics,
+            is_trusted=True,
+        )
+
+    def get_authorized_receipt(self, principal, execution_id):
+        return self.receipts.get(execution_id)
+
+
+class StubLookup:
+    """CONTRACT DOUBLE for Member 5's registered-case lookup."""
+
+    def __init__(self, context):
+        self._context = context
+        self.calls = 0
+
+    def resolve_registered_case(self, principal, scope, *, baseline_id, baseline_digest, case_id, definition_digest):
+        self.calls += 1
+        return self._context
+
+
+def make_context(**overrides):
+    fields = {
+        "case_id": CASE_ID,
+        "workflow_id": WORKFLOW_ID,
+        "workflow_revision_id": REVISION_ID,
+        "baseline_id": BASELINE_ID,
+        "baseline_digest": BASELINE_DIGEST,
+        "definition_digest": DEFINITION_DIGEST,
+        "input_digest": _input_digest(PAYLOAD),
+        "input_payload": copy.deepcopy(PAYLOAD),
+        "typed_assertions": tuple(DEFINITION.case.typed_assertions),
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def run_case(
+    *,
+    store=None,
+    revisions=None,
+    runner=None,
+    principal=OWNER,
+    scope=SCOPE,
+    context=None,
+    case_id=CASE_ID,
+    definition_digest=DEFINITION_DIGEST,
+    lookup=None,
+):
+    return asyncio.run(
+        execute_registered_case(
+            lookup=lookup or StubLookup(make_context() if context is None else context),
+            principal=principal,
+            scope=scope,
+            baseline_id=BASELINE_ID,
+            baseline_digest=BASELINE_DIGEST,
+            case_id=case_id,
+            definition_digest=definition_digest,
+            receipts=store,
+            revisions=revisions,
+            runner=runner or Runner(),
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# A. Provider boundary / valid claim
+# ---------------------------------------------------------------------------
+
+
+def test_contract_valid_registered_case_claim_executes_once():
+    store, runner, revisions = RegisteredCaseStore(), Runner(), RevisionReader()
+    result = run_case(store=store, revisions=revisions, runner=runner)
+
+    assert result.status == "SUCCESS"
+    assert result.case_id == CASE_ID
+    assert result.definition_digest == DEFINITION_DIGEST
+    assert result.receipt.is_trusted is True
+    assert result.receipt.case_id == CASE_ID
+    assert result.receipt.definition_digest == DEFINITION_DIGEST
+    assert runner.dispatch_count == 1
+    assert runner.calls[0][2] == REVISION_ID
+    # The claim (not the caller) is the binding source of truth.
+    key = registered_case_idempotency_key(SCOPE, CASE_ID)
+    assert store.claims[key].case_id == CASE_ID
+    assert store.claims[key].definition_digest == DEFINITION_DIGEST
+
+
+def test_contract_store_without_atomic_case_binding_fails_closed():
+    store, runner = PlainStore(), Runner()
+    with pytest.raises(ReceiptIntegrityError, match="durable receipt binding"):
+        run_case(store=store, revisions=RevisionReader(), runner=runner)
+    assert runner.dispatch_count == 0
+    assert store.claim_count == 0
+
+
+def test_contract_adapter_rejects_store_without_case_binding():
+    store, runner = PlainStore(), Runner()
+    adapter = Member4AuthorizedExecutionAdapter(
+        revisions=RevisionReader(), receipts=store, runner=runner
+    )
+    with pytest.raises(CaseBindingError, match="cannot bind a registered case"):
+        asyncio.run(
+            adapter.execute(
+                principal=OWNER,
+                workflow_id=WORKFLOW_ID,
+                workflow_revision_id=REVISION_ID,
+                idempotency_key=registered_case_idempotency_key(SCOPE, CASE_ID),
+                inputs=copy.deepcopy(PAYLOAD),
+                registered_case=RegisteredCaseBinding(CASE_ID, DEFINITION_DIGEST),
+            )
+        )
+    assert runner.dispatch_count == 0
+    assert store.claim_count == 0
+
+
+# ---------------------------------------------------------------------------
+# B. Required / forbidden binding fields
+# ---------------------------------------------------------------------------
+
+
+def test_contract_missing_case_id_rejected_before_claim():
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(CaseBindingError):
+        run_case(
+            store=store,
+            revisions=RevisionReader(),
+            runner=runner,
+            context=make_context(case_id=""),
+            case_id="",
+        )
+    assert store.claims == {}
+    assert runner.dispatch_count == 0
+
+
+def test_contract_missing_definition_digest_rejected_before_claim():
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(CaseBindingError):
+        run_case(
+            store=store,
+            revisions=RevisionReader(),
+            runner=runner,
+            context=make_context(definition_digest=""),
+            definition_digest="",
+        )
+    with pytest.raises(ReceiptIntegrityError, match="incomplete"):
+        run_case(
+            store=store,
+            revisions=RevisionReader(),
+            runner=runner,
+            context=make_context(definition_digest=None),
+            definition_digest=None,
+        )
+    assert store.claims == {}
+    assert runner.dispatch_count == 0
+
+
+def test_contract_partial_binding_on_claim_rejected():
+    store, runner = RegisteredCaseStore(), Runner()
+    store.claim_overrides = {"definition_digest": None}
+    with pytest.raises(CaseBindingError, match="different registered case"):
+        run_case(store=store, revisions=RevisionReader(), runner=runner)
+    assert runner.dispatch_count == 0
+
+
+def test_contract_ordinary_execution_with_case_fields_rejected():
+    store = PlainStore(claim_case_id=CASE_ID, claim_definition=DEFINITION_DIGEST)
+    runner = Runner()
+    adapter = Member4AuthorizedExecutionAdapter(
+        revisions=RevisionReader(), receipts=store, runner=runner
+    )
+    with pytest.raises(CaseBindingError, match="ordinary execution claim"):
+        asyncio.run(
+            adapter.execute(
+                principal=OWNER,
+                workflow_id=WORKFLOW_ID,
+                workflow_revision_id=REVISION_ID,
+                idempotency_key="ordinary-key",
+                inputs=copy.deepcopy(PAYLOAD),
+            )
+        )
+    assert runner.dispatch_count == 0
+
+
+# ---------------------------------------------------------------------------
+# Replay and conflicts
+# ---------------------------------------------------------------------------
+
+
+def test_contract_exact_replay_returns_existing_without_redispatched():
+    store, runner, revisions = RegisteredCaseStore(), Runner(), RevisionReader()
+    first = run_case(store=store, revisions=revisions, runner=runner)
+    second = run_case(store=store, revisions=revisions, runner=runner)
+
+    assert second.execution_id == first.execution_id
+    assert second.status == "SUCCESS"
+    assert second.case_id == CASE_ID
+    assert second.receipt.definition_digest == DEFINITION_DIGEST
+    assert runner.dispatch_count == 1  # replay never redispatches
+
+
+def test_contract_idempotency_key_is_deterministic_and_case_scoped():
+    key = registered_case_idempotency_key(SCOPE, CASE_ID)
+    assert key == registered_case_idempotency_key(SCOPE, CASE_ID)
+    assert key.startswith("m4case:")
+    assert len(key) <= 100
+    assert key != registered_case_idempotency_key(SCOPE, "case-2")
+    assert key != registered_case_idempotency_key(
+        SCOPE.model_copy(update={"execution_run_id": "other-run"}), CASE_ID
+    )
+    with pytest.raises(ReceiptIntegrityError):
+        registered_case_idempotency_key(SCOPE, "")
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("case_id", "case-other"),
+        ("definition_digest", "c" * 64),
+        ("input_digest", _input_digest({"in1": "other"})),
+        ("workflow_id", "workflow-other"),
+        ("workflow_revision_id", "revision-other"),
+    ],
+)
+def test_contract_conflicting_binding_rejected(field, value):
+    store, runner = RegisteredCaseStore(), Runner()
+    key = registered_case_idempotency_key(SCOPE, CASE_ID)
+    store.seed_claim(
+        ExecutionClaim(
+            state=ClaimState.CLAIMED,
+            execution_id="run-existing",
+            owner_id=OWNER.principal_id,
+            workflow_id=WORKFLOW_ID,
+            workflow_revision_id=REVISION_ID,
+            idempotency_key=key,
+            input_digest=_input_digest(PAYLOAD),
+            case_id=CASE_ID,
+            definition_digest=DEFINITION_DIGEST,
+        )
+    )
+    store.claims[key] = replace(store.claims[key], **{field: value})
+    with pytest.raises(IdempotencyConflict):
+        run_case(store=store, revisions=RevisionReader(), runner=runner)
+    assert runner.dispatch_count == 0
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("workflow_id", "workflow-other"), ("workflow_revision_id", "revision-other")],
+)
+def test_contract_claim_with_wrong_workflow_identity_rejected(field, value):
+    store, runner = RegisteredCaseStore(), Runner()
+    store.claim_overrides = {field: value}
+    with pytest.raises(ReceiptIntegrityError, match="different request data"):
+        run_case(store=store, revisions=RevisionReader(), runner=runner)
+    assert runner.dispatch_count == 0
+
+
+# ---------------------------------------------------------------------------
+# C. Independent input integrity
+# ---------------------------------------------------------------------------
+
+
+def test_contract_independent_digest_mismatch_rejected_before_claim():
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(ReceiptIntegrityError, match="does not match its payload"):
+        run_case(
+            store=store,
+            revisions=RevisionReader(),
+            runner=runner,
+            context=make_context(input_digest=_input_digest({"in1": "other"})),
+        )
+    assert store.claims == {}
+    assert runner.dispatch_count == 0
+
+
+def test_contract_context_identity_mismatch_rejected_before_claim():
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(ReceiptIntegrityError, match="does not match the authorized scope"):
+        run_case(
+            store=store,
+            revisions=RevisionReader(),
+            runner=runner,
+            context=make_context(workflow_revision_id="revision-other"),
+        )
+    assert store.claims == {}
+    assert runner.dispatch_count == 0
+
+
+# ---------------------------------------------------------------------------
+# D. Receipt validation
+# ---------------------------------------------------------------------------
+
+
+def test_contract_untrusted_terminal_receipt_rejected():
+    store, runner = RegisteredCaseStore(), Runner()
+    store.untrusted = True
+    with pytest.raises(ReceiptIntegrityError, match="not trusted terminal evidence"):
+        run_case(store=store, revisions=RevisionReader(), runner=runner)
+    assert runner.dispatch_count == 1  # dispatched, but the receipt can never be accepted
+
+
+def test_contract_wrong_execution_receipt_rejected():
+    store, runner = RegisteredCaseStore(), Runner()
+    store.receipt_overrides = {"execution_id": "other-run"}
+    with pytest.raises(ReceiptIntegrityError, match="invalid identity or scope"):
+        run_case(store=store, revisions=RevisionReader(), runner=runner)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"case_id": "case-other"},
+        {"definition_digest": "c" * 64},
+        {"definition_digest": None},
+    ],
+)
+def test_contract_wrong_case_binding_on_receipt_rejected(overrides):
+    store, runner = RegisteredCaseStore(), Runner()
+    store.receipt_overrides = overrides
+    with pytest.raises(CaseBindingError):
+        run_case(store=store, revisions=RevisionReader(), runner=runner)
+
+
+def test_contract_authorized_readback_after_restart_preserves_binding():
+    store, runner = RegisteredCaseStore(), Runner()
+    first = run_case(store=store, revisions=RevisionReader(), runner=runner)
+    reads_before = store.reads
+
+    # "Restart": a brand-new adapter/reader over the same durable store.
+    receipt = Member4AuthorizedExecutionAdapter.read_registered_case_receipt(
+        store,
+        principal=OWNER,
+        execution_id=first.execution_id,
+        case_id=CASE_ID,
+        definition_digest=DEFINITION_DIGEST,
+    )
+    assert receipt.execution_id == first.execution_id
+    assert receipt.status == "SUCCESS"
+    assert receipt.output_result == {"result": EXPECTED}
+    assert receipt.case_id == CASE_ID
+    assert receipt.definition_digest == DEFINITION_DIGEST
+    assert store.reads > reads_before
+    assert runner.dispatch_count == 1
+
+    reader = RegisteredCaseReceiptReader(
+        store, case_id=CASE_ID, definition_digest=DEFINITION_DIGEST
+    )
+    assert reader.get_authorized_receipt(OWNER, first.execution_id).case_id == CASE_ID
+
+    with pytest.raises(CaseBindingError):
+        Member4AuthorizedExecutionAdapter.read_registered_case_receipt(
+            store,
+            principal=OWNER,
+            execution_id=first.execution_id,
+            case_id="case-2",
+            definition_digest=DEFINITION_DIGEST,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Cross-user / wrong scope
+# ---------------------------------------------------------------------------
+
+
+def test_contract_cross_user_and_wrong_scope_denied():
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(PermissionError):
+        run_case(
+            store=store,
+            revisions=RevisionReader(),
+            runner=runner,
+            principal=Principal("intruder"),
+        )
+    assert store.claims == {}
+    assert runner.dispatch_count == 0
+
+    first = run_case(store=store, revisions=RevisionReader(), runner=runner)
+    with pytest.raises(PermissionError):
+        Member4AuthorizedExecutionAdapter.read_registered_case_receipt(
+            store,
+            principal=Principal("intruder"),
+            execution_id=first.execution_id,
+            case_id=CASE_ID,
+            definition_digest=DEFINITION_DIGEST,
+        )
+
+    # Authorized revision reader resolves a different immutable revision.
+    with pytest.raises(WorkflowRevisionUnavailable):
+        run_case(
+            store=RegisteredCaseStore(),
+            revisions=RevisionReader(workflow_id="workflow-other"),
+            runner=Runner(),
+        )
+
+
+def test_contract_unauthenticated_principal_denied_before_claim():
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(PermissionError):
+        run_case(
+            store=store,
+            revisions=RevisionReader(),
+            runner=runner,
+            principal=Principal("owner", is_authenticated=False),
+        )
+    assert runner.dispatch_count == 0
+
+
+# ---------------------------------------------------------------------------
+# E. M5 receipt-bound assertions
+# ---------------------------------------------------------------------------
+
+
+def test_contract_m5_assertion_uses_exact_bound_receipt():
+    store, runner = RegisteredCaseStore(), Runner()
+    result = run_case(store=store, revisions=RevisionReader(), runner=runner)
+    run_scope = SCOPE.model_copy(update={"execution_run_id": result.execution_id})
+
+    assertions = TerminalReceiptAssertions(
+        RegisteredCaseReceiptReader(
+            store, case_id=CASE_ID, definition_digest=DEFINITION_DIGEST
+        ),
+        evidence_source="member4_engine",
+    )
+    evidence = assertions.evaluate(OWNER, run_scope, DEFINITION)
+    assert evidence is not None
+    assert evidence.passed is True
+    assert evidence.execution_status == "SUCCESS"
+    assert evidence.definition_digest == DEFINITION_DIGEST
+    assert evidence.scope.execution_run_id == result.execution_id
+    assert runner.dispatch_count == 1
+
+    # A reader bound to another definition cannot evaluate the same receipt.
+    mismatched = TerminalReceiptAssertions(
+        RegisteredCaseReceiptReader(store, case_id=CASE_ID, definition_digest="c" * 64),
+        evidence_source="member4_engine",
+    )
+    assert mismatched.evaluate(OWNER, run_scope, DEFINITION) is None
+
+
+# ---------------------------------------------------------------------------
+# F. M6 rejection of unbound / partial case evidence
+# ---------------------------------------------------------------------------
+
+
+def _receipt(**overrides):
+    fields = {
+        "execution_id": "run-1",
+        "owner_id": "owner",
+        "workflow_id": WORKFLOW_ID,
+        "workflow_revision_id": REVISION_ID,
+        "idempotency_key": registered_case_idempotency_key(SCOPE, CASE_ID),
+        "input_digest": _input_digest(PAYLOAD),
+        "status": "SUCCESS",
+        "output_result": {"result": EXPECTED},
+        "error_message": None,
+        "error_code": None,
+        "failed_node_id": None,
+        "node_logs": [{"node_id": "in1", "status": "SUCCESS"}],
+        "metrics": {"total_duration_ms": 12.0},
+        "is_trusted": True,
+        "case_id": CASE_ID,
+        "definition_digest": DEFINITION_DIGEST,
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+class ReceiptOnlyStore:
+    """CONTRACT DOUBLE: returns one pre-built receipt for any read."""
+
+    def __init__(self, receipt):
+        self._receipt = receipt
+
+    def get_authorized_receipt(self, principal, execution_id):
+        return self._receipt
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"definition_digest": None},  # partial
+        {"case_id": None},  # partial
+        {"case_id": "x" * 129},  # malformed identifier
+        {"definition_digest": "not-a-digest"},  # malformed digest
+    ],
+)
+def test_contract_m6_receipt_gate_rejects_unbound_case_evidence(overrides):
+    store = ReceiptOnlyStore(_receipt(**overrides))
+    with pytest.raises((CaseBindingError, ReceiptIntegrityError)):
+        Member4AuthorizedExecutionAdapter.read_terminal_receipt(
+            store, principal=OWNER, execution_id="run-1"
+        )
+
+
+def test_contract_m6_registered_candidate_reader_rejects_unbound_receipt():
+    from app.services.repair.registered_candidate_reader import RegisteredCandidateReader
+
+    reader = RegisteredCandidateReader(
+        workflows=None, receipts=ReceiptOnlyStore(_receipt(definition_digest=None))
+    )
+    assert reader(OWNER, SCOPE, "candidate-revision") is None
+
+    bound_but_wrong = RegisteredCandidateReader(
+        workflows=None, receipts=ReceiptOnlyStore(_receipt(case_id="case-other"))
+    )
+    # Shape is valid, but the flow is not a candidate run, so M6 still refuses.
+    assert bound_but_wrong(OWNER, SCOPE, "candidate-revision") is None
+
+
+# ---------------------------------------------------------------------------
+# Ordinary execution compatibility
+# ---------------------------------------------------------------------------
+
+
+def test_contract_ordinary_execution_unaffected():
+    store, runner = PlainStore(), Runner()
+    adapter = Member4AuthorizedExecutionAdapter(
+        revisions=RevisionReader(), receipts=store, runner=runner
+    )
+    result = asyncio.run(
+        adapter.execute(
+            principal=OWNER,
+            workflow_id=WORKFLOW_ID,
+            workflow_revision_id=REVISION_ID,
+            idempotency_key="ordinary-key",
+            inputs=copy.deepcopy(PAYLOAD),
+        )
+    )
+    assert result.status == "SUCCESS"
+    assert result.case_id is None
+    assert result.definition_digest is None
+    assert result.receipt.is_trusted is True
+    assert runner.dispatch_count == 1
