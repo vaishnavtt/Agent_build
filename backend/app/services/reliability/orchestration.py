@@ -76,7 +76,7 @@ class ReliabilityOrchestrator:
                       baseline_digest: str, case_id: str, definition_digest: str,
                       execution_id: str) -> tuple[tuple[str, bool], ...] | None:
         """Evaluate one registered definition only against an authorized terminal receipt."""
-        if self._assertions is None:
+        if self._assertions is None or execution_id != scope.execution_run_id:
             return None
         baseline = self._source.get_baseline(principal, scope)
         if (getattr(principal, "is_authenticated", False) is not True or baseline is None

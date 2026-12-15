@@ -463,7 +463,10 @@ def test_isolated_candidate_consumer_checks_registration_and_terminal_result(set
 
 
 def test_wrong_receipt_is_rejected_before_persistence(setup):
+    from unittest.mock import Mock
     calls = []
+    evaluator = Mock(wraps=setup.assertions._evaluator.evaluate)
+    setup.assertions._evaluator.evaluate = evaluator
     class Store:
         def persist(self, *args):
             calls.append(args)
@@ -475,6 +478,7 @@ def test_wrong_receipt_is_rejected_before_persistence(setup):
         baseline_digest=baseline_digest, case_id=definition.case.test_case_id,
         definition_digest=definition.digest, execution_id="another-run") is None
     assert calls == []
+    assert evaluator.call_count == 0
 
 
 @pytest.mark.parametrize("defect", [None, "principal_id", "workflow_id", "workflow_revision_id",
@@ -540,15 +544,20 @@ def test_export_registered_scenarios_for_frontend(setup, client, monkeypatch):
         Path(output).write_bytes(response.content)
 
 
-@pytest.mark.parametrize("defect", ["missing_case", "missing_definition", "wrong_case", "wrong_definition"])
+@pytest.mark.parametrize("defect", ["ordinary_unbound", "historical_unbound", "missing_case", "missing_definition", "wrong_case", "wrong_definition"])
 def test_registered_orchestration_rejects_unbound_or_wrong_receipt_before_store(setup, defect):
+    from unittest.mock import Mock
+    evaluator = Mock(wraps=setup.assertions._evaluator.evaluate)
+    setup.assertions._evaluator.evaluate = evaluator
     calls = []
     class Store:
         def persist(self, *args):
             calls.append(args)
             return True
     receipt = setup.readers.receipts["original-run"]
-    changes = {"missing_case": {"case_id": None}, "missing_definition": {"definition_digest": None},
+    changes = {"ordinary_unbound": {"case_id": None, "definition_digest": None},
+               "historical_unbound": {"case_id": None, "definition_digest": None},
+               "missing_case": {"case_id": None}, "missing_definition": {"definition_digest": None},
                "wrong_case": {"case_id": "other"}, "wrong_definition": {"definition_digest": "0" * 64}}
     setup.readers.receipts["original-run"] = replace(receipt, **changes[defect])
     baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
@@ -557,8 +566,37 @@ def test_registered_orchestration_rejects_unbound_or_wrong_receipt_before_store(
         baseline_digest=baseline_digest, case_id=setup.failed.case.test_case_id,
         definition_digest=setup.failed.digest, execution_id="original-run") is None
     assert calls == []
+    assert evaluator.call_count == 0
 
 
 def test_verification_withholds_missing_case_run_provider(setup):
     verifier = ReceiptBackedRecoveryVerification(setup.principal, setup.readers, setup.assertions)
     assert verifier.verify(setup.candidate, setup.baseline) is None
+
+
+@pytest.mark.parametrize("bad", [None, "", "A" * 64, "a" * 63, "a" * 65, "g" * 64, "a" * 64 + "\n"])
+@pytest.mark.parametrize("field", ["baseline_digest", "definition_digest", "input_digest"])
+def test_registered_lookup_rejects_noncanonical_caller_digests(setup, field, bad):
+    baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
+    kwargs = dict(baseline_id=baseline_id, baseline_digest=baseline_digest,
+                  case_id=setup.failed.case.test_case_id, definition_digest=setup.failed.digest,
+                  input_digest=_input_digest(setup.failed.case.sample_input))
+    kwargs[field] = bad
+    assert RegisteredTestCaseLookup(setup.readers).get_registered_case(setup.principal, setup.scope, **kwargs) is None
+
+
+@pytest.mark.parametrize("bad", [None, "", "A" * 64, "a" * 63, "a" * 65, "g" * 64, "a" * 64 + "\n"])
+@pytest.mark.parametrize("field", ["baseline", "definition"])
+def test_registered_lookup_rejects_noncanonical_provider_digests(setup, field, bad):
+    baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
+    supplied_definition = setup.failed.digest
+    if field == "baseline":
+        baseline_digest = bad
+        setup.readers.baseline = replace(setup.readers.baseline, requirements_reference=(baseline_id, bad))
+    else:
+        supplied_definition = bad
+        altered = replace(setup.failed, digest=bad)
+        setup.readers.baseline = replace(setup.readers.baseline, definitions=(altered, setup.regression))
+    assert RegisteredTestCaseLookup(setup.readers).resolve_registered_case(setup.principal, setup.scope,
+        baseline_id=baseline_id, baseline_digest=baseline_digest, case_id=setup.failed.case.test_case_id,
+        definition_digest=supplied_definition) is None
