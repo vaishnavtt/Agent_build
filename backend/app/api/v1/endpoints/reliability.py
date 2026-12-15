@@ -12,6 +12,7 @@ from app.database.session import get_db
 from app.schemas.reliability import ReliabilityRevisionRequest, RegisteredReliabilityScenarioResponse
 from pydantic import ValidationError
 from app.services.workflow_service import WorkflowService
+from app.services.member4_execution_adapter import _input_digest, ExecutionIntegrationError
 
 router = APIRouter()
 
@@ -50,7 +51,8 @@ def generate_scenarios(workflow_id: str, request: ReliabilityRevisionRequest, ht
             if (not isinstance(item.case_id, str) or not item.case_id.strip()
                     or item.case_id in seen or item.status != "NOT_RUN"
                     or item.category not in categories
-                    or (item.baseline_id, item.baseline_digest) != baseline):
+                    or (item.baseline_id, item.baseline_digest) != baseline
+                    or item.input_digest != _input_digest(item.input_payload)):
                 _unavailable()
             seen.add(item.case_id)
             categories[item.category].append({
@@ -65,7 +67,7 @@ def generate_scenarios(workflow_id: str, request: ReliabilityRevisionRequest, ht
             "baseline_digest": baseline[1], "validation_evidence": None,
             "total_scenarios": len(scenarios), "scenarios_by_category": categories,
         })
-    except (AttributeError, TypeError, ValueError, ValidationError):
+    except (AttributeError, TypeError, ValueError, ValidationError, ExecutionIntegrationError):
         _unavailable()
 
 

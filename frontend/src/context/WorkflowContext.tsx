@@ -831,12 +831,13 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (scenarios.kind === 'registered_scenarios') {
         const groups = scenarios.scenarios_by_category;
         const validText = (v: unknown) => typeof v === 'string' && v.trim().length > 0 && v === v.trim();
-        if (!Number.isInteger(scenarios.total_scenarios) || !validText(scenarios.baseline_id) || !validText(scenarios.baseline_digest) ||
+        const validDigest = (v: unknown) => typeof v === 'string' && v.length === 64 && /^[0-9a-f]{64}$/.test(v);
+        if (!Number.isInteger(scenarios.total_scenarios) || !validText(scenarios.baseline_id) || !validDigest(scenarios.baseline_digest) ||
             scenarios.validation_evidence !== null || !groups || typeof groups !== 'object' ||
             Object.keys(groups).sort().join(',') !== 'edge,normal,robustness' ||
             !Object.values(groups).every((group: any) => Array.isArray(group) && group.every((item: any) =>
               item && validText(item.scenario_id) && item.case_id === item.scenario_id &&
-              validText(item.definition_digest) && validText(item.input_digest) &&
+              validDigest(item.definition_digest) && validDigest(item.input_digest) &&
               item.status === 'NOT_RUN' && item.sample_input && typeof item.sample_input === 'object' &&
               !Array.isArray(item.sample_input) && Array.isArray(item.typed_assertions)))) {
           throw new Error('Registered scenario evidence is malformed or unavailable.');

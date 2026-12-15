@@ -74,8 +74,8 @@ class RegisteredReliabilityScenario(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     scenario_id: str = Field(min_length=1)
     case_id: str = Field(min_length=1)
-    definition_digest: str = Field(min_length=1)
-    input_digest: str = Field(min_length=1)
+    definition_digest: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    input_digest: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
     sample_input: Dict[str, Any]
     typed_assertions: List[TypedOutputAssertion]
     status: Literal["NOT_RUN"]
@@ -87,7 +87,7 @@ class RegisteredReliabilityScenarioResponse(BaseModel):
     workflow_id: str = Field(min_length=1)
     workflow_revision_id: str = Field(min_length=1)
     baseline_id: str = Field(min_length=1)
-    baseline_digest: str = Field(min_length=1)
+    baseline_digest: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
     validation_evidence: None
     total_scenarios: int = Field(ge=1)
     scenarios_by_category: Dict[ReliabilityCategory, List[RegisteredReliabilityScenario]]

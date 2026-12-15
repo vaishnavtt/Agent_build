@@ -655,11 +655,8 @@ def test_m6_multi_input_verification_with_real_receipts(db_env):
     finally:
         session.close()
 
-    assert evidence is not None
-    result = evidence.result
-    assert result.candidate_revision_id == candidate_id
-    assert result.failed_test_reruns[0].status == VerificationStatus.FAILED
-    assert result.regression_test_reruns[0].status == VerificationStatus.PASSED
+    # Ordinary durable receipts do not contain registered case bindings.
+    assert evidence is None
     # Reader-only entry point agrees on the same durable receipts.
     assert Member4AuthorizedExecutionAdapter.read_terminal_receipt(
         store, principal=alice, execution_id=cand_a.execution_id

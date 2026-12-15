@@ -101,6 +101,19 @@ class TerminalReceiptAssertions:
         except _EVIDENCE_ERRORS:
             return None
 
+    def evaluate_registered(
+        self, principal: HostPrincipal, scope: RecoveryScope, definition: ImmutableTestDefinition,
+    ) -> TerminalAssertionEvidence | None:
+        """Evaluate only if the authorized receipt itself binds this registered case."""
+        try:
+            receipt = self._read(principal, scope)
+            if (getattr(receipt, "case_id", None) != definition.case.test_case_id
+                    or getattr(receipt, "definition_digest", None) != definition.digest):
+                return None
+            return self._evaluate(scope, definition, receipt)
+        except _EVIDENCE_ERRORS:
+            return None
+
     def _evaluate(
         self,
         scope: RecoveryScope,
@@ -283,6 +296,8 @@ class ReceiptBackedRecoveryVerification:
 
         case_runs = None
         original_graph_digest = fingerprint(read_graph(record.original))
+        if self._case_runs is None:
+            return None
         if self._case_runs is not None:
             case_runs = self._case_runs.get_case_runs(self._principal, scope, record)
             if case_runs is None or set(case_runs) != expected:
@@ -323,6 +338,12 @@ class ReceiptBackedRecoveryVerification:
                 if actual != expected_status:
                     return None
                 case_run_ids[definition.reference.test_id] = verified_run.run_id
+            if any(
+                getattr(receipt, "case_id", None) != definition.case.test_case_id
+                or getattr(receipt, "definition_digest", None) != definition.digest
+                for receipt in (original_evidence, rerun_evidence)
+            ):
+                return None
             original = self._assertions._evaluate(original_scope, definition, original_evidence)
             rerun = self._assertions._evaluate(rerun_scope, definition, rerun_evidence)
             if original is None or rerun is None or original.passed != (definition.reference in regression):

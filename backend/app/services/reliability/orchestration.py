@@ -91,7 +91,7 @@ class ReliabilityOrchestrator:
             baseline_digest=baseline_digest, case_id=case_id, definition_digest=definition_digest)
         if definition is None or context is None:
             return None
-        evidence = self._assertions.evaluate(principal, scope, definition)
+        evidence = self._assertions.evaluate_registered(principal, scope, definition)
         if evidence is None or evidence.definition_digest != context.definition_digest:
             return None
         if evidence.execution_id != scope.execution_run_id or execution_id != evidence.execution_id:

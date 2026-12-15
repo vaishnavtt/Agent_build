@@ -554,16 +554,19 @@ it('consumes the actual authorized backend route serialization without inventing
 }, 60000);
 
 
-it.each(['status', 'identity', 'validation', 'baseline', 'count', 'groups'])(
+it.each(['status', 'identity', 'validation', 'baseline', 'count', 'groups', 'definition_digest', 'input_digest', 'baseline_digest'])(
   'rejects malformed registered scenario response: %s', async (defect) => {
-    const item = {scenario_id: 'case-a', case_id: 'case-a', definition_digest: 'def', input_digest: 'input', sample_input: {}, typed_assertions: [], status: 'NOT_RUN'};
-    const data: any = {kind: 'registered_scenarios', workflow_id: 'workflow-a', workflow_revision_id: 'revision-a', baseline_id: 'baseline', baseline_digest: 'digest', validation_evidence: null, total_scenarios: 1, scenarios_by_category: {normal: [item], robustness: [], edge: []}};
+    const item = {scenario_id: 'case-a', case_id: 'case-a', definition_digest: 'a'.repeat(64), input_digest: 'b'.repeat(64), sample_input: {}, typed_assertions: [], status: 'NOT_RUN'};
+    const data: any = {kind: 'registered_scenarios', workflow_id: 'workflow-a', workflow_revision_id: 'revision-a', baseline_id: 'baseline', baseline_digest: 'c'.repeat(64), validation_evidence: null, total_scenarios: 1, scenarios_by_category: {normal: [item], robustness: [], edge: []}};
     if (defect === 'status') item.status = 'PASSED';
     if (defect === 'identity') item.case_id = 'other';
     if (defect === 'validation') data.validation_evidence = {passed: true};
     if (defect === 'baseline') data.baseline_id = '';
     if (defect === 'count') data.total_scenarios = '1';
     if (defect === 'groups') delete data.scenarios_by_category.edge;
+    if (defect === 'definition_digest') item.definition_digest = 'G'.repeat(64);
+    if (defect === 'input_digest') item.input_digest = '0'.repeat(63);
+    if (defect === 'baseline_digest') data.baseline_digest = '0'.repeat(64) + '\n';
     installMember5Fetch({});
     const fallback = globalThis.fetch;
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
