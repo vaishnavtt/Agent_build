@@ -556,7 +556,7 @@ it('consumes the actual authorized backend route serialization without inventing
 
 it.each(['status', 'identity', 'validation', 'baseline', 'count', 'groups', 'definition_digest', 'input_digest', 'baseline_digest'])(
   'rejects malformed registered scenario response: %s', async (defect) => {
-    const item = {scenario_id: 'case-a', case_id: 'case-a', definition_digest: 'a'.repeat(64), input_digest: 'b'.repeat(64), sample_input: {}, typed_assertions: [], status: 'NOT_RUN'};
+    const item = {scenario_id: 'case-a', case_id: 'case-a', definition_revision_id: 'def-a', definition_digest: 'a'.repeat(64), input_digest: 'b'.repeat(64), sample_input: {}, typed_assertions: [], status: 'NOT_RUN'};
     const data: any = {kind: 'registered_scenarios', workflow_id: 'workflow-a', workflow_revision_id: 'revision-a', baseline_id: 'baseline', baseline_digest: 'c'.repeat(64), validation_evidence: null, total_scenarios: 1, scenarios_by_category: {normal: [item], robustness: [], edge: []}};
     if (defect === 'status') item.status = 'PASSED';
     if (defect === 'identity') item.case_id = 'other';
@@ -577,3 +577,22 @@ it.each(['status', 'identity', 'validation', 'baseline', 'count', 'groups', 'def
     expect(state().score).toBeNull();
   },
 );
+
+
+it('keeps authoritative empty registered definitions unverified and does not run', async () => {
+  installMember5Fetch({});
+  const fallback = globalThis.fetch;
+  const empty = {kind: 'registered_scenarios', workflow_id: 'workflow-a', workflow_revision_id: 'revision-a',
+    baseline_id: 'baseline', baseline_digest: 'a'.repeat(64), validation_evidence: null, total_scenarios: 0,
+    scenarios_by_category: {normal: [], robustness: [], edge: []}};
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+    String(input).includes('/reliability/scenarios') ? Promise.resolve(jsonResponse(empty)) : fallback(input, init)));
+  renderHarness(true);
+  fireEvent.click(screen.getByText('probe-generate'));
+  await waitFor(() => expect(state().lifecycle).toBe('NOT_RUN'));
+  expect(state().score).toBeNull();
+  expect(screen.getByRole('button', {name: 'Run Generated Scenarios'})).toBeDisabled();
+  expect(screen.getByText(/No registered scenarios are available/)).toBeInTheDocument();
+  fireEvent.click(screen.getByText('probe-run'));
+  expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/reliability/run'))).toBe(false);
+});
