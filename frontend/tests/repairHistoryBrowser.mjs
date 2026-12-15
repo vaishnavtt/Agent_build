@@ -1,21 +1,17 @@
 /** Standalone browser test. The loopback server supplies synthetic history records. */
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { createServer } from 'vite';
 
-const fixture = spawn(process.env.MEMBER6_PYTHON || path.resolve('../backend/.venv/Scripts/python.exe'),
-  ['-B', '-m', 'tests.repair_history_browser_fixture'], { cwd: '../backend', windowsHide: true,
-    env: { ...process.env, DATABASE_URL: 'sqlite:///:memory:' }, stdio: ['ignore', 'pipe', 'inherit'] });
-const fixturePort = await new Promise((resolve, reject) => {
-  fixture.once('error', reject);
-  fixture.once('exit', code => reject(Error('Fixture exited: ' + code)));
-  fixture.stdout.once('data', data => resolve(Number(data.toString().trim())));
-});
-assert(Number.isInteger(fixturePort) && fixturePort > 0);
+const upstream = new AbortController();
+let fixture, fixturePort, server, profile, chrome, ws, browserSocket, closeBrowser;
+let testError;
 let reads = 0;
 const recovered = [];
 const diagnosed = [];
@@ -50,11 +46,16 @@ const plugin = {
       }
       if (url.pathname !== '/api/v1/repair/history') return next();
       reads++;
-      const reply = await fetch('http://127.0.0.1:' + fixturePort + url.pathname + url.search,
-        { headers: { cookie: req.headers.cookie ?? '' } });
-      res.statusCode = reply.status;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(await reply.text());
+      try {
+        const reply = await fetch('http://127.0.0.1:' + fixturePort + url.pathname + url.search,
+          { headers: { cookie: req.headers.cookie ?? '' }, signal: upstream.signal });
+        res.statusCode = reply.status;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(await reply.text());
+      } catch (error) {
+        if (!upstream.signal.aborted) return next(error);
+        res.destroy();
+      }
     });
   },
   resolveId(id) { if (id === 'virtual:history-test') return id; },
@@ -72,8 +73,6 @@ const plugin = {
   },
 };
 
-const server = await createServer({ plugins: [plugin], server: { host: '127.0.0.1', port: 0 } });
-let chrome, ws;
 async function until(read, label) {
   for (let i=0; i<150; i++) {
     try { const value=await read(); if(value) return value; } catch { /* starting */ }
@@ -81,25 +80,98 @@ async function until(read, label) {
   }
   throw Error('Timed out waiting for ' + label);
 }
+function within(promise, label, ms = 5000) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('Timed out waiting for ' + label)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+async function stopChild(child, label, tree = false) {
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, 'exit');
+  if (tree && process.platform === 'win32') {
+    try {
+      await promisify(execFile)(path.join(process.env.SystemRoot || 'C:/Windows', 'System32', 'taskkill.exe'),
+        ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 8000 });
+    } catch (error) {
+      // Chrome can exit while taskkill is enumerating its process tree.
+      await within(exited, label + ' exit after taskkill', 20000).catch(() => { throw error; });
+    }
+  } else {
+    child.kill(tree ? 'SIGKILL' : 'SIGTERM');
+  }
+  await within(exited, label + ' exit', 20000);
+}
+
 try {
+  fixture = spawn(process.env.MEMBER6_PYTHON || path.resolve('../backend/.venv/Scripts/python.exe'),
+    ['-B', '-m', 'tests.repair_history_browser_fixture'], { cwd: '../backend', windowsHide: true,
+      env: { ...process.env, DATABASE_URL: 'sqlite:///:memory:' }, stdio: ['ignore', 'pipe', 'inherit'] });
+  fixturePort = await within(new Promise((resolve, reject) => {
+    fixture.once('error', reject);
+    fixture.once('exit', code => reject(Error('Fixture exited: ' + code)));
+    fixture.stdout.once('data', data => resolve(Number(data.toString().trim())));
+  }), 'Python fixture startup', 45000);
+  assert(Number.isInteger(fixturePort) && fixturePort > 0);
+  server = await createServer({ plugins: [plugin], server: { host: '127.0.0.1', port: 0 } });
   await server.listen();
-  const profile = await mkdtemp(path.join(tmpdir(), 'repair-history-'));
+
+  profile = await mkdtemp(path.join(tmpdir(), 'repair-history-'));
   chrome = spawn(process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
     ['--headless=new','--disable-gpu','--disable-background-networking','--no-first-run','--remote-debugging-port=0',
       '--user-data-dir='+profile,'about:blank'], { stdio:'ignore', windowsHide:true });
+  await within(once(chrome, 'spawn'), 'Chrome startup');
   const port = await until(async () => (await readFile(path.join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0], 'Chrome');
-  const [tab] = await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
+  const getDebugInfo = async (endpoint) =>
+    (await fetch('http://127.0.0.1:' + port + endpoint, {
+      headers: { connection: 'close' }, signal: AbortSignal.timeout(10000),
+    })).json();
+  const [tab] = await getDebugInfo('/json/list');
+  const debuggerInfo = await getDebugInfo('/json/version');
   ws = new WebSocket(tab.webSocketDebuggerUrl);
-  await new Promise(resolve => ws.addEventListener('open', resolve, {once:true}));
-  let sequence=0;
+  await within(once(ws, 'open'), 'page DevTools connection', 10000);
+
+  let sequence = 0;
   const replies = new Map();
+  const pageClosed = once(ws, 'close');
+  ws.addEventListener('close', () => {
+    for (const reply of replies.values()) reply.reject(Error('DevTools connection closed'));
+    replies.clear();
+  });
   ws.addEventListener('message', event => {
-    const msg=JSON.parse(event.data);
-    if (replies.has(msg.id)) { replies.get(msg.id)(msg.result); replies.delete(msg.id); }
+    const msg = JSON.parse(event.data);
+    const reply = replies.get(msg.id);
+    if (reply) {
+      if (msg.error) reply.reject(Error(msg.error.message));
+      else reply.resolve(msg.result);
+    }
   });
-  const send=(method,params={})=>new Promise(resolve=>{
-    const id=++sequence; replies.set(id,resolve); ws.send(JSON.stringify({id,method,params}));
-  });
+  const send = (method, params) => {
+    const id = ++sequence;
+    return within(new Promise((resolve, reject) => {
+      replies.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ id, method, params }));
+    }), method, 20000).finally(() => replies.delete(id));
+  };
+  closeBrowser = async () => {
+    if (ws.readyState === WebSocket.OPEN) ws.close();
+    if (chrome.exitCode !== null || chrome.signalCode !== null) {
+      await within(pageClosed, 'page DevTools closure', 10000);
+      return;
+    }
+
+    const exited = once(chrome, 'exit');
+    browserSocket = new WebSocket(debuggerInfo.webSocketDebuggerUrl);
+    await within(once(browserSocket, 'open'), 'browser DevTools connection', 10000);
+    const browserClosed = once(browserSocket, 'close');
+    // Browser.close ends every target owned by this disposable browser profile.
+    browserSocket.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
+    await within(Promise.all([pageClosed, browserClosed, exited]), 'Chrome and DevTools shutdown', 20000);
+  };
   const evaluate=async expression=>(await send('Runtime.evaluate',{expression,returnByValue:true})).result.value;
   const visible=async label=>(await evaluate('document.body.innerText')).includes(label);
   await send('Page.navigate',{url:'http://127.0.0.1:'+server.httpServer.address().port+'/fixture'});
@@ -139,7 +211,37 @@ try {
   assert.equal(recovered.length,1);
   await evaluate("window.selectRun('first')");
   await until(()=>visible('Promotion confirmed'),'correctly scoped original history after switching back');
-  console.log('Chrome fixture passed: scoped diagnosis, recovery, history, stale responses, missing identity, and confirmed outcomes.');
+} catch (error) {
+  testError = error;
 } finally {
-  ws?.close(); chrome?.kill(); fixture.kill(); await server.close();
+  upstream.abort();
+  const tasks = [
+    (async () => {
+      try {
+        await closeBrowser?.();
+      } catch {
+        // On Windows the Chrome launcher can outlive its DevTools endpoint.
+        // Escalate only the still-running process tree created by this fixture.
+        await stopChild(chrome, 'Chrome', true);
+      } finally {
+        for (const socket of [ws, browserSocket]) {
+          if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
+        }
+        await stopChild(chrome, 'Chrome', true);
+      }
+      if (profile) {
+        const resolvedProfile = path.resolve(profile);
+        assert.equal(path.dirname(resolvedProfile), path.resolve(tmpdir()));
+        assert(path.basename(resolvedProfile).startsWith('repair-history-'));
+        await rm(resolvedProfile, { recursive: true, force: true, maxRetries: 5 });
+      }
+    })(),
+    stopChild(fixture, 'Python fixture'),
+    within(server?.close(), 'Vite shutdown'),
+  ];
+  const failures = (await Promise.allSettled(tasks))
+    .filter(result => result.status === 'rejected').map(result => result.reason);
+  if (failures.length) throw new AggregateError(failures, 'Browser fixture cleanup failed', { cause: testError });
 }
+if (testError) throw testError;
+console.log('Chrome fixture passed all Repair Panel assertions and clean shutdown.');
