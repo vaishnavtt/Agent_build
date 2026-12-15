@@ -282,18 +282,18 @@ export const WorkflowValidationPage: React.FC = () => {
         <div className="p-5 rounded-3xl bg-white border border-[#EAE8E5] shadow-card space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-xs text-[#777777] font-semibold">Check 4</span>
-            <div className="w-6 h-6 rounded-full bg-emerald-100 text-emerald-800 flex items-center justify-center">
-              <CheckCircle2 className="w-4 h-4" />
+            <div className="w-6 h-6 rounded-full bg-amber-100 text-amber-800 flex items-center justify-center">
+              <HelpCircle className="w-4 h-4" />
             </div>
           </div>
           <div className="text-sm font-extrabold text-[#111111]">
             Do the tests pass?
           </div>
-          <div className="flex items-center gap-1.5 text-xs text-emerald-700 font-bold">
-            <span>Yes • {testCases.length} scenarios passed</span>
+          <div className="flex items-center gap-1.5 text-xs text-[#777777] font-bold">
+            <span>{hasCompleteExecutionEvidence ? `${reliabilityLab!.passedScenarios} passed, ${reliabilityLab!.failedScenarios} failed` : 'Execution evidence unavailable'}</span>
           </div>
           <p className="text-[11px] text-[#777777] leading-relaxed">
-            Simulated scenarios run successfully before live activation.
+            {hasCompleteExecutionEvidence ? 'Results are based on execution evidence.' : 'Scenario definitions alone do not establish test results.'}
           </p>
         </div>
       </div>
@@ -576,6 +576,7 @@ export const WorkflowValidationPage: React.FC = () => {
           <div><strong>{reliabilityLab?.notRunScenarios ?? 0}</strong><br />NOT_RUN</div>
           <div><strong>{reliabilityLab?.score ?? 'WITHHELD'}</strong><br />Functional reliability</div>
         </div>
+        {reliabilityLab?.generatedScenarioIds?.length ? <p className="text-xs text-[#777777]">Scenario IDs: {reliabilityLab.generatedScenarioIds.join(', ')}</p> : null}
         <p className="text-xs text-[#777777]">{reliabilityLab?.lifecycle ?? 'NOT_RUN'}{reliabilityLab?.scoreWithheldReason ? ` — ${reliabilityLab.scoreWithheldReason}` : ''}</p>
         {regressionState && <p className="text-xs text-[#777777]">{regressionState.status === 'unavailable' ? 'Regression unavailable:' : 'Regression evidence:'} {regressionState.message}</p>}
       </section>
