@@ -1,4 +1,4 @@
-from typing import List, Optional
+﻿from typing import List, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
@@ -28,8 +28,11 @@ from app.schemas.workflow import (
     WorkflowValidateRequest,
     WorkflowValidateResponse,
 )
+from app.services.requirement_baseline_service import BaselineAuthorizationError
 from app.services.workflow_service import (
     IdempotencyConflictError,
+    RevisionConflictError,
+    RevisionEligibilityError,
     WorkflowService,
 )
 
@@ -73,7 +76,14 @@ def create_workflow(
     principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_WRITE)),
 ) -> WorkflowRead:
     service = WorkflowService(db)
-    return service.create_workflow(workflow_in, creator_id=principal.principal_id)
+    try:
+        return service.create_workflow(
+            workflow_in, creator_id=principal.principal_id, principal=principal
+        )
+    except RevisionEligibilityError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    except BaselineAuthorizationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
 
 
 @router.get(
@@ -107,9 +117,20 @@ def update_workflow(
 ) -> WorkflowRead:
     service = WorkflowService(db)
     service.authorize_workflow(workflow_id, principal)
-    workflow = service.update_workflow(
-        workflow_id, workflow_in, modifier_id=principal.principal_id
-    )
+    try:
+        workflow = service.update_workflow(
+            workflow_id,
+            workflow_in,
+            modifier_id=principal.principal_id,
+            principal=principal,
+            expected_active_revision_id=workflow_in.expected_active_revision_id,
+        )
+    except RevisionConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    except RevisionEligibilityError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    except BaselineAuthorizationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
     if not workflow:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

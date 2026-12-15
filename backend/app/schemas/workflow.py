@@ -1,9 +1,10 @@
-from datetime import datetime
+﻿from datetime import datetime
 from enum import Enum
 from typing import List, Dict, Any, Optional, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.models.workflow import normalize_workflow_snapshot
+from app.schemas.canonical_workflow import RequirementsBaselineReference
 
 NodeType = Literal[
     "Input",
@@ -60,7 +61,9 @@ class WorkflowBase(BaseModel):
 
 
 class WorkflowCreate(WorkflowBase):
-    pass
+    """Canonical create payload; optionally carries a typed authoritative baseline reference."""
+
+    requirements_baseline: Optional[RequirementsBaselineReference] = None
 
 
 class WorkflowUpdate(BaseModel):
@@ -71,6 +74,8 @@ class WorkflowUpdate(BaseModel):
     nodes: Optional[List[Dict[str, Any]]] = None
     edges: Optional[List[Dict[str, Any]]] = None
     tags: Optional[List[str]] = None
+    # Optional strict concurrency guard for the expected active revision.
+    expected_active_revision_id: Optional[str] = None
 
 
 class WorkflowRead(WorkflowBase):
@@ -129,7 +134,7 @@ class WorkflowCandidateRevisionCreate(BaseModel):
     snapshot: Dict[str, Any]
     source_revision_id: str = Field(min_length=1)
     expected_graph_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    requirements_baseline: Optional[Dict[str, Any]] = None
+    requirements_baseline: Optional[RequirementsBaselineReference] = None
     change_summary: Optional[str] = "Candidate revision registered"
     version: Optional[str] = None
 
