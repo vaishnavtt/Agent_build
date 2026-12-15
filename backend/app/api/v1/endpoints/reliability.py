@@ -35,37 +35,30 @@ def generate_scenarios(workflow_id: str, request: ReliabilityRevisionRequest, ht
                        db: Session = Depends(get_db),
                        principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_READ))):
     revision = _authorize_exact_revision(workflow_id, request, db, principal)
-    service = getattr(http_request.app.state, "reliability_orchestrator", None)
+    service = getattr(http_request.app.state, "revision_scenario_service", None)
     if service is None:
         _unavailable()
-    from app.services.repair.recovery_contracts import RecoveryScope
-    scenarios = service.scenarios(principal, RecoveryScope(workflow_id=workflow_id,
-        workflow_revision_id=revision.id, execution_run_id="reliability-scenarios"))
-    if not scenarios:
+    registered = service.scenarios(principal, workflow_id=workflow_id, workflow_revision_id=revision.id)
+    if registered is None:
         _unavailable()
     categories = {"normal": [], "robustness": [], "edge": []}
-    seen = set()
     try:
-        baseline = (scenarios[0].baseline_id, scenarios[0].baseline_digest)
-        for item in scenarios:
-            if (not isinstance(item.case_id, str) or not item.case_id.strip()
-                    or item.case_id in seen or item.status != "NOT_RUN"
-                    or item.category not in categories
-                    or (item.baseline_id, item.baseline_digest) != baseline
-                    or item.input_digest != _input_digest(item.input_payload)):
+        for definition in registered.definitions:
+            case = definition.case
+            if case.category not in categories:
                 _unavailable()
-            seen.add(item.case_id)
-            categories[item.category].append({
-                "scenario_id": item.case_id, "case_id": item.case_id,
-                "definition_digest": item.definition_digest, "input_digest": item.input_digest,
-                "sample_input": item.input_payload,
-                "typed_assertions": [a.model_dump() for a in item.typed_assertions], "status": item.status,
+            categories[case.category].append({
+                "scenario_id": case.test_case_id, "case_id": case.test_case_id,
+                "definition_revision_id": definition.reference.definition_revision_id,
+                "definition_digest": definition.digest, "input_digest": _input_digest(case.sample_input),
+                "sample_input": case.sample_input,
+                "typed_assertions": [a.model_dump() for a in case.typed_assertions], "status": "NOT_RUN",
             })
         return RegisteredReliabilityScenarioResponse.model_validate({
             "kind": "registered_scenarios", "workflow_id": workflow_id,
-            "workflow_revision_id": revision.id, "baseline_id": baseline[0],
-            "baseline_digest": baseline[1], "validation_evidence": None,
-            "total_scenarios": len(scenarios), "scenarios_by_category": categories,
+            "workflow_revision_id": revision.id, "baseline_id": registered.baseline_id,
+            "baseline_digest": registered.baseline_digest, "validation_evidence": None,
+            "total_scenarios": len(registered.definitions), "scenarios_by_category": categories,
         })
     except (AttributeError, TypeError, ValueError, ValidationError, ExecutionIntegrationError):
         _unavailable()
