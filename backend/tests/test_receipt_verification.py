@@ -16,6 +16,7 @@ from app.services.repair.receipt_verification import (
     ImmutableTestDefinition,
     ReceiptBackedRecoveryVerification,
     RegisteredVerificationBaseline,
+    RegisteredCaseExecution,
     TerminalReceiptAssertions,
 )
 from app.services.repair.recovery_contracts import BaselineTest, RecoveryScope, VerificationBaseline
@@ -23,6 +24,7 @@ from app.services.repair.service import WorkflowSnapshot
 from app.services.repair.structural import StructuralCandidateIdentity
 from app.services.testing.definition_digest import compute_test_definition_digest
 from app.services.testing.registered_case_registry import RegisteredTestCaseLookup
+from app.services.reliability.orchestration import ReliabilityOrchestrator, AssertionPersistenceAcknowledgment
 
 from tests.test_official_plan_assembly import ECHO
 
@@ -42,6 +44,8 @@ class ControlledReceipt:
     failed_node_id: str | None = None
     node_logs: tuple = ()
     is_trusted: bool = True
+    case_id: str | None = None
+    definition_digest: str | None = None
 
     @property
     def metrics(self) -> dict:
@@ -107,16 +111,32 @@ def setup():
     )
     digest = _input_digest(failed.case.sample_input)
     receipts = (
-        ControlledReceipt("original-run", "original", digest, {"text": "wrong", "format": "plain"}),
-        ControlledReceipt("candidate-run", "candidate", digest, {"text": "echo", "format": "plain"}),
+        ControlledReceipt("original-run", "original", digest, {"text": "wrong", "format": "plain"},
+                          case_id=failed.case.test_case_id, definition_digest=failed.digest),
+        ControlledReceipt("candidate-run", "candidate", digest, {"text": "echo", "format": "plain"},
+                          case_id=failed.case.test_case_id, definition_digest=failed.digest),
     )
     readers = ControlledReaders(registered, record, receipts)
     principal = SimpleNamespace(principal_id="owner", is_authenticated=True)
     assertions = TerminalReceiptAssertions(readers, evidence_source="injected_fixture")
-    verifier = ReceiptBackedRecoveryVerification(principal, readers, assertions)
+    # Two cases require independently associated, case-bound original and rerun receipts.
+    original_second = replace(receipts[0], execution_id="original-regression",
+        case_id=regression.case.test_case_id, definition_digest=regression.digest)
+    candidate_second = replace(receipts[1], execution_id="candidate-regression",
+        case_id=regression.case.test_case_id, definition_digest=regression.digest)
+    readers.receipts.update({r.execution_id: r for r in (original_second, candidate_second)})
+    second_scope = scope.model_copy(update={"execution_run_id": original_second.execution_id})
+    second_run = replace(record, original_scope=second_scope,
+        execution=CandidateExecution(run_id=candidate_second.execution_id, status="passed"))
+    cases = {definition.reference: RegisteredCaseExecution(
+        scope, definition.reference, definition.digest, registered.requirements_reference,
+        fingerprint(read_graph(original)), case_run)
+        for definition, case_run in ((failed, record), (regression, second_run))}
+    verifier = ReceiptBackedRecoveryVerification(principal, readers, assertions,
+        case_runs=SimpleNamespace(get_case_runs=lambda *_: cases))
     return SimpleNamespace(
         baseline=baseline, scope=scope, readers=readers, candidate=candidate, verifier=verifier,
-        principal=principal, assertions=assertions, failed=failed, regression=regression,
+        principal=principal, assertions=assertions, failed=failed, regression=regression, cases=cases,
     )
 
 
@@ -189,13 +209,45 @@ def test_registered_case_resolver_returns_authoritative_input_without_client_dig
     ) is None
 
 
+def test_orchestrator_projects_authoritative_not_run_scenarios_and_evaluates_receipts(setup):
+    service = ReliabilityOrchestrator(setup.readers, assertions=setup.assertions)
+    scenarios = service.scenarios(setup.principal, setup.scope)
+    assert scenarios is not None and len(scenarios) == 2
+    assert all(scenario.status == "NOT_RUN" for scenario in scenarios)
+    definition = setup.failed
+    baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
+    assert service.evaluate_case(setup.principal, setup.scope, baseline_id=baseline_id,
+        baseline_digest=baseline_digest, case_id=definition.case.test_case_id,
+        definition_digest=definition.digest, execution_id="original-run") == (("assertion-1", False),)
+    assert service.scenarios(SimpleNamespace(principal_id="other", is_authenticated=True), setup.scope) is None
+
+
+def test_durable_orchestration_requires_explicit_store_acknowledgement(setup):
+    class Store:
+        def __init__(self, accepted): self.accepted = accepted
+        def persist(self, principal, context, execution_id, outcomes):
+            if self.accepted is not True: return self.accepted
+            return AssertionPersistenceAcknowledgment(principal.principal_id, context.workflow_id,
+                context.workflow_revision_id, context.baseline_id, context.baseline_digest,
+                context.case_id, context.definition_digest, context.input_digest, execution_id, outcomes, True)
+    definition = setup.failed
+    baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
+    kwargs = dict(baseline_id=baseline_id, baseline_digest=baseline_digest,
+                  case_id=definition.case.test_case_id, definition_digest=definition.digest,
+                  execution_id="original-run")
+    assert ReliabilityOrchestrator(setup.readers, assertions=setup.assertions).durable_evaluate_case(setup.principal, setup.scope, **kwargs) is None
+    assert ReliabilityOrchestrator(setup.readers, assertions=setup.assertions, store=Store(False)).durable_evaluate_case(setup.principal, setup.scope, **kwargs) is None
+    assert ReliabilityOrchestrator(setup.readers, assertions=setup.assertions, store=Store(True)).durable_evaluate_case(setup.principal, setup.scope, **kwargs) == (("assertion-1", False),)
+
+
 @pytest.mark.parametrize(("output", "group"), [
     ({"text": "incorrect", "format": "plain"}, "failed_test_reruns"),
     ({"text": "echo", "format": "different"}, "regression_test_reruns"),
 ])
 def test_actual_candidate_output_can_fail_either_group(setup, output, group):
-    receipt = setup.readers.receipts["candidate-run"]
-    setup.readers.receipts["candidate-run"] = replace(receipt, output_result=output)
+    run_id = "candidate-run" if group == "failed_test_reruns" else "candidate-regression"
+    receipt = setup.readers.receipts[run_id]
+    setup.readers.receipts[run_id] = replace(receipt, output_result=output)
     result = setup.verifier.verify(setup.candidate, setup.baseline).result
     assert result.status is VerificationStatus.FAILED
     assert getattr(result, group)[0].status is VerificationStatus.FAILED
@@ -275,6 +327,10 @@ def test_multiple_assertions_share_the_exact_receipt_input(setup):
     candidate = setup.assertions.evaluate(setup.principal, candidate_scope, definition)
     assert original.assertions == (("assertion-1", False), ("assertion-2", True))
     assert candidate.assertions == (("assertion-1", True), ("assertion-2", True))
+    # Bind both receipts and the registered case association to the changed definition.
+    for run_id in ("original-run", "candidate-run"):
+        setup.readers.receipts[run_id] = replace(setup.readers.receipts[run_id], definition_digest=definition.digest)
+    setup.cases[definition.reference] = replace(setup.cases[definition.reference], definition_digest=definition.digest)
     assert setup.verifier.verify(setup.candidate, setup.baseline).result.status is VerificationStatus.PASSED
 
 
@@ -301,6 +357,7 @@ def test_multi_input_baseline_needs_case_specific_receipts(setup):
 @pytest.mark.parametrize("defect", [
     None, "missing", "missing-receipt", "wrong-input", "wrong-definition", "wrong-graph",
     "failed-output", "wrong-owner", "wrong-revision", "wrong-baseline", "reused-receipt",
+    "unbound-original", "unbound-rerun", "wrong-receipt-case", "wrong-receipt-definition",
 ])
 def test_distinct_inputs_require_case_specific_receipts(setup, defect):
     from app.services.repair.receipt_verification import RegisteredCaseExecution
@@ -313,11 +370,13 @@ def test_distinct_inputs_require_case_specific_receipts(setup, defect):
     digest = _input_digest(case.sample_input)
     scope = setup.scope.model_copy(update={"execution_run_id": "original-second"})
     second = replace(record, original_scope=scope, execution=CandidateExecution(run_id="candidate-second", status="passed"))
-    readers.receipts["original-second"] = ControlledReceipt("original-second", "original", digest, {"format": "plain"})
+    readers.receipts["original-second"] = ControlledReceipt("original-second", "original", digest, {"format": "plain"},
+        case_id=regression.case.test_case_id, definition_digest=regression.digest)
     readers.receipts["candidate-second"] = ControlledReceipt(
         "candidate-second", "candidate",
         readers.receipts["candidate-run"].input_digest if defect == "wrong-input" else digest,
         {"format": "incorrect" if defect == "failed-output" else "plain"},
+        case_id=regression.case.test_case_id, definition_digest=regression.digest,
     )
     original_digest = fingerprint(read_graph(record.original))
     cases = {
@@ -327,6 +386,14 @@ def test_distinct_inputs_require_case_specific_receipts(setup, defect):
         )
         for definition, run in ((setup.failed, record), (regression, second))
     }
+    if defect == "unbound-original":
+        readers.receipts["original-second"] = replace(readers.receipts["original-second"], case_id=None)
+    if defect == "unbound-rerun":
+        readers.receipts["candidate-second"] = replace(readers.receipts["candidate-second"], definition_digest=None)
+    if defect == "wrong-receipt-case":
+        readers.receipts["candidate-second"] = replace(readers.receipts["candidate-second"], case_id="other")
+    if defect == "wrong-receipt-definition":
+        readers.receipts["original-second"] = replace(readers.receipts["original-second"], definition_digest="0" * 64)
     if defect == "missing":
         del cases[regression.reference]
     if defect == "wrong-definition":
@@ -393,3 +460,143 @@ def test_isolated_candidate_consumer_checks_registration_and_terminal_result(set
         with pytest.raises((PermissionError, ValueError)):
             asyncio.run(request)
     assert bool(calls) == (defect in (None, "run", "input"))
+
+
+def test_wrong_receipt_is_rejected_before_persistence(setup):
+    from unittest.mock import Mock
+    calls = []
+    evaluator = Mock(wraps=setup.assertions._evaluator.evaluate)
+    setup.assertions._evaluator.evaluate = evaluator
+    class Store:
+        def persist(self, *args):
+            calls.append(args)
+            return True
+    definition = setup.failed
+    baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
+    service = ReliabilityOrchestrator(setup.readers, assertions=setup.assertions, store=Store())
+    assert service.durable_evaluate_case(setup.principal, setup.scope, baseline_id=baseline_id,
+        baseline_digest=baseline_digest, case_id=definition.case.test_case_id,
+        definition_digest=definition.digest, execution_id="another-run") is None
+    assert calls == []
+    assert evaluator.call_count == 0
+
+
+@pytest.mark.parametrize("defect", [None, "principal_id", "workflow_id", "workflow_revision_id",
+    "baseline_id", "baseline_digest", "case_id", "definition_digest", "input_digest",
+    "execution_id", "outcomes", "missing", "boolean", "rejected", "exception", "untrusted", "unavailable"])
+def test_durable_acknowledgment_binds_every_evidence_field(setup, defect):
+    calls = []
+    class Store:
+        def persist(self, principal, context, execution_id, outcomes):
+            calls.append(execution_id)
+            ack = AssertionPersistenceAcknowledgment(principal.principal_id, context.workflow_id,
+                context.workflow_revision_id, context.baseline_id, context.baseline_digest,
+                context.case_id, context.definition_digest, context.input_digest, execution_id, outcomes, True)
+            if defect == "exception": raise RuntimeError("store unavailable")
+            if defect == "missing": return None
+            if defect == "boolean": return True
+            if defect == "rejected": return replace(ack, accepted=False)
+            if defect == "outcomes": return replace(ack, outcomes=(("assertion-1", True),))
+            if defect in {"principal_id", "workflow_id", "workflow_revision_id", "baseline_id", "baseline_digest",
+                          "case_id", "definition_digest", "input_digest", "execution_id"}:
+                return replace(ack, **{defect: "different"})
+            return ack
+    if defect == "untrusted":
+        setup.readers.receipts["original-run"] = replace(setup.readers.receipts["original-run"], is_trusted=False)
+    if defect == "unavailable":
+        del setup.readers.receipts["original-run"]
+    baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
+    result = ReliabilityOrchestrator(setup.readers, assertions=setup.assertions, store=Store()).durable_evaluate_case(
+        setup.principal, setup.scope, baseline_id=baseline_id, baseline_digest=baseline_digest,
+        case_id=setup.failed.case.test_case_id, definition_digest=setup.failed.digest, execution_id="original-run")
+    assert result == (("assertion-1", False),) if defect is None else result is None
+    if defect in {"untrusted", "unavailable"}: assert calls == []
+
+
+def test_export_registered_scenarios_for_frontend(setup, client, monkeypatch):
+    """Serialize the authorized route using the real registry and controlled baseline."""
+    import os
+    from pathlib import Path
+    from app.main import app
+    from tests.conftest import make_test_principal
+
+    workflow = client.post('/api/v1/workflows', json={
+        'name': 'Contract fixture', 'nodes': [{'id': 'input'}], 'edges': []
+    }).json()
+    setup.readers.baseline = replace(setup.readers.baseline, subject_id=make_test_principal().principal_id,
+        baseline=setup.readers.baseline.baseline.model_copy(update={'workflow_id': workflow['id'],
+            'workflow_revision_id': workflow['active_revision_id']}))
+    monkeypatch.setattr(app.state, 'reliability_orchestrator',
+                        ReliabilityOrchestrator(setup.readers), raising=False)
+    response = client.post(f"/api/v1/workflows/{workflow['id']}/reliability/scenarios",
+        json={'workflow_revision_id': workflow['active_revision_id']})
+    assert response.status_code == 200
+    data = response.json()
+    assert data['total_scenarios'] == 2
+    items = [item for group in data['scenarios_by_category'].values() for item in group]
+    assert len(items) == len({item['scenario_id'] for item in items}) == 2
+    assert {item['scenario_id'] for item in items} == {'failed', 'regression'}
+    assert all(item['case_id'] == item['scenario_id'] and item['status'] == 'NOT_RUN' for item in items)
+    assert {item['definition_digest'] for item in items} == {setup.failed.digest, setup.regression.digest}
+    assert all(item['input_digest'] == _input_digest(item['sample_input']) for item in items)
+    output = os.environ.get('MEMBER5_SCENARIO_RESPONSE_FILE')
+    if output:
+        Path(output).write_bytes(response.content)
+
+
+@pytest.mark.parametrize("defect", ["ordinary_unbound", "historical_unbound", "missing_case", "missing_definition", "wrong_case", "wrong_definition"])
+def test_registered_orchestration_rejects_unbound_or_wrong_receipt_before_store(setup, defect):
+    from unittest.mock import Mock
+    evaluator = Mock(wraps=setup.assertions._evaluator.evaluate)
+    setup.assertions._evaluator.evaluate = evaluator
+    calls = []
+    class Store:
+        def persist(self, *args):
+            calls.append(args)
+            return True
+    receipt = setup.readers.receipts["original-run"]
+    changes = {"ordinary_unbound": {"case_id": None, "definition_digest": None},
+               "historical_unbound": {"case_id": None, "definition_digest": None},
+               "missing_case": {"case_id": None}, "missing_definition": {"definition_digest": None},
+               "wrong_case": {"case_id": "other"}, "wrong_definition": {"definition_digest": "0" * 64}}
+    setup.readers.receipts["original-run"] = replace(receipt, **changes[defect])
+    baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
+    service = ReliabilityOrchestrator(setup.readers, assertions=setup.assertions, store=Store())
+    assert service.durable_evaluate_case(setup.principal, setup.scope, baseline_id=baseline_id,
+        baseline_digest=baseline_digest, case_id=setup.failed.case.test_case_id,
+        definition_digest=setup.failed.digest, execution_id="original-run") is None
+    assert calls == []
+    assert evaluator.call_count == 0
+
+
+def test_verification_withholds_missing_case_run_provider(setup):
+    verifier = ReceiptBackedRecoveryVerification(setup.principal, setup.readers, setup.assertions)
+    assert verifier.verify(setup.candidate, setup.baseline) is None
+
+
+@pytest.mark.parametrize("bad", [None, "", "A" * 64, "a" * 63, "a" * 65, "g" * 64, "a" * 64 + "\n"])
+@pytest.mark.parametrize("field", ["baseline_digest", "definition_digest", "input_digest"])
+def test_registered_lookup_rejects_noncanonical_caller_digests(setup, field, bad):
+    baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
+    kwargs = dict(baseline_id=baseline_id, baseline_digest=baseline_digest,
+                  case_id=setup.failed.case.test_case_id, definition_digest=setup.failed.digest,
+                  input_digest=_input_digest(setup.failed.case.sample_input))
+    kwargs[field] = bad
+    assert RegisteredTestCaseLookup(setup.readers).get_registered_case(setup.principal, setup.scope, **kwargs) is None
+
+
+@pytest.mark.parametrize("bad", [None, "", "A" * 64, "a" * 63, "a" * 65, "g" * 64, "a" * 64 + "\n"])
+@pytest.mark.parametrize("field", ["baseline", "definition"])
+def test_registered_lookup_rejects_noncanonical_provider_digests(setup, field, bad):
+    baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
+    supplied_definition = setup.failed.digest
+    if field == "baseline":
+        baseline_digest = bad
+        setup.readers.baseline = replace(setup.readers.baseline, requirements_reference=(baseline_id, bad))
+    else:
+        supplied_definition = bad
+        altered = replace(setup.failed, digest=bad)
+        setup.readers.baseline = replace(setup.readers.baseline, definitions=(altered, setup.regression))
+    assert RegisteredTestCaseLookup(setup.readers).resolve_registered_case(setup.principal, setup.scope,
+        baseline_id=baseline_id, baseline_digest=baseline_digest, case_id=setup.failed.case.test_case_id,
+        definition_digest=supplied_definition) is None

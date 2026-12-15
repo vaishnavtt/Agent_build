@@ -828,6 +828,23 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (scenarios?.workflow_id !== scope.workflowId || scenarios.workflow_revision_id !== scope.workflowRevisionId) {
         throw new Error('Scenario definitions do not match the active immutable workflow revision.');
       }
+      if (scenarios.kind === 'registered_scenarios') {
+        const groups = scenarios.scenarios_by_category;
+        const validText = (v: unknown) => typeof v === 'string' && v.trim().length > 0 && v === v.trim();
+        const validDigest = (v: unknown) => typeof v === 'string' && v.length === 64 && /^[0-9a-f]{64}$/.test(v);
+        if (!Number.isInteger(scenarios.total_scenarios) || !validText(scenarios.baseline_id) || !validDigest(scenarios.baseline_digest) ||
+            scenarios.validation_evidence !== null || !groups || typeof groups !== 'object' ||
+            Object.keys(groups).sort().join(',') !== 'edge,normal,robustness' ||
+            !Object.values(groups).every((group: any) => Array.isArray(group) && group.every((item: any) =>
+              item && validText(item.scenario_id) && item.case_id === item.scenario_id &&
+              validDigest(item.definition_digest) && validDigest(item.input_digest) &&
+              item.status === 'NOT_RUN' && item.sample_input && typeof item.sample_input === 'object' &&
+              !Array.isArray(item.sample_input) && Array.isArray(item.typed_assertions)))) {
+          throw new Error('Registered scenario evidence is malformed or unavailable.');
+        }
+      } else if (scenarios.kind !== undefined) {
+        throw new Error('Unknown scenario response contract.');
+      }
       const total = Number(scenarios.total_scenarios || 0);
       const generatedScenarioIds = Object.values(scenarios.scenarios_by_category || {}).flat().map((scenario: any) => scenario?.scenario_id).filter((id: unknown): id is string => typeof id === 'string');
       if (!Number.isInteger(total) || total < 1 || generatedScenarioIds.length !== total || new Set(generatedScenarioIds).size !== total) {
