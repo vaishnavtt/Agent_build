@@ -58,6 +58,7 @@ class TerminalAssertionEvidence:
     test: BaselineTest
     definition_digest: str
     execution_status: str
+    execution_id: str
     evidence_source: EvidenceSource
     assertions: tuple[tuple[str, bool], ...]
 
@@ -144,7 +145,7 @@ class TerminalReceiptAssertions:
             (f"assertion-{index}", self._evaluator.evaluate(assertion, evidence).passed)
             for index, assertion in enumerate(case.typed_assertions, start=1)
         )
-        return TerminalAssertionEvidence(scope, definition.reference, digest, terminal, self._source, outcomes)
+        return TerminalAssertionEvidence(scope, definition.reference, digest, terminal, receipt.execution_id, self._source, outcomes)
 
 
 @dataclass(frozen=True)
