@@ -91,7 +91,11 @@ does not expose `claim_registered_case`, the boundary refuses to claim or dispat
 
 `read_terminal_receipt` (used by M5 assertion evaluation and M6 evidence preparation) now
 enforces that a case binding is complete and well-formed. A receipt with only `case_id` or
-only `definition_digest`, or with malformed values, is never terminal evidence.
+only `definition_digest`, or with malformed values, is never terminal evidence. An ordinary
+execution receipt that carries either binding field is rejected by the M4 adapter.
+
+During assertion evaluation, a bound receipt must match the definition under evaluation;
+a receipt bound to another case or definition yields no evidence (M5/M6 reject it).
 
 `read_registered_case_receipt(...)` adds the exact-binding requirement for restart readback:
 the durable receipt must still carry the same `case_id`/`definition_digest`, so a restart
@@ -132,9 +136,10 @@ that should not be present.
 
 ## 9. Test evidence
 
-`backend/tests/test_member4_registered_case_execution.py` — 33 contract tests covering valid
-claim, missing/partial binding, ordinary-with-binding rejection, exact replay without
-redispatch, conflicting case/definition/input/workflow/revision, independent digest mismatch,
-untrusted/wrong receipt, restart readback, cross-user and wrong-scope denial, M5 receipt-bound
-assertion, and M6 rejection of unbound evidence. All provider doubles are fixtures; they do
-**not** constitute production acceptance.
+`backend/tests/test_member4_registered_case_execution.py` — 41 contract tests covering valid
+claim, missing/partial binding, ordinary-with-binding rejection (claim and receipt),
+exact replay without redispatch, conflicting case/definition/input/workflow/revision,
+independent digest mismatch, untrusted/wrong/missing receipt, restart readback, cross-user
+and wrong-scope denial, M5 receipt-bound assertion, M5/M6 rejection of unbound or mismatched
+case evidence, and real M5 registry alignment (registry real, evidence source double).
+All provider doubles are fixtures; they do **not** constitute production acceptance.

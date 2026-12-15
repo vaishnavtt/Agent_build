@@ -589,6 +589,11 @@ class Member4AuthorizedExecutionAdapter:
                 raise CaseBindingError(
                     "The persisted receipt is not bound to the authorized registered case."
                 )
+        elif _receipt_case_binding(receipt) != (None, None):
+            # Ordinary execution must leave both binding fields absent.
+            raise CaseBindingError(
+                "An ordinary execution receipt cannot carry registered-case binding."
+            )
         if expected_report is not None:
             expected_evidence = {
                 "status": _status_value(expected_report.status),

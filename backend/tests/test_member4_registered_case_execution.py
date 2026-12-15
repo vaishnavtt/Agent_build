@@ -24,6 +24,7 @@ from app.services.member4_execution_adapter import (
     IdempotencyConflict,
     Member4AuthorizedExecutionAdapter,
     ReceiptIntegrityError,
+    ReceiptUnavailable,
     RegisteredCaseBinding,
     RegisteredCaseReceiptReader,
     WorkflowRevisionUnavailable,
@@ -32,13 +33,25 @@ from app.services.member4_execution_adapter import (
 from app.services.member4_execution_bindings import (
     execute_registered_case,
     registered_case_idempotency_key,
+    resolve_registered_case_for_execution,
 )
 from app.services.repair.receipt_verification import (
     ImmutableTestDefinition,
+    RegisteredVerificationBaseline,
     TerminalReceiptAssertions,
 )
-from app.services.repair.recovery_contracts import BaselineTest, RecoveryScope
+from app.services.repair.recovery_contracts import (
+    BaselineTest,
+    RecoveryScope,
+    VerificationBaseline,
+)
+from app.services.reliability.execution_adapter import (
+    ExecutionEvidenceExpectation,
+    ExecutionResult,
+    validate_execution_evidence,
+)
 from app.services.testing.definition_digest import compute_test_definition_digest
+from app.services.testing.registered_case_registry import RegisteredTestCaseLookup
 
 WORKFLOW_ID = "workflow-1"
 REVISION_ID = "revision-1"
@@ -617,6 +630,18 @@ def test_contract_wrong_execution_receipt_rejected():
         run_case(store=store, revisions=RevisionReader(), runner=runner)
 
 
+def test_contract_missing_receipt_readback_rejected():
+    store = ReceiptOnlyStore(None)
+    with pytest.raises(ReceiptUnavailable, match="unavailable"):
+        Member4AuthorizedExecutionAdapter.read_registered_case_receipt(
+            store,
+            principal=OWNER,
+            execution_id="run-missing",
+            case_id=CASE_ID,
+            definition_digest=DEFINITION_DIGEST,
+        )
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -721,6 +746,20 @@ def test_contract_unauthenticated_principal_denied_before_claim():
 # ---------------------------------------------------------------------------
 
 
+def test_contract_m5_assertion_rejects_receipt_bound_to_other_case():
+    store = ReceiptOnlyStore(_receipt(execution_id=ORIGINAL_RUN, case_id="case-other"))
+    assertions = TerminalReceiptAssertions(store, evidence_source="member4_engine")
+    assert assertions.evaluate(OWNER, SCOPE, DEFINITION) is None
+
+
+def test_contract_m5_assertion_rejects_receipt_bound_to_other_definition():
+    store = ReceiptOnlyStore(
+        _receipt(execution_id=ORIGINAL_RUN, definition_digest="c" * 64)
+    )
+    assertions = TerminalReceiptAssertions(store, evidence_source="member4_engine")
+    assert assertions.evaluate(OWNER, SCOPE, DEFINITION) is None
+
+
 def test_contract_m5_assertion_uses_exact_bound_receipt():
     store, runner = RegisteredCaseStore(), Runner()
     result = run_case(store=store, revisions=RevisionReader(), runner=runner)
@@ -819,6 +858,141 @@ def test_contract_m6_registered_candidate_reader_rejects_unbound_receipt():
 
 
 # ---------------------------------------------------------------------------
+# G. Real Member 5 registry alignment (registry real, provider is a double)
+# ---------------------------------------------------------------------------
+
+
+class HostBaselineSource:
+    """CONTRACT DOUBLE: host-side ``VerificationEvidenceSource`` baseline supply.
+
+    The M5 registry lookup itself is real; only the authoritative baseline
+    *source* is controlled here, pending the production M1/M2 source.
+    """
+
+    def __init__(self, registered, scope):
+        self._registered = registered
+        self._scope = scope
+
+    def get_baseline(self, principal, scope):
+        return self._registered if scope == self._scope else None
+
+    def get_candidate_run(self, principal, scope, candidate_revision_id):
+        return None
+
+
+def real_registry_lookup(principal_id: str = "owner", scope: RecoveryScope = SCOPE):
+    baseline = VerificationBaseline(
+        **scope.model_dump(),
+        failed_tests=(),
+        regression_tests=(DEFINITION.reference,),
+    )
+    registered = RegisteredVerificationBaseline(
+        principal_id, baseline, (BASELINE_ID, BASELINE_DIGEST), (DEFINITION,)
+    )
+    return RegisteredTestCaseLookup(HostBaselineSource(registered, scope))
+
+
+def test_contract_real_registry_resolution_matches_m4_binding():
+    lookup = real_registry_lookup()
+    context = resolve_registered_case_for_execution(
+        lookup=lookup,
+        principal=OWNER,
+        scope=SCOPE,
+        baseline_id=BASELINE_ID,
+        baseline_digest=BASELINE_DIGEST,
+        case_id=CASE_ID,
+        definition_digest=DEFINITION_DIGEST,
+    )
+    assert context.definition_digest == DEFINITION_DIGEST
+    assert context.input_digest == _input_digest(DEFINITION.case.sample_input)
+    assert context.workflow_revision_id == REVISION_ID
+
+
+def test_contract_real_registry_execution_binds_exact_definition_digest():
+    store, runner = RegisteredCaseStore(), Runner()
+    result = run_case(
+        lookup=real_registry_lookup(),
+        store=store,
+        revisions=RevisionReader(),
+        runner=runner,
+    )
+    assert result.status == "SUCCESS"
+    assert result.case_id == CASE_ID
+    assert result.definition_digest == DEFINITION_DIGEST
+    assert result.receipt.input_digest == _input_digest(DEFINITION.case.sample_input)
+    assert result.receipt.definition_digest == DEFINITION_DIGEST
+    assert runner.dispatch_count == 1
+
+
+def test_contract_receipts_satisfy_exact_m5_evidence_expectation():
+    store, runner = RegisteredCaseStore(), Runner()
+    lookup = real_registry_lookup()
+    result = run_case(lookup=lookup, store=store, revisions=RevisionReader(), runner=runner)
+    context = resolve_registered_case_for_execution(
+        lookup=lookup,
+        principal=OWNER,
+        scope=SCOPE,
+        baseline_id=BASELINE_ID,
+        baseline_digest=BASELINE_DIGEST,
+        case_id=CASE_ID,
+        definition_digest=DEFINITION_DIGEST,
+    )
+    receipt = Member4AuthorizedExecutionAdapter.read_registered_case_receipt(
+        store,
+        principal=OWNER,
+        execution_id=result.execution_id,
+        case_id=context.case_id,
+        definition_digest=context.definition_digest,
+    )
+    evidence = ExecutionResult(
+        status="COMPLETED",
+        output_data=receipt.output_result,
+        execution_id=receipt.execution_id,
+        snapshot_id=receipt.workflow_revision_id,
+        duration_ms=receipt.metrics["total_duration_ms"],
+        case_id=context.case_id,
+        definition_digest=context.definition_digest,
+        evidence_source="member4_engine",
+    )
+    expectation = ExecutionEvidenceExpectation(
+        context.case_id,
+        context.definition_digest,
+        context.workflow_revision_id,
+        list(context.typed_assertions),
+    )
+    assert validate_execution_evidence(evidence, expectation) is None
+    # Any receipt-level identity drift is a non-passing evidence reason.
+    for field, value in (
+        ("case_id", "case-other"),
+        ("definition_digest", "c" * 64),
+        ("snapshot_id", "revision-other"),
+    ):
+        assert validate_execution_evidence(
+            evidence.model_copy(update={field: value}), expectation
+        )
+
+
+def test_contract_real_registry_assertion_evaluates_bound_receipt():
+    store, runner = RegisteredCaseStore(), Runner()
+    result = run_case(
+        lookup=real_registry_lookup(),
+        store=store,
+        revisions=RevisionReader(),
+        runner=runner,
+    )
+    run_scope = SCOPE.model_copy(update={"execution_run_id": result.execution_id})
+    assertions = TerminalReceiptAssertions(
+        RegisteredCaseReceiptReader(
+            store, case_id=CASE_ID, definition_digest=DEFINITION_DIGEST
+        ),
+        evidence_source="member4_engine",
+    )
+    evidence = assertions.evaluate(OWNER, run_scope, DEFINITION)
+    assert evidence is not None and evidence.passed is True
+    assert evidence.definition_digest == DEFINITION_DIGEST
+
+
+# ---------------------------------------------------------------------------
 # Ordinary execution compatibility
 # ---------------------------------------------------------------------------
 
@@ -842,3 +1016,27 @@ def test_contract_ordinary_execution_unaffected():
     assert result.definition_digest is None
     assert result.receipt.is_trusted is True
     assert runner.dispatch_count == 1
+
+
+def test_contract_ordinary_execution_rejects_bound_receipt():
+    class BoundReceiptStore(PlainStore):
+        def get_authorized_receipt(self, principal, execution_id):
+            receipt = super().get_authorized_receipt(principal, execution_id)
+            return SimpleNamespace(
+                **{**vars(receipt), "case_id": CASE_ID, "definition_digest": DEFINITION_DIGEST}
+            )
+
+    store, runner = BoundReceiptStore(), Runner()
+    adapter = Member4AuthorizedExecutionAdapter(
+        revisions=RevisionReader(), receipts=store, runner=runner
+    )
+    with pytest.raises(CaseBindingError, match="ordinary execution receipt"):
+        asyncio.run(
+            adapter.execute(
+                principal=OWNER,
+                workflow_id=WORKFLOW_ID,
+                workflow_revision_id=REVISION_ID,
+                idempotency_key="ordinary-key",
+                inputs=copy.deepcopy(PAYLOAD),
+            )
+        )

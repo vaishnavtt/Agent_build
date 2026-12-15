@@ -108,9 +108,16 @@ class TerminalReceiptAssertions:
     ) -> TerminalAssertionEvidence | None:
         case = TestCaseSchema.model_validate(definition.case.model_dump())
         digest = compute_test_definition_digest(case)
+        # A receipt bound to a registered case must match the definition under
+        # evaluation; an unbound receipt stays valid for ordinary execution.
+        bound_binding = (
+            getattr(receipt, "case_id", None),
+            getattr(receipt, "definition_digest", None),
+        )
         if (case.test_case_id != definition.reference.test_id or digest != definition.digest
                 or not case.deterministic_verifiable or not case.typed_assertions
-                or receipt.input_digest != _input_digest(case.sample_input)):
+                or receipt.input_digest != _input_digest(case.sample_input)
+                or bound_binding not in ((None, None), (case.test_case_id, digest))):
             return None
 
         terminal = _status_value(receipt.status)
