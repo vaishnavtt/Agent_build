@@ -3,13 +3,16 @@
 The readback signature is proposed for provider coordination. This module neither
 implements persistence nor authorizes production recovery or promotion.
 """
+from copy import deepcopy
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Protocol
 
 from app.services.member4_execution_adapter import HostPrincipal, Member4AuthorizedExecutionAdapter, _input_digest, _status_value
 from app.services.repair.receipt_verification import ImmutableTestDefinition, TerminalReceiptAssertions
 from app.services.repair.recovery_contracts import RecoveryScope, BaselineTest
 from app.services.testing.registered_case_registry import RegisteredTestCaseContext
+from app.services.testing.definition_digest import compute_test_definition_digest
 
 
 @dataclass(frozen=True)
@@ -45,12 +48,57 @@ class ProposedDurableAssertionProvider(Protocol):
         ) -> ProductionAssertionAcknowledgment | None: ...
 
 
+def _verified_snapshot(assertions, principal, scope):
+    """Isolate provider-owned nested data and revalidate the isolated evidence."""
+    receipt = deepcopy(assertions._read(principal, scope))
+    isolated = SimpleNamespace(get_authorized_receipt=lambda *_: receipt)
+    Member4AuthorizedExecutionAdapter.read_terminal_receipt(
+        isolated, principal=principal, execution_id=scope.execution_run_id)
+    if (receipt.workflow_id, receipt.workflow_revision_id) != (scope.workflow_id, scope.workflow_revision_id):
+        raise ValueError("Receipt scope changed while isolating evidence")
+    return receipt
+
+
+def _matches_context(context, definition, scope, baseline_reference):
+    case = definition.case
+    ref = definition.reference
+    return (
+        isinstance(context, RegisteredTestCaseContext)
+        and (context.workflow_id, context.workflow_revision_id) == (scope.workflow_id, scope.workflow_revision_id)
+        and (context.baseline_id, context.baseline_digest) == baseline_reference
+        and isinstance(context.baseline_id, str) and bool(context.baseline_id)
+        and context.baseline_id == context.baseline_id.strip()
+        and Member4AuthorizedExecutionAdapter._valid_digest(context.baseline_digest)
+        and Member4AuthorizedExecutionAdapter._valid_digest(context.definition_digest)
+        and Member4AuthorizedExecutionAdapter._valid_digest(context.input_digest)
+        and isinstance(ref.definition_revision_id, str) and bool(ref.definition_revision_id)
+        and ref.definition_revision_id == ref.definition_revision_id.strip()
+        and context.case_id == ref.test_id == case.test_case_id
+        and context.definition_digest == definition.digest == compute_test_definition_digest(case)
+        and context.input_payload == case.sample_input
+        and context.input_digest == _input_digest(context.input_payload) == _input_digest(case.sample_input)
+        and context.typed_assertions == tuple(case.typed_assertions)
+    )
+
+
 def confirm_durable_assertions(principal: HostPrincipal, scope: RecoveryScope,
         context: RegisteredTestCaseContext, definition: ImmutableTestDefinition,
         assertions: TerminalReceiptAssertions, provider: ProposedDurableAssertionProvider | None,
         *, case_context: ProductionCaseContext
         ) -> ProductionAssertionAcknowledgment | None:
     """Evaluate one authorized case-bound receipt and require exact committed readback."""
+    if provider is None:
+        return None
+    try:
+        receipt = _verified_snapshot(assertions, principal, scope)
+        return _confirm_snapshot(principal, scope, context, definition, assertions, provider,
+            case_context=case_context, receipt=receipt)
+    except Exception:
+        return None
+
+
+def _confirm_snapshot(principal, scope, context, definition, assertions, provider, *, case_context, receipt):
+    """Consume only evidence already isolated and validated by this module."""
     if provider is None:
         return None
     try:
@@ -72,7 +120,6 @@ def confirm_durable_assertions(principal: HostPrincipal, scope: RecoveryScope,
                 or context.definition_digest != definition.digest
                 or not isinstance(revision, str) or not revision or revision != revision.strip()):
             return None
-        receipt = assertions._read(principal, scope)
         if (getattr(receipt, "case_id", None) != context.case_id
                 or getattr(receipt, "definition_digest", None) != context.definition_digest
                 or getattr(receipt, "definition_revision_id", None) != revision
@@ -138,6 +185,52 @@ def validate_candidate_coverage(principal, scope, candidate, source, case_source
         if runs is None or set(runs) != set(expected) or set(contexts) != set(expected):
             return None
         graph_digest = fingerprint(read_graph(record.original))
+        # Check the entire original association set before any evaluation or write.
+        originals = {}
+        candidates = {}
+        original_ids = set()
+        candidate_ids = set()
+        for ref in expected:
+            item = runs[ref]
+            definition = definitions[ref]
+            context, candidate_context = contexts[ref]
+            original_scope = item.run.original_scope
+            if (item.recovery_scope != scope or item.test != ref
+                    or item.definition_digest != definition.digest
+                    or item.requirements_reference != baseline.requirements_reference
+                    or item.original_graph_digest != graph_digest
+                    or item.run.candidate != record.candidate
+                    or original_scope.workflow_id != scope.workflow_id
+                    or original_scope.workflow_revision_id != scope.workflow_revision_id
+                    or original_scope.execution_run_id in original_ids
+                    or not _matches_context(context, definition, original_scope, baseline.requirements_reference)):
+                return None
+            original_ids.add(original_scope.execution_run_id)
+            original = _verified_snapshot(assertions, principal, original_scope)
+            if (getattr(original, "case_id", None) != ref.test_id
+                    or getattr(original, "definition_digest", None) != definition.digest
+                    or getattr(original, "definition_revision_id", None) != ref.definition_revision_id
+                    or original.input_digest != context.input_digest):
+                return None
+            originals[ref] = original
+            execution = check_registered_candidate_run(original_scope, record.original, candidate,
+                subject_id=principal.principal_id, lookup=lambda *_: item.run)
+            if (execution is None or execution.run_id in candidate_ids
+                    or execution.run_id == scope.execution_run_id):
+                return None
+            candidate_ids.add(execution.run_id)
+            candidate_scope = RecoveryScope(workflow_id=scope.workflow_id,
+                workflow_revision_id=candidate.revision_id, execution_run_id=execution.run_id)
+            if not _matches_context(candidate_context, definition, candidate_scope, baseline.requirements_reference):
+                return None
+            candidate_receipt = _verified_snapshot(assertions, principal, candidate_scope)
+            if (_status_value(candidate_receipt.status) != "SUCCESS"
+                    or getattr(candidate_receipt, "case_id", None) != ref.test_id
+                    or getattr(candidate_receipt, "definition_digest", None) != definition.digest
+                    or getattr(candidate_receipt, "definition_revision_id", None) != ref.definition_revision_id
+                    or candidate_receipt.input_digest != candidate_context.input_digest):
+                return None
+            candidates[ref] = candidate_receipt
         results = []
         used = set()
         for ref in expected:
@@ -160,7 +253,7 @@ def validate_candidate_coverage(principal, scope, candidate, source, case_source
             if execution is None or execution.run_id in used or execution.run_id == scope.execution_run_id:
                 return None
             used.add(execution.run_id)
-            original = assertions._read(principal, original_scope)
+            original = originals[ref]
             if (getattr(original, "case_id", None) != ref.test_id
                     or getattr(original, "definition_digest", None) != definition.digest
                     or getattr(original, "definition_revision_id", None) != ref.definition_revision_id):
@@ -173,11 +266,9 @@ def validate_candidate_coverage(principal, scope, candidate, source, case_source
                 return None
             candidate_scope = RecoveryScope(workflow_id=scope.workflow_id,
                 workflow_revision_id=candidate.revision_id, execution_run_id=execution.run_id)
-            candidate_receipt = assertions._read(principal, candidate_scope)
-            if _status_value(candidate_receipt.status) != "SUCCESS":
-                return None
-            result = confirm_durable_assertions(principal, candidate_scope, candidate_context, definition,
-                assertions, provider, case_context=ProductionCaseContext(candidate_context, ref))
+            candidate_receipt = candidates[ref]
+            result = _confirm_snapshot(principal, candidate_scope, candidate_context, definition,
+                assertions, provider, case_context=ProductionCaseContext(candidate_context, ref), receipt=candidate_receipt)
             if result is None or execution.status != VerificationStatus.PASSED or not all(v for _, v in result.outcomes):
                 return None
             results.append(result)
