@@ -20,8 +20,9 @@ async def lifespan(app: FastAPI):
 
 def resolve_authoritative_baseline_lookup() -> Optional[Callable[[Request, str, str], Optional[Any]]]:
     """
-    Resolve Alan's authoritative baseline lookup callable if published in Member 1's services.
-    Returns None cleanly when unpublished so startup never substitutes an in-memory or fake store.
+    Resolve Alan's authoritative baseline lookup callable if published in Member 1's services
+    as a module-level function. Returns None cleanly when unpublished so startup never
+    substitutes an in-memory or fake store.
     """
     for module_path in ("app.services.baseline_service", "app.services.workflow_service"):
         try:
@@ -34,6 +35,28 @@ def resolve_authoritative_baseline_lookup() -> Optional[Callable[[Request, str, 
     return None
 
 
+def _resolve_m1_authorized_plan_reader() -> Optional[AuthorizedPlanSource]:
+    """
+    Instantiate Alan's DB-backed M1AuthorizedPlanReader when it is published in
+    app.services.authorized_plan_reader. Returns None cleanly when unpublished so
+    startup never substitutes a fake or in-memory reader.
+    Does not duplicate Alan's implementation; only imports and instantiates it.
+    """
+    try:
+        m1_module = __import__(
+            "app.services.authorized_plan_reader", fromlist=["M1AuthorizedPlanReader"]
+        )
+    except ImportError:
+        return None
+    reader_cls = getattr(m1_module, "M1AuthorizedPlanReader", None)
+    if reader_cls is None or not callable(reader_cls):
+        return None
+    try:
+        return reader_cls()
+    except Exception:
+        return None
+
+
 def configure_authorized_plan_reader(
     app: FastAPI,
     *,
@@ -41,8 +64,12 @@ def configure_authorized_plan_reader(
     authoritative_baseline_lookup: Optional[Callable[[Request, str, str], Optional[Any]]] = None,
 ) -> Optional[AuthorizedPlanSource]:
     """
-    Mount `app.state.authorized_plan_reader` through `Member1AuthorizedPlanAdapter` when an
-    authoritative lookup provider is available, or keep it None so generation fails closed (HTTP 503).
+    Mount `app.state.authorized_plan_reader` using the first available real provider:
+    1. An explicit authorized_plan_reader passed by the caller (test injection or future override).
+    2. A legacy module-level authoritative_baseline_lookup callable wrapped in Member1AuthorizedPlanAdapter.
+    3. Alan's DB-backed M1AuthorizedPlanReader from app.services.authorized_plan_reader.
+    Falls back to None so generation fails closed with HTTP 503 when no real provider is available.
+    Never substitutes an in-memory or fake production store.
     """
     if authorized_plan_reader is not None:
         reader: Optional[AuthorizedPlanSource] = authorized_plan_reader
@@ -52,7 +79,11 @@ def configure_authorized_plan_reader(
             if authoritative_baseline_lookup is not None
             else resolve_authoritative_baseline_lookup()
         )
-        reader = Member1AuthorizedPlanAdapter(lookup_fn=lookup) if lookup is not None else None
+        if lookup is not None:
+            reader = Member1AuthorizedPlanAdapter(lookup_fn=lookup)
+        else:
+            # Try Alan's DB-backed reader directly (app.services.authorized_plan_reader.M1AuthorizedPlanReader).
+            reader = _resolve_m1_authorized_plan_reader()
     app.state.authorized_plan_reader = reader
     return reader
 
