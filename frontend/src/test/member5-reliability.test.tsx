@@ -1,3 +1,5 @@
+// @ts-expect-error Node-only fixture helper is exercised by Vitest.
+import { backendScenarioResponse } from '../../tests/backendScenarioFixture.mjs';
 import { setApiSessionReader } from '../utils/apiSession';
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -507,3 +509,71 @@ describe('Member 5 reliability evidence acceptance', () => {
     });
   });
 });
+
+
+it('consumes the actual authorized backend route serialization without inventing execution evidence', async () => {
+  const raw = backendScenarioResponse();
+  const data = JSON.parse(raw);
+  const ids = Object.values(data.scenarios_by_category).flat().map((item: any) => item.scenario_id);
+  expect(data.total_scenarios).toBe(2);
+  expect(ids).toEqual(['failed', 'regression']);
+  expect((data.scenarios_by_category.normal as any[]).every(item => item.status === 'NOT_RUN')).toBe(true);
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('/health')) return Promise.resolve(jsonResponse({ status: 'ok' }));
+    if (url.includes('/reliability/scenarios')) return Promise.resolve(new Response(raw, {status: 200, headers: {'Content-Type': 'application/json'}}));
+    if (url.includes('/reliability/run')) return Promise.resolve(jsonResponse({detail: 'RELIABILITY_EVIDENCE_UNAVAILABLE'}, 503));
+    return Promise.resolve(jsonResponse({}, 404));
+  }));
+  function ActualScope() {
+    const workflow = useWorkflow();
+    React.useEffect(() => {
+      workflow.loadAgent({id: data.workflow_id, name: 'Contract fixture', description: '',
+        lastUpdated: 'now', status: 'Ready', runsCount: 0, successRate: '0%',
+        nodesCount: workflow.nodes.length, nodes: workflow.nodes, edges: workflow.edges},
+        {workflow_id: data.workflow_id, workflow_revision_id: data.workflow_revision_id});
+    }, []);
+    return <><button onClick={() => void workflow.generateReliabilityScenarios()}>actual-generate</button>
+      <button onClick={() => void workflow.runReliabilityLab()}>actual-run</button>
+      <output data-testid="actual-state">{JSON.stringify(workflow.reliabilityLab)}</output></>;
+  }
+  render(<WorkflowProvider><ActualScope /><WorkflowValidationPage /></WorkflowProvider>);
+  fireEvent.click(screen.getByText('actual-generate'));
+  await waitFor(() => expect(JSON.parse(screen.getByTestId('actual-state').textContent || '{}').lifecycle).toBe('NOT_RUN'));
+  const result = JSON.parse(screen.getByTestId('actual-state').textContent || '{}');
+  expect(result.generatedScenarioIds).toEqual(ids);
+  expect(result.notRunScenarios).toBe(2);
+  expect(result.score).toBeNull();
+  expect(result.passedScenarios).toBe(0);
+  expect(screen.getByText('NOT_RUN')).toBeInTheDocument();
+  expect(screen.getByText('Scenario IDs: failed, regression')).toBeInTheDocument();
+  expect(screen.getByText('Execution evidence unavailable')).toBeInTheDocument();
+  expect(screen.queryByText(/Yes .* scenarios passed/)).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText('actual-run'));
+  await waitFor(() => expect(JSON.parse(screen.getByTestId('actual-state').textContent || '{}').lifecycle).toBe('UNAVAILABLE'));
+}, 60000);
+
+
+it.each(['status', 'identity', 'validation', 'baseline', 'count', 'groups', 'definition_digest', 'input_digest', 'baseline_digest'])(
+  'rejects malformed registered scenario response: %s', async (defect) => {
+    const item = {scenario_id: 'case-a', case_id: 'case-a', definition_digest: 'a'.repeat(64), input_digest: 'b'.repeat(64), sample_input: {}, typed_assertions: [], status: 'NOT_RUN'};
+    const data: any = {kind: 'registered_scenarios', workflow_id: 'workflow-a', workflow_revision_id: 'revision-a', baseline_id: 'baseline', baseline_digest: 'c'.repeat(64), validation_evidence: null, total_scenarios: 1, scenarios_by_category: {normal: [item], robustness: [], edge: []}};
+    if (defect === 'status') item.status = 'PASSED';
+    if (defect === 'identity') item.case_id = 'other';
+    if (defect === 'validation') data.validation_evidence = {passed: true};
+    if (defect === 'baseline') data.baseline_id = '';
+    if (defect === 'count') data.total_scenarios = '1';
+    if (defect === 'groups') delete data.scenarios_by_category.edge;
+    if (defect === 'definition_digest') item.definition_digest = 'G'.repeat(64);
+    if (defect === 'input_digest') item.input_digest = '0'.repeat(63);
+    if (defect === 'baseline_digest') data.baseline_digest = '0'.repeat(64) + '\n';
+    installMember5Fetch({});
+    const fallback = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes('/reliability/scenarios') ? Promise.resolve(jsonResponse(data)) : fallback(input, init)));
+    renderHarness();
+    fireEvent.click(screen.getByText('probe-generate'));
+    await waitFor(() => expect(state().lifecycle).toBe('UNAVAILABLE'));
+    expect(state().score).toBeNull();
+  },
+);
