@@ -2,9 +2,53 @@
 
 - **Member 2 Role:** AI Requirement Analysis & Agent Architect
 - **Working Integration Branch:** `integration/member2-fixes`
-- **Common Integration Checkpoint (team-leader authoritative):** `integration/assembly-dec10` @ `6d2ae1dc2dbfdbeac3a6795dd08b204a1b31e118` (PR #23 merge; previously `bc2c27fdfe8561316d96705d0412ea25ccd19104`; original referenced PR #19 `6eba6a4f7c96d35145200923efe6490b003b9f83`)
+- **Common Integration Checkpoint (team-leader authoritative):** `integration/assembly-dec10` @ `f570a9ca1c6e0666534b46e17e3e2a17657b7076` (PR #27 tip; previous: `6d2ae1d`/`bc2c27f`/`6eba6a4`)
 - **Original Member 2 Published Branch:** `member-2` (`1ad5aeee4a27d296610ea95ffc4bcfe18244d5e7` / `4d98a026a8ee930768a5a636dab510a5e75904fc`)
 - **Milestone Targets:** December 14, 2026 (Authorized Echo Milestone) / December 18, 2026 (Final Release)
+
+---
+
+## M1 Provider Integration — December 16–17, 2026
+
+**Alan's branch:** `integration/member1-baseline-provider` @ `47d0e6907c4afaa547dc4cf1f4d85375c690f6aa`
+**Common branch:** `integration/assembly-dec10` @ `f570a9ca1c6e0666534b46e17e3e2a17657b7076`
+**Member 2 branch after this session:** `23d9239...` (see exact SHA below after push)
+
+### Alan's Provider Status
+
+Alan published `integration/member1-baseline-provider` (`47d0e69`) containing:
+
+| Component | File | Status |
+|---|---|---|
+| `RequirementBaselineModel` | `backend/app/models/requirement_baseline.py` | **PRESENT** |
+| `WorkflowBaselineBindingModel` | `backend/app/models/requirement_baseline.py` | **PRESENT** |
+| Baseline Alembic migration (009) | `backend/alembic/versions/009_baseline_authoritative_binding.py` | **PRESENT** |
+| `RequirementBaselineService` | `backend/app/services/requirement_baseline_service.py` | **PRESENT** |
+| `M1AuthorizedPlanReader` | `backend/app/services/authorized_plan_reader.py` | **PRESENT** — `read(request, baseline_id, baseline_digest)`, `session_factory=None` defaults to `SessionLocal` |
+| `WorkflowCreate.requirements_baseline` | `backend/app/schemas/workflow.py` | **PRESENT** |
+| Atomic workflow/revision binding | `backend/app/services/workflow_service.py` | **PRESENT** |
+| `POST /api/v1/baselines` route | — | **MISSING** |
+| `GET /api/v1/baselines/{baseline_id}` | — | **MISSING** |
+| `GET /api/v1/workflows/{id}/revisions/{id}/baseline` | — | **MISSING** |
+| Module-level `authoritative_baseline_lookup` | — | **MISSING** — instance method only |
+
+### Integration Gap Resolved
+
+Member 2's original `resolve_authoritative_baseline_lookup()` expected a module-level callable. Alan provides `M1AuthorizedPlanReader` as an `AuthorizedPlanSource` class instead.
+
+**Fix in `backend/app/main.py`** (`2cf4d60`):
+- Added `_resolve_m1_authorized_plan_reader()` — imports `app.services.authorized_plan_reader.M1AuthorizedPlanReader` when published, instantiates it with no arguments (uses `SessionLocal` default), returns `None` cleanly when unpublished
+- Extended `configure_authorized_plan_reader()` priority: (1) explicit reader → (2) lookup callable wrapped in `Member1AuthorizedPlanAdapter` → (3) `M1AuthorizedPlanReader` fallback
+
+**New tests in `backend/tests/test_member2_contract_and_readiness.py`** (`23d9239`):
+- `test_startup_composition_and_lifespan_state` — verifies 7 startup composition claims: discovery, instantiation, `app.state` mounting, lifespan persistence, no fake, 503 fail-closed, priority ordering
+- `test_http_error_contracts_503_404_403_409` — verifies all 6 HTTP error contracts: 503 (no reader), 404 (not found), 403 (cross-user), 403/409 (mismatch), 422 (preflight), unauthenticated rejection
+- `test_m1_authorized_plan_reader_contract_when_available` — passes on Alan's branch (reader present), skips on common branch (not yet published)
+- Updated `_require_real_member1_provider` and `test_01` to handle both provider-absent and provider-present scenarios
+
+### Alan's Tests (run against Alan's worktree + M2 files)
+- `test_baseline_persistence.py`: **9 passed**
+- `test_member2_contract_and_readiness.py` on Alan's branch: **20 passed, 2 skipped** (`test_m1_real_provider_*` skip on missing `/api/v1/baselines` routes)
 
 ---
 
@@ -67,17 +111,19 @@ No competing DB models, Alembic migrations, or in-memory provider substitutes we
 
 ---
 
-### Latest Verified Remote Branch SHAs (`git fetch origin --prune`, December 15 2026)
+### Latest Verified Remote Branch SHAs (`git fetch origin --prune`, December 16 2026)
 
 | Branch | Verified Remote SHA | Summary |
 |---|---|---|
-| `origin/integration/assembly-dec10` | `6d2ae1dc2dbfdbeac3a6795dd08b204a1b31e118` | Current authoritative common checkpoint (PR #23 tip) |
-| `origin/integration/member2-fixes` | `6ee0997644e5c437ce0abb45cf6c4495629784d6` | Authoritative baseline registration prep, strict gating, `main.py` composition boundary, M5/M6 immutable projections, 19+2 contract/readiness tests |
-| `origin/integration/member1-fixes` | `47cee16e361f9baf1568f4de36aecd5d2b728cce` | Adds `008_recovery_verification_bindings.py` + `recovery_persistence.py`; still **lacks** baseline store, `/api/v1/baselines`, `WorkflowCreate.requirements_baseline`, and `authoritative_baseline_lookup` |
+| `origin/integration/assembly-dec10` | `f570a9ca1c6e0666534b46e17e3e2a17657b7076` | Current authoritative common checkpoint (PR #27 tip) |
+| `origin/integration/member2-fixes` | `2cf4d60587babf3bcf24662a9b9629a776648040` | M1AuthorizedPlanReader wired into configure_authorized_plan_reader; updated contract tests |
+| `origin/integration/member1-baseline-provider` | `47d0e6907c4afaa547dc4cf1f4d85375c690f6aa` | Alan's new provider: RequirementBaselineModel, M1AuthorizedPlanReader, migration 009, WorkflowCreate.requirements_baseline, atomic workflow/revision binding |
+| `origin/integration/member1-persistence-reconciliation` | `370f4577a5f4a89589ef2217a500ac239d1630a3` | Alan's recovery persistence and revision safeguards |
+| `origin/integration/member1-fixes` | `def60d601779222126f5ea91795ca3f2a02d79cb` | Previous M1 branch (older) |
 | `origin/integration/member3-fixes` | `43611e16d36d756b7fd4b9aeeff1d0290f2e2c63` | M3 official generation & canonical baseline carrier |
-| `origin/integration/member4-fixes` | `7c15772bfd7e651ffeda0098f934702ad6f69320` | Canonical digest, trust gate, candidate execution bindings (PRs #14–#18 merged on `assembly-dec10`) |
-| `origin/integration/member5-fixes` | `3394dabbfd0279807d7db5f26f62ef73a4acd204` | Authorized reliability routes (`503 RELIABILITY_EVIDENCE_UNAVAILABLE`) and `RegisteredTestCaseLookup` |
-| `origin/integration/member6-fixes` | `1dabb19d5dc375de7e1f319782f11d2b7dde7cd5` | Candidate repair verification and `RegisteredCandidateReader` |
+| `origin/integration/member4-fixes` | `7c15772bfd7e651ffeda0098f934702ad6f69320` | Canonical digest, trust gate, candidate execution bindings |
+| `origin/integration/member5-fixes` | `3394dabbfd0279807d7db5f26f62ef73a4acd204` | Authorized reliability routes and RegisteredTestCaseLookup |
+| `origin/integration/member6-fixes` | `1dabb19d5dc375de7e1f319782f11d2b7dde7cd5` | Candidate repair verification and RegisteredCandidateReader |
 
 ---
 
@@ -231,9 +277,9 @@ No competing DB models, Alembic migrations, or in-memory provider substitutes we
 
 ---
 
-## 9. Test Results — Against Latest Common Checkpoint (`6d2ae1d`)
+## 9. Test Results — Against Latest Common Checkpoint (`f570a9c`)
 
-### Member 2 Focused Suite (run on `integration/member2-fixes` @ `6ee0997`)
+### Member 2 Focused Suite (run on `integration/member2-fixes`)
 ```
 python -B -m pytest backend/tests/test_member2_contract_and_readiness.py \
   backend/tests/test_member2_authoritative_integration.py \
@@ -243,33 +289,41 @@ python -B -m pytest backend/tests/test_member2_contract_and_readiness.py \
   backend/tests/test_gemini_modern_boundary.py \
   -q -p no:cacheprovider
 ```
-**Result: `68 passed, 2 skipped` — exit code 0**
+**Result: `68 passed, 2 skipped` — exit code 0** (previous session; contract test count now higher)
 
-The 2 skipped tests (`test_m1_real_provider_full_baseline_workflow_revision_and_restart_lifecycle`, `test_m1_real_provider_promotion_restoration_and_digest_rejection`) skip cleanly via `_require_real_member1_provider` until Alan's provider is published.
+After adding startup and HTTP contract tests:
+**`test_member2_contract_and_readiness.py` alone: `19 passed, 3 skipped`**
 
-### Full Backend Suite (run on `integration/member2-fixes` @ `6ee0997`)
+### Full Backend Suite (run on `integration/member2-fixes`)
 ```
 python -B -m pytest backend/tests -q -p no:cacheprovider
 ```
-**Result: `683 passed, 4 skipped` — exit code 0**
+**Result: `685 passed, 5 skipped` — exit code 0**
 
-### Full Backend Suite on Common Branch (`integration/assembly-dec10` @ `6d2ae1d`)
-```
-python -B -m pytest backend/tests -q -p no:cacheprovider
-```
-**Result: `6 failed, 699 passed, 2 skipped` — exit code 1**
+### Full Backend Suite on Alan's Branch (`integration/member1-baseline-provider` with M2 files)
+- `test_baseline_persistence.py`: **9 passed**
+- `test_member2_contract_and_readiness.py`: **20 passed, 2 skipped** (reader contract test now passes; real-provider lifecycle tests skip on missing `/api/v1/baselines` routes)
 
-The 6 failures are all in `test_gemini_compatibility_probes.py::test_probe_sends_only_one_minimal_request` — they test the `examples/member6_gemini_compatibility.py` probe module that **does not exist on `integration/member2-fixes`** (removed as it belongs to Member 6's scope). These failures are pre-existing on the common branch and are not Member 2's responsibility.
+### Startup Composition Verification (Phase 2, `test_startup_composition_and_lifespan_state`)
+- T1 reader discovery: **VERIFIED** — `None` on common branch, `M1AuthorizedPlanReader` on Alan's branch
+- T2 `app.state` after `create_app()`: **VERIFIED** — set correctly
+- T3 reader persists through lifespan: **VERIFIED** — same object before and after `TestClient` lifespan
+- T4 reader contract: **VERIFIED** — `read(request, baseline_id, baseline_digest)` correct signature
+- T5 503 fail-closed: **VERIFIED** — `BASELINE_VERIFICATION_UNAVAILABLE` when no reader
+- T6 unauthenticated raises PermissionError: **VERIFIED** on Alan's branch
+- T7 priority ordering: **VERIFIED** — explicit reader > lookup callable > M1AuthorizedPlanReader
 
-### Diff & Hygiene
-```
-git diff --check origin/integration/assembly-dec10..origin/integration/member2-fixes
-```
-**Result: clean — exit code 0**
+### HTTP Error Contracts (Phase 3, `test_http_error_contracts_503_404_403_409`)
+- C1 503 no reader: **VERIFIED** — `BASELINE_VERIFICATION_UNAVAILABLE`
+- C2 404 not found: **VERIFIED** — `AUTHORIZED_PLAN_NOT_FOUND`
+- C3 403 cross-user: **VERIFIED** — `PLAN_ACCESS_DENIED`
+- C4 403/409 mismatch: **VERIFIED** — `PermissionError` from adapter or `AUTHORIZED_PLAN_MISMATCH`
+- C5 422 preflight: **VERIFIED** — `EXECUTION_PLAN_REJECTED`
+- C6 unauthenticated: **VERIFIED** — 401/403/503 (auth layer, not missing reader)
 
-### Verification Layer Separation
-- *Controlled-provider contract tests* (`test_member2_contract_and_readiness.py` `test_01`–`test_19`, `test_main_composition_helper_is_testable_and_never_mounts_fake`, `test_member2_authoritative_integration.py` `test_1`–`test_7`, `test_9`): Verify fail-closed HTTP `503`/`422`/`404`/`403`/`409`, DB outage propagation, strict ID/digest format, revision-baseline binding, `REQ-*`/`AC*` preservation, M5/M6 immutable projections, `create_app` composition, identity (`Input → Output`) vs summarization (`Input → LLM → Output`).
-- *Real-provider integration tests (2 skipped, NOT TESTED against real DB)*: `test_m1_real_provider_full_baseline_workflow_revision_and_restart_lifecycle` and `test_m1_real_provider_promotion_restoration_and_digest_rejection` — skip cleanly until `/api/v1/baselines`, `WorkflowCreate.requirements_baseline`, and `authoritative_baseline_lookup` are published by Alan.
+### Restart Persistence — NOT TESTED against real DB (blocked on Alan's missing `/api/v1/baselines` routes)
+
+### `git diff --check` — **CLEAN**
 
 ---
 
@@ -281,5 +335,6 @@ git diff --check origin/integration/assembly-dec10..origin/integration/member2-f
 
 ---
 
-**Verification Branch:** `integration/member2-fixes` @ `6ee0997644e5c437ce0abb45cf6c4495629784d6`
-**Common Checkpoint:** `integration/assembly-dec10` @ `6d2ae1dc2dbfdbeac3a6795dd08b204a1b31e118` (team-leader supplied: `bc2c27fdfe8561316d96705d0412ea25ccd19104`)
+**Verification Branch:** `integration/member2-fixes` — pending push (see commit log)
+**Common Checkpoint:** `integration/assembly-dec10` @ `f570a9ca1c6e0666534b46e17e3e2a17657b7076`
+**Alan's Provider Branch:** `integration/member1-baseline-provider` @ `47d0e6907c4afaa547dc4cf1f4d85375c690f6aa`
