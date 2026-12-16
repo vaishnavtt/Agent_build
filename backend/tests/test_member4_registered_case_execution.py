@@ -509,6 +509,63 @@ def test_contract_adapter_rejects_store_without_case_binding():
     assert store.claim_count == 0
 
 
+class ClaimOnlyStore:
+    """CONTRACT DOUBLE: atomic case claim but no provenance readback surface."""
+
+    def __init__(self):
+        self.inner = RegisteredCaseStore()
+
+    @property
+    def claims(self):
+        return self.inner.claims
+
+    @property
+    def persisted_reports(self):
+        return self.inner.persisted_reports
+
+    def claim(self, **kwargs):
+        return self.inner.claim(**kwargs)
+
+    def claim_registered_case(self, **kwargs):
+        return self.inner.claim_registered_case(**kwargs)
+
+    def persist_terminal(self, claim, report):
+        return self.inner.persist_terminal(claim, report)
+
+    def get_authorized_receipt(self, principal, execution_id):
+        return self.inner.get_authorized_receipt(principal, execution_id)
+
+
+def test_contract_store_without_provenance_fails_closed_before_claim():
+    store, runner = ClaimOnlyStore(), Runner()
+    with pytest.raises(ReceiptIntegrityError, match="provenance"):
+        run_case(store=store, revisions=RevisionReader(), runner=runner)
+    assert store.claims == {}
+    assert runner.dispatch_count == 0
+    assert store.persisted_reports == []
+
+
+def test_contract_adapter_requires_provenance_before_registered_claim():
+    store, runner = ClaimOnlyStore(), Runner()
+    adapter = Member4AuthorizedExecutionAdapter(
+        revisions=RevisionReader(), receipts=store, runner=runner
+    )
+    with pytest.raises(CaseBindingError, match="provenance"):
+        asyncio.run(
+            adapter.execute(
+                principal=OWNER,
+                workflow_id=WORKFLOW_ID,
+                workflow_revision_id=REVISION_ID,
+                idempotency_key=registered_case_idempotency_key(SCOPE, CASE_ID),
+                inputs=copy.deepcopy(PAYLOAD),
+                registered_case=RegisteredCaseBinding(CASE_ID, DEFINITION_DIGEST),
+            )
+        )
+    assert store.claims == {}
+    assert runner.dispatch_count == 0
+    assert store.persisted_reports == []
+
+
 # ---------------------------------------------------------------------------
 # B. Required / forbidden binding fields
 # ---------------------------------------------------------------------------
@@ -1744,21 +1801,23 @@ def test_contract_registered_case_rejects_candidate_revision():
 def test_contract_trusted_ordinary_key_with_injected_case_fields_rejected():
     # Reproduces the independent finding: a trusted ordinary execution row is
     # labelled with a matching case_id/definition_digest. The protected claim
-    # record still carries the ordinary key, so provenance cannot match.
+    # record still carries the registered-case key, so provenance cannot match
+    # the ordinary execution key.
     receipt = _receipt(
         execution_id=ORIGINAL_RUN,
         idempotency_key="ordinary-owner-key",
         case_id=CASE_ID,
         definition_digest=DEFINITION_DIGEST,
     )
-    store = ProtectedReceiptStore(receipt)
-    assertions = registered_assertions(store)
-    evaluator = CountingAssertionEvaluator(assertions._evaluator)
-    assertions._evaluator = evaluator
-
+    assertions, evaluator, recording, orchestrator = instrumented_entry(receipt)
     assert assertions.evaluate_registered(OWNER, SCOPE, DEFINITION) is None
-    assert evaluate_through_m5(store) is None
+    assert execute_instrumented(orchestrator) is None
     assert evaluator.calls == 0
+    assert recording.calls == []
+
+    store = ProtectedReceiptStore(receipt)
+    assert registered_assertions(store).evaluate_registered(OWNER, SCOPE, DEFINITION) is None
+    assert evaluate_through_m5(store) is None
     assert store.claim_calls == 0
     assert store.persist_calls == 0
 

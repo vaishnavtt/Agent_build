@@ -599,6 +599,13 @@ class Member4AuthorizedExecutionAdapter:
                 "The execution store cannot bind a registered case at claim time "
                 "(case_id/definition_digest persistence is unavailable)."
             )
+        if not callable(getattr(self._receipts, "get_registered_case_provenance", None)):
+            # Fail closed before claim/dispatch: a claim without authoritative
+            # claim-to-receipt provenance cannot support registered evidence.
+            raise CaseBindingError(
+                "The execution store cannot establish protected registered-case "
+                "claim provenance; refusing to claim or dispatch."
+            )
         return claim_registered_case(
             owner_id=owner_id,
             workflow_id=workflow_id,
@@ -656,6 +663,10 @@ class Member4AuthorizedExecutionAdapter:
             # Ordinary execution must leave both binding fields absent.
             raise CaseBindingError(
                 "An ordinary execution receipt cannot carry registered-case binding."
+            )
+        if registered_case is not None:
+            self._require_protected_provenance(
+                self._receipts, principal, receipt, registered_case, None
             )
         if expected_report is not None:
             expected_evidence = {

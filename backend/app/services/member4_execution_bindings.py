@@ -885,6 +885,11 @@ async def execute_registered_case(
             "Case-bound execution requires approved durable receipt binding "
             "(case_id/definition_digest persistence); refusing to dispatch."
         )
+    if not callable(getattr(receipts, "get_registered_case_provenance", None)):
+        raise ReceiptIntegrityError(
+            "Case-bound execution requires protected registered-case claim provenance; "
+            "refusing to dispatch."
+        )
     if revisions is None or not callable(
         getattr(revisions, "get_authorized_revision", None)
     ):

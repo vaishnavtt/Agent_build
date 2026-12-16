@@ -84,7 +84,11 @@ def get_registered_case_provenance(
 `idempotency_key`. The provider must return it only for the exact protected claim that
 produced the execution row. M4 never fabricates provenance from receipt fields or from an
 idempotency-key prefix. If the reader cannot supply provenance, registered receipt readback
-and assertion evaluation refuse the receipt. Ordinary receipt reading is unchanged.
+and assertion evaluation refuse the receipt. The same capability is required before a
+registered claim or dispatch: a store that implements `claim_registered_case` but not
+`get_registered_case_provenance` fails closed with no claim, no dispatch and no terminal
+persistence. Successful registered execution readback also requires matching protected
+provenance. Ordinary receipt reading is unchanged.
 
 ## 3. Member 4 validation sequence
 
@@ -209,7 +213,7 @@ that should not be present.
 
 ## 9. Test evidence
 
-`backend/tests/test_member4_registered_case_execution.py` — 121 contract tests covering valid
+`backend/tests/test_member4_registered_case_execution.py` — 123 contract tests covering valid
 claim, strict canonical digest rejection (uppercase, wrong length, whitespace, non-hex and
 matching malformed caller/provider values) with zero claims, zero dispatches and zero
 terminal persistence, missing/partial binding, ordinary-with-binding rejection (claim and

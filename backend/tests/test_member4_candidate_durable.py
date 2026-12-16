@@ -290,11 +290,12 @@ def test_candidate_replay_conflict_and_distinct_inputs(db_env):
     assert len(engine.calls) == 2
 
 
-def test_candidate_cross_user_and_unregistered_rejected(db_env):
+def test_candidate_cross_user_and_unregistered_rejected(db_env, monkeypatch):
     _e, SessionLocal = db_env
     alice, bob = make_principal("alice"), make_principal("bob")
     workflow_id, prod_rev = seed_production(SessionLocal, alice)
     candidate_id, _ = register_candidate(SessionLocal, alice, workflow_id, prod_rev, graph_snapshot(workflow_id))
+    counts = _count_provider_side_effects(monkeypatch)
     engine = CountingEngine()
     with pytest.raises(PermissionError):
         run_candidate(SessionLocal, bob, workflow_id, candidate_id, "bob-k", {"in1": "x"}, engine=engine)
@@ -302,14 +303,22 @@ def test_candidate_cross_user_and_unregistered_rejected(db_env):
         run_candidate(SessionLocal, alice, workflow_id, "unregistered-id", "k", {"in1": "x"}, engine=engine)
     with pytest.raises(PermissionError):  # production revision is not a candidate
         run_candidate(SessionLocal, alice, workflow_id, prod_rev, "k", {"in1": "x"}, engine=engine)
+    assert counts == {"claims": 0, "persistence": 0}
     assert engine.calls == []
+    session = SessionLocal()
+    try:
+        for key in ("bob-k", "k"):
+            assert session.query(WorkflowExecutionModel).filter_by(idempotency_key=key).count() == 0
+    finally:
+        session.close()
 
 
-def test_tampered_candidate_snapshot_rejected_pre_dispatch(db_env):
+def test_tampered_candidate_snapshot_rejected_pre_dispatch(db_env, monkeypatch):
     _e, SessionLocal = db_env
     alice = make_principal("alice")
     workflow_id, prod_rev = seed_production(SessionLocal, alice)
     candidate_id, _ = register_candidate(SessionLocal, alice, workflow_id, prod_rev, graph_snapshot(workflow_id))
+    counts = _count_provider_side_effects(monkeypatch)
     session = SessionLocal()
     try:
         rev = session.query(WorkflowRevisionModel).filter_by(id=candidate_id).one()
@@ -320,6 +329,7 @@ def test_tampered_candidate_snapshot_rejected_pre_dispatch(db_env):
     engine = CountingEngine()
     with pytest.raises(WorkflowRevisionUnavailable):
         run_candidate(SessionLocal, alice, workflow_id, candidate_id, "tamper-k", {"in1": "x"}, engine=engine)
+    assert counts == {"claims": 0, "persistence": 0}
     assert engine.calls == []
     session = SessionLocal()
     try:
@@ -389,10 +399,11 @@ def test_candidate_workflow_mismatch_rejected_with_zero_invocations(db_env, monk
     assert engine.calls == []
 
 
-def test_candidate_wrong_or_candidate_source_revision_rejected_pre_dispatch(db_env):
+def test_candidate_wrong_or_candidate_source_revision_rejected_pre_dispatch(db_env, monkeypatch):
     _e, SessionLocal = db_env
     alice = make_principal("alice")
     workflow_id, prod_rev = seed_production(SessionLocal, alice)
+    other_workflow_id, other_prod_rev = seed_production(SessionLocal, alice)
     snapshot = graph_snapshot(workflow_id)
     candidate_id, _ = register_candidate(SessionLocal, alice, workflow_id, prod_rev, snapshot)
     other_candidate, _ = register_candidate(SessionLocal, alice, workflow_id, prod_rev, snapshot)
@@ -406,9 +417,12 @@ def test_candidate_wrong_or_candidate_source_revision_rejected_pre_dispatch(db_e
         finally:
             session.close()
 
+    counts = _count_provider_side_effects(monkeypatch)
     for label, source_id in (
         ("missing", "11111111-1111-1111-1111-111111111111"),
         ("candidate", other_candidate),
+        ("other-workflow", other_prod_rev),
+        ("absent", None),
     ):
         set_source(source_id)
         engine = CountingEngine()
@@ -427,9 +441,11 @@ def test_candidate_wrong_or_candidate_source_revision_rejected_pre_dispatch(db_e
             )
         finally:
             session.close()
+    assert counts == {"claims": 0, "persistence": 0}
+    _ = other_workflow_id
 
 
-def test_candidate_baseline_must_match_authorized_source(db_env):
+def test_candidate_baseline_must_match_authorized_source(db_env, monkeypatch):
     _e, SessionLocal = db_env
     alice = make_principal("alice")
     workflow_id, prod_rev = seed_production(SessionLocal, alice)
@@ -437,6 +453,7 @@ def test_candidate_baseline_must_match_authorized_source(db_env):
         SessionLocal, alice, workflow_id, prod_rev, graph_snapshot(workflow_id)
     )
     other_baseline = {"baseline_id": "bl-other", "baseline_digest": "b" * 64}
+    counts = _count_provider_side_effects(monkeypatch)
     session = SessionLocal()
     try:
         rev = session.query(WorkflowRevisionModel).filter_by(id=candidate_id).one()
@@ -451,6 +468,7 @@ def test_candidate_baseline_must_match_authorized_source(db_env):
     engine = CountingEngine()
     with pytest.raises(WorkflowRevisionUnavailable):
         run_candidate(SessionLocal, alice, workflow_id, candidate_id, "baseline-k", {"in1": "x"}, engine=engine)
+    assert counts == {"claims": 0, "persistence": 0}
     assert engine.calls == []
     session = SessionLocal()
     try:
@@ -459,13 +477,14 @@ def test_candidate_baseline_must_match_authorized_source(db_env):
         session.close()
 
 
-def test_verified_candidate_rejected_pre_dispatch(db_env):
+def test_verified_candidate_rejected_pre_dispatch(db_env, monkeypatch):
     _e, SessionLocal = db_env
     alice = make_principal("alice")
     workflow_id, prod_rev = seed_production(SessionLocal, alice)
     candidate_id, _ = register_candidate(
         SessionLocal, alice, workflow_id, prod_rev, graph_snapshot(workflow_id)
     )
+    counts = _count_provider_side_effects(monkeypatch)
     session = SessionLocal()
     try:
         rev = session.query(WorkflowRevisionModel).filter_by(id=candidate_id).one()
@@ -476,6 +495,7 @@ def test_verified_candidate_rejected_pre_dispatch(db_env):
     engine = CountingEngine()
     with pytest.raises(PermissionError):
         run_candidate(SessionLocal, alice, workflow_id, candidate_id, "verified-k", {"in1": "x"}, engine=engine)
+    assert counts == {"claims": 0, "persistence": 0}
     assert engine.calls == []
     session = SessionLocal()
     try:
@@ -484,7 +504,7 @@ def test_verified_candidate_rejected_pre_dispatch(db_env):
         session.close()
 
 
-def test_unsafe_candidate_rejected_pre_claim(db_env):
+def test_unsafe_candidate_rejected_pre_claim(db_env, monkeypatch):
     _e, SessionLocal = db_env
     alice = make_principal("alice")
     workflow_id, prod_rev = seed_production(SessionLocal, alice)
@@ -495,9 +515,11 @@ def test_unsafe_candidate_rejected_pre_claim(db_env):
     candidate_id, _ = register_candidate(
         SessionLocal, alice, workflow_id, prod_rev, graph_snapshot(workflow_id, node_mutator=mutate)
     )
+    counts = _count_provider_side_effects(monkeypatch)
     engine = CountingEngine()
     with pytest.raises(PermissionError):
         run_candidate(SessionLocal, alice, workflow_id, candidate_id, "unsafe-k", {"in1": "x"}, engine=engine)
+    assert counts == {"claims": 0, "persistence": 0}
     assert engine.calls == []
     session = SessionLocal()
     try:
