@@ -565,7 +565,7 @@ export const WorkflowValidationPage: React.FC = () => {
           </div>
           <div className="flex gap-2">
             <ElevatedButton variant="secondary" size="sm" onClick={() => void generateReliabilityScenarios()} loading={isReliabilityGenerating}>Generate Scenarios</ElevatedButton>
-            <ElevatedButton variant="primary" size="sm" onClick={() => void runReliabilityLab()} loading={isReliabilityRunning} disabled={!reliabilityLab || reliabilityLab.lifecycle === 'STALE'}>Run Generated Scenarios</ElevatedButton>
+            <ElevatedButton variant="primary" size="sm" onClick={() => void runReliabilityLab()} loading={isReliabilityRunning} disabled={!reliabilityLab || reliabilityLab.totalScenarios === 0 || reliabilityLab.lifecycle === 'STALE'}>Run Generated Scenarios</ElevatedButton>
             <ElevatedButton variant="secondary" size="sm" onClick={() => void checkRegressionAvailability()}>Check Regression Evidence</ElevatedButton>
           </div>
         </div>
