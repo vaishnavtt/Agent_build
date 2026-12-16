@@ -28,6 +28,7 @@ from app.services.member4_execution_adapter import (
     RegisteredCaseBinding,
     RegisteredCaseReceiptReader,
     RegisteredClaimProvenance,
+    VerifiedReceiptEvidence,
     WorkflowRevisionUnavailable,
     _input_digest,
 )
@@ -1332,6 +1333,16 @@ def test_contract_ordinary_evaluation_remains_compatible_with_unbound_receipt():
 # evaluations and zero persistence attempts.
 
 
+class CountingProtectedReceiptStore(ProtectedReceiptStore):
+    def __init__(self, receipt, *, claim=None):
+        super().__init__(receipt, claim=claim)
+        self.reads = 0
+
+    def get_authorized_receipt(self, principal, execution_id):
+        self.reads += 1
+        return super().get_authorized_receipt(principal, execution_id)
+
+
 class CountingAssertionEvaluator:
     """Count real assertion evaluations so refusal cannot be masked by ``None``."""
 
@@ -2054,3 +2065,81 @@ def test_contract_complete_original_context_mismatch_rejected_without_side_effec
     ) is None
     assert evaluator.calls == 0
     assert recording.calls == []
+
+
+def test_contract_registered_reader_exposes_immutable_verified_evidence():
+    store = CountingProtectedReceiptStore(_receipt(execution_id=ORIGINAL_RUN))
+    reader = RegisteredCaseReceiptReader(
+        store, case_id=CASE_ID, definition_digest=DEFINITION_DIGEST
+    )
+    evidence = reader.read_verified_receipt(
+        OWNER, ORIGINAL_RUN,
+        definition_revision_id=DEFINITION.reference.definition_revision_id,
+    )
+    assert isinstance(evidence, VerifiedReceiptEvidence)
+    assert (
+        evidence.principal_id,
+        evidence.execution_id,
+        evidence.owner_id,
+        evidence.workflow_id,
+        evidence.workflow_revision_id,
+        evidence.terminal_status,
+        evidence.case_id,
+        evidence.definition_digest,
+    ) == ("owner", ORIGINAL_RUN, "owner", WORKFLOW_ID, REVISION_ID, "SUCCESS", CASE_ID, DEFINITION_DIGEST)
+    assert evidence.binding == RegisteredCaseBinding(
+        case_id=CASE_ID, definition_digest=DEFINITION_DIGEST
+    )
+    assert evidence.provenance is not None and evidence.provenance.case_id == CASE_ID
+    assert store.reads == 1
+
+    snapshot = evidence.receipt_snapshot()
+    snapshot.output_result["result"] = "tampered"
+    assert evidence.receipt_snapshot().output_result["result"] == EXPECTED
+    assert store._receipt.output_result["result"] == EXPECTED
+    assert evidence.is_intact() is True
+    # Existing reader surface is preserved unchanged.
+    assert reader.binding == RegisteredCaseBinding(
+        case_id=CASE_ID, definition_digest=DEFINITION_DIGEST
+    )
+    assert reader.get_authorized_receipt(OWNER, ORIGINAL_RUN).execution_id == ORIGINAL_RUN
+    assert reader.get_registered_case_provenance(OWNER, ORIGINAL_RUN).case_id == CASE_ID
+
+
+def test_contract_m5_reuses_one_verified_registered_evidence_snapshot():
+    store = CountingProtectedReceiptStore(_receipt(execution_id=ORIGINAL_RUN))
+    assertions = TerminalReceiptAssertions(store, evidence_source="member4_engine")
+    evidence = assertions.read_registered_evidence(OWNER, SCOPE, DEFINITION)
+    assert store.reads == 1
+    result = assertions.evaluate_registered_evidence(OWNER, SCOPE, DEFINITION, evidence)
+    assert result is not None and result.passed is True
+    assert result.execution_id == ORIGINAL_RUN
+    assert store.reads == 1
+    # The same verified snapshot cannot be reused for another definition.
+    assert assertions.evaluate_registered_evidence(
+        OWNER, SCOPE, make_definition("case-2"), evidence
+    ) is None
+    assert store.reads == 1
+    # Nor can it stand in for another execution/scope.
+    assert assertions.evaluate_registered_evidence(
+        OWNER, SCOPE.model_copy(update={"execution_run_id": "other-run"}), DEFINITION, evidence
+    ) is None
+    assert store.reads == 1
+
+
+def test_contract_verified_evidence_cannot_be_constructed_outside_member4_adapter():
+    receipt = _receipt(execution_id=ORIGINAL_RUN)
+    with pytest.raises(TypeError):
+        VerifiedReceiptEvidence(
+            principal_id=OWNER.principal_id,
+            execution_id=ORIGINAL_RUN,
+            owner_id=OWNER.principal_id,
+            workflow_id=WORKFLOW_ID,
+            workflow_revision_id=REVISION_ID,
+            idempotency_key=receipt.idempotency_key,
+            input_digest=receipt.input_digest,
+            terminal_status="SUCCESS",
+            evidence_digest="0" * 64,
+            binding=RegisteredCaseBinding(case_id=CASE_ID, definition_digest=DEFINITION_DIGEST),
+            _receipt=receipt,
+        )

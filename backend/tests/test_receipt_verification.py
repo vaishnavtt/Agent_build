@@ -609,3 +609,58 @@ def test_registered_lookup_rejects_noncanonical_provider_digests(setup, field, b
     assert RegisteredTestCaseLookup(setup.readers).resolve_registered_case(setup.principal, setup.scope,
         baseline_id=baseline_id, baseline_digest=baseline_digest, case_id=setup.failed.case.test_case_id,
         definition_digest=supplied_definition) is None
+
+
+class _CountingFlippingReaders:
+    """Return SUCCESS on the first read and a substituted FAILED receipt later."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.reads = {}
+
+    def get_authorized_receipt(self, principal, execution_id):
+        count = self.reads.get(execution_id, 0) + 1
+        self.reads[execution_id] = count
+        receipt = self._inner.get_authorized_receipt(principal, execution_id)
+        if receipt is None:
+            return None
+        if execution_id == "candidate-run" and count > 1:
+            return replace(
+                receipt,
+                status="FAILED",
+                output_result={"text": "substituted", "format": "plain"},
+            )
+        return receipt
+
+    def get_registered_case_provenance(self, principal, execution_id):
+        return self._inner.get_registered_case_provenance(principal, execution_id)
+
+    def get_baseline(self, principal, scope):
+        return self._inner.get_baseline(principal, scope)
+
+    def get_candidate_run(self, principal, scope, candidate_revision_id):
+        return self._inner.get_candidate_run(principal, scope, candidate_revision_id)
+
+
+def test_verification_uses_one_evidence_snapshot_for_status_and_assertions(setup):
+    readers = _CountingFlippingReaders(setup.readers)
+    assertions = TerminalReceiptAssertions(readers, evidence_source="injected_fixture")
+    verifier = ReceiptBackedRecoveryVerification(
+        setup.principal, readers, assertions,
+        case_runs=SimpleNamespace(get_case_runs=lambda *_: setup.cases),
+    )
+    evidence = verifier.verify(setup.candidate, setup.baseline)
+    assert evidence is not None
+    assert evidence.result.status is VerificationStatus.PASSED
+    # One read per execution; no second fetch can substitute a different receipt.
+    assert readers.reads == {
+        "original-run": 1,
+        "candidate-run": 1,
+        "original-regression": 1,
+        "candidate-regression": 1,
+    }
+
+
+def test_verification_requires_case_run_associations(setup):
+    verifier = ReceiptBackedRecoveryVerification(setup.principal, setup.readers, setup.assertions)
+    assert verifier.verify(setup.candidate, setup.baseline) is None

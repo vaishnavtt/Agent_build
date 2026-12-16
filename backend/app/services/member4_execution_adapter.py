@@ -6,7 +6,7 @@ import copy
 import hashlib
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Mapping, Protocol
 
@@ -329,6 +329,23 @@ class RegisteredCaseReceiptReader:
             )
         return reader(principal, execution_id)
 
+    def read_verified_receipt(
+        self,
+        principal: HostPrincipal,
+        execution_id: str,
+        *,
+        definition_revision_id: str | None = None,
+    ) -> "VerifiedReceiptEvidence":
+        """Return one immutable verified receipt snapshot for this reader's binding."""
+        return Member4AuthorizedExecutionAdapter.read_registered_case_evidence(
+            self,
+            principal=principal,
+            execution_id=execution_id,
+            case_id=self._binding.case_id,
+            definition_digest=self._binding.definition_digest,
+            definition_revision_id=definition_revision_id,
+        )
+
 
 _TERMINAL_STATUSES = frozenset({"SUCCESS", "FAILED", "REJECTED", "CANCELLED"})
 
@@ -412,6 +429,306 @@ def _receipt_case_binding(receipt: Any) -> tuple[str | None, str | None]:
             "The authorized receipt has an invalid registered-case binding."
         )
     return case_id, definition_digest
+
+
+_RECEIPT_EVIDENCE_FIELDS = (
+    "execution_id",
+    "owner_id",
+    "workflow_id",
+    "workflow_revision_id",
+    "idempotency_key",
+    "input_digest",
+    "status",
+    "is_trusted",
+    "output_result",
+    "error_message",
+    "error_code",
+    "failed_node_id",
+    "node_logs",
+    "metrics",
+)
+_OPTIONAL_RECEIPT_EVIDENCE_FIELDS = frozenset({"error_message", "error_code", "failed_node_id"})
+_PROVENANCE_EVIDENCE_FIELDS = (
+    "claim_id",
+    "execution_id",
+    "owner_id",
+    "workflow_id",
+    "workflow_revision_id",
+    "baseline_id",
+    "baseline_digest",
+    "case_id",
+    "definition_revision_id",
+    "definition_digest",
+    "input_digest",
+    "idempotency_key",
+)
+
+
+def _verified_receipt_evidence_payload(
+    principal_id: str,
+    receipt: PersistedExecutionReceipt,
+    binding: RegisteredCaseBinding | None,
+    provenance: RegisteredClaimProvenance | None,
+) -> dict[str, Any]:
+    receipt_payload: dict[str, Any] = {}
+    for name in _RECEIPT_EVIDENCE_FIELDS:
+        if name == "status":
+            receipt_payload[name] = _status_value(receipt.status)
+            continue
+        value = getattr(receipt, name, _MISSING_TRUST)
+        if value is _MISSING_TRUST:
+            if name in _OPTIONAL_RECEIPT_EVIDENCE_FIELDS:
+                value = None
+            else:
+                raise ReceiptIntegrityError(
+                    "The authorized receipt evidence is incomplete."
+                )
+        receipt_payload[name] = _evidence_value(value)
+    provenance_payload = None
+    if provenance is not None:
+        provenance_payload = {}
+        for name in _PROVENANCE_EVIDENCE_FIELDS:
+            value = getattr(provenance, name, _MISSING_TRUST)
+            if value is _MISSING_TRUST:
+                raise CaseBindingError(
+                    "Protected registered-case claim provenance is incomplete."
+                )
+            provenance_payload[name] = _evidence_value(value)
+    return {
+        "principal_id": principal_id,
+        "receipt": receipt_payload,
+        "case_binding": None
+        if binding is None
+        else {
+            "case_id": binding.case_id,
+            "definition_digest": binding.definition_digest,
+        },
+        "provenance": provenance_payload,
+    }
+
+
+def _verified_receipt_evidence_digest(
+    principal_id: str,
+    receipt: PersistedExecutionReceipt,
+    binding: RegisteredCaseBinding | None,
+    provenance: RegisteredClaimProvenance | None,
+) -> str:
+    payload = _verified_receipt_evidence_payload(
+        principal_id, receipt, binding, provenance
+    )
+    try:
+        encoded = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError):
+        raise ReceiptIntegrityError(
+            "The authorized receipt evidence cannot be canonically fingerprinted."
+        ) from None
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+_VERIFIED_EVIDENCE_ISSUER = object()
+
+
+@dataclass(frozen=True)
+class VerifiedReceiptEvidence:
+    """One immutable, isolated, canonically fingerprinted terminal receipt.
+
+    Candidate status validation and assertion evaluation must consume the same
+    object. The public fields are validated against the isolated receipt, the
+    receipt itself is only exposed through :meth:`receipt_snapshot`, and the
+    digest pins the receipt, case binding, provenance and principal together.
+    Instances are issued only by the Member 4 adapter read paths.
+    """
+
+    principal_id: str
+    execution_id: str
+    owner_id: str
+    workflow_id: str
+    workflow_revision_id: str
+    idempotency_key: str
+    input_digest: str
+    terminal_status: str
+    evidence_digest: str
+    binding: RegisteredCaseBinding | None
+    _receipt: PersistedExecutionReceipt = field(repr=False, compare=False)
+    _provenance: RegisteredClaimProvenance | None = field(
+        default=None, repr=False, compare=False
+    )
+    _issuer: object = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._issuer is not _VERIFIED_EVIDENCE_ISSUER:
+            raise TypeError(
+                "Verified receipt evidence must be issued by the Member 4 adapter."
+            )
+        try:
+            receipt = copy.deepcopy(self._receipt)
+            provenance = copy.deepcopy(self._provenance)
+        except Exception:
+            raise ReceiptIntegrityError(
+                "The authorized receipt evidence cannot be isolated."
+            ) from None
+        object.__setattr__(self, "_receipt", receipt)
+        object.__setattr__(self, "_provenance", provenance)
+
+        status = _status_value(receipt.status)
+        if status not in _TERMINAL_STATUSES:
+            raise ReceiptIntegrityError(
+                "Only a trusted terminal receipt can be verified evidence."
+            )
+        if getattr(receipt, "is_trusted", _MISSING_TRUST) is not True:
+            raise ReceiptIntegrityError(
+                "The authorized receipt is not trusted terminal evidence."
+            )
+        if (
+            self.principal_id != receipt.owner_id
+            or self.owner_id != receipt.owner_id
+            or self.execution_id != receipt.execution_id
+            or self.workflow_id != receipt.workflow_id
+            or self.workflow_revision_id != receipt.workflow_revision_id
+            or self.idempotency_key != receipt.idempotency_key
+            or self.input_digest != receipt.input_digest
+            or self.terminal_status != status
+        ):
+            raise ReceiptIntegrityError(
+                "Verified receipt evidence fields do not match the receipt snapshot."
+            )
+        receipt_binding = _receipt_case_binding(receipt)
+        actual_binding = (
+            (None, None)
+            if self.binding is None
+            else (self.binding.case_id, self.binding.definition_digest)
+        )
+        if actual_binding != receipt_binding:
+            raise CaseBindingError(
+                "Verified receipt evidence binding does not match the receipt."
+            )
+        if (self.binding is None) != (provenance is None):
+            raise CaseBindingError(
+                "Verified receipt evidence provenance does not match its case binding."
+            )
+        if provenance is not None:
+            if (
+                getattr(provenance, "execution_id", None) != receipt.execution_id
+                or getattr(provenance, "owner_id", None) != receipt.owner_id
+                or getattr(provenance, "workflow_id", None) != receipt.workflow_id
+                or getattr(provenance, "workflow_revision_id", None)
+                != receipt.workflow_revision_id
+                or getattr(provenance, "input_digest", None) != receipt.input_digest
+                or getattr(provenance, "idempotency_key", None)
+                != receipt.idempotency_key
+                or getattr(provenance, "case_id", None) != self.binding.case_id
+                or getattr(provenance, "definition_digest", None)
+                != self.binding.definition_digest
+            ):
+                raise CaseBindingError(
+                    "Protected claim provenance does not match the verified receipt."
+                )
+        expected_digest = _verified_receipt_evidence_digest(
+            self.principal_id, receipt, self.binding, provenance
+        )
+        if self.evidence_digest != expected_digest:
+            raise ReceiptIntegrityError(
+                "Verified receipt evidence fingerprint does not match its contents."
+            )
+
+    @property
+    def status(self) -> str:
+        return self.terminal_status
+
+    @property
+    def case_id(self) -> str | None:
+        return None if self.binding is None else self.binding.case_id
+
+    @property
+    def definition_digest(self) -> str | None:
+        return None if self.binding is None else self.binding.definition_digest
+
+    @property
+    def provenance(self) -> RegisteredClaimProvenance | None:
+        if not self.is_intact():
+            raise ReceiptIntegrityError(
+                "Verified receipt evidence failed its integrity check."
+            )
+        return copy.deepcopy(self._provenance)
+
+    @property
+    def receipt(self) -> PersistedExecutionReceipt:
+        return self.receipt_snapshot()
+
+    def is_intact(self) -> bool:
+        try:
+            if self._issuer is not _VERIFIED_EVIDENCE_ISSUER:
+                return False
+            receipt = self._receipt
+            if (
+                self.principal_id != receipt.owner_id
+                or self.owner_id != receipt.owner_id
+                or self.execution_id != receipt.execution_id
+                or self.workflow_id != receipt.workflow_id
+                or self.workflow_revision_id != receipt.workflow_revision_id
+                or self.idempotency_key != receipt.idempotency_key
+                or self.input_digest != receipt.input_digest
+                or self.terminal_status != _status_value(receipt.status)
+            ):
+                return False
+            actual_binding = (
+                (None, None)
+                if self.binding is None
+                else (self.binding.case_id, self.binding.definition_digest)
+            )
+            if actual_binding != _receipt_case_binding(receipt):
+                return False
+            return self.evidence_digest == _verified_receipt_evidence_digest(
+                self.principal_id, receipt, self.binding, self._provenance
+            )
+        except Exception:
+            return False
+
+    def receipt_snapshot(self) -> PersistedExecutionReceipt:
+        if not self.is_intact():
+            raise ReceiptIntegrityError(
+                "Verified receipt evidence failed its integrity check."
+            )
+        try:
+            return copy.deepcopy(self._receipt)
+        except Exception:
+            raise ReceiptIntegrityError(
+                "The authorized receipt evidence cannot be isolated."
+            ) from None
+
+
+def _build_verified_receipt_evidence(
+    *,
+    principal_id: str,
+    receipt: PersistedExecutionReceipt,
+    binding: RegisteredCaseBinding | None,
+    provenance: RegisteredClaimProvenance | None,
+) -> VerifiedReceiptEvidence:
+    receipt_copy = copy.deepcopy(receipt)
+    digest = _verified_receipt_evidence_digest(
+        principal_id, receipt_copy, binding, provenance
+    )
+    return VerifiedReceiptEvidence(
+        principal_id=principal_id,
+        execution_id=receipt_copy.execution_id,
+        owner_id=receipt_copy.owner_id,
+        workflow_id=receipt_copy.workflow_id,
+        workflow_revision_id=receipt_copy.workflow_revision_id,
+        idempotency_key=receipt_copy.idempotency_key,
+        input_digest=receipt_copy.input_digest,
+        terminal_status=_status_value(receipt_copy.status),
+        evidence_digest=digest,
+        binding=binding,
+        _receipt=receipt_copy,
+        _provenance=provenance,
+        _issuer=_VERIFIED_EVIDENCE_ISSUER,
+    )
 
 
 
@@ -745,6 +1062,80 @@ class Member4AuthorizedExecutionAdapter:
             ) from None
 
     @classmethod
+    def read_terminal_evidence(
+        cls,
+        reader: AuthorizedReceiptReader,
+        *,
+        principal: HostPrincipal,
+        execution_id: str,
+    ) -> VerifiedReceiptEvidence:
+        """Read one verified terminal evidence snapshot.
+
+        Ordinary unbound receipts remain supported for historical compatibility.
+        A case-bound receipt must also have protected registered-case claim
+        provenance, so a relabelled ordinary row cannot become registered evidence.
+        """
+        receipt = cls.read_terminal_receipt(
+            reader, principal=principal, execution_id=execution_id
+        )
+        case_id, definition_digest = _receipt_case_binding(receipt)
+        if case_id is None:
+            return _build_verified_receipt_evidence(
+                principal_id=principal.principal_id,
+                receipt=receipt,
+                binding=None,
+                provenance=None,
+            )
+        binding = RegisteredCaseBinding(
+            case_id=case_id, definition_digest=definition_digest
+        )
+        provenance = cls._require_protected_provenance(
+            reader, principal, receipt, binding, None
+        )
+        return _build_verified_receipt_evidence(
+            principal_id=principal.principal_id,
+            receipt=receipt,
+            binding=binding,
+            provenance=provenance,
+        )
+
+    @classmethod
+    def read_registered_case_evidence(
+        cls,
+        reader: AuthorizedReceiptReader,
+        *,
+        principal: HostPrincipal,
+        execution_id: str,
+        case_id: str,
+        definition_digest: str,
+        definition_revision_id: str | None = None,
+    ) -> VerifiedReceiptEvidence:
+        """Read one verified registered-case receipt evidence snapshot."""
+        expected = RegisteredCaseBinding(
+            case_id=case_id, definition_digest=definition_digest
+        )
+        evidence = cls.read_terminal_evidence(
+            reader, principal=principal, execution_id=execution_id
+        )
+        if evidence.binding != expected:
+            raise CaseBindingError(
+                "The authorized receipt is not bound to the requested registered case."
+            )
+        provenance = evidence.provenance
+        if provenance is None:
+            raise CaseBindingError(
+                "Protected registered-case claim provenance is unavailable."
+            )
+        if (
+            definition_revision_id is not None
+            and provenance.definition_revision_id != definition_revision_id
+        ):
+            raise CaseBindingError(
+                "Protected definition revision does not match the requested definition."
+            )
+        return evidence
+
+    @classmethod
     def read_registered_case_receipt(
         cls,
         reader: AuthorizedReceiptReader,
@@ -764,18 +1155,15 @@ class Member4AuthorizedExecutionAdapter:
         cannot establish that provenance fails closed. Restart-safe: the
         binding and provenance are re-read from durable state; no write occurs.
         """
-        expected = RegisteredCaseBinding(case_id=case_id, definition_digest=definition_digest)
-        receipt = cls.read_terminal_receipt(
-            reader, principal=principal, execution_id=execution_id
+        evidence = cls.read_registered_case_evidence(
+            reader,
+            principal=principal,
+            execution_id=execution_id,
+            case_id=case_id,
+            definition_digest=definition_digest,
+            definition_revision_id=definition_revision_id,
         )
-        if _receipt_case_binding(receipt) != (expected.case_id, expected.definition_digest):
-            raise CaseBindingError(
-                "The authorized receipt is not bound to the requested registered case."
-            )
-        cls._require_protected_provenance(
-            reader, principal, receipt, expected, definition_revision_id
-        )
-        return receipt
+        return evidence.receipt_snapshot()
 
     @staticmethod
     def _require_protected_provenance(
@@ -784,7 +1172,7 @@ class Member4AuthorizedExecutionAdapter:
         receipt: PersistedExecutionReceipt,
         expected: RegisteredCaseBinding,
         definition_revision_id: str | None,
-    ) -> None:
+    ) -> RegisteredClaimProvenance:
         provenance_reader = getattr(reader, "get_registered_case_provenance", None)
         if not callable(provenance_reader):
             raise CaseBindingError(
@@ -833,6 +1221,7 @@ class Member4AuthorizedExecutionAdapter:
             raise CaseBindingError(
                 "Protected definition revision does not match the requested definition."
             )
+        return provenance
 
     @staticmethod
     def _subject_id(principal: HostPrincipal) -> str:

@@ -13,6 +13,9 @@ from app.services.member4_execution_adapter import (
     HostPrincipal,
     Member4AuthorizedExecutionAdapter,
     PersistedExecutionReceipt,
+    RegisteredCaseBinding,
+    RegisteredCaseReceiptReader,
+    VerifiedReceiptEvidence,
     _input_digest,
     _status_value,
 )
@@ -143,44 +146,169 @@ class TerminalReceiptAssertions:
         except _EVIDENCE_ERRORS:
             return None
 
+    def read_terminal_evidence(
+        self, principal: HostPrincipal, scope: RecoveryScope,
+    ) -> VerifiedReceiptEvidence:
+        """Read one verified terminal evidence snapshot for this scope."""
+        evidence = Member4AuthorizedExecutionAdapter.read_terminal_evidence(
+            self._receipts, principal=principal, execution_id=scope.execution_run_id,
+        )
+        if (evidence.workflow_id, evidence.workflow_revision_id) != (
+            scope.workflow_id, scope.workflow_revision_id,
+        ):
+            raise ValueError("Execution receipt is outside the requested workflow revision.")
+        return evidence
+
+    def read_registered_evidence(
+        self,
+        principal: HostPrincipal,
+        scope: RecoveryScope,
+        definition: ImmutableTestDefinition,
+    ) -> VerifiedReceiptEvidence:
+        """Compose the existing ``RegisteredCaseReceiptReader`` for M5 evidence."""
+        reader = RegisteredCaseReceiptReader(
+            self._receipts,
+            case_id=definition.case.test_case_id,
+            definition_digest=definition.digest,
+        )
+        evidence = reader.read_verified_receipt(
+            principal,
+            scope.execution_run_id,
+            definition_revision_id=definition.reference.definition_revision_id,
+        )
+        if (evidence.workflow_id, evidence.workflow_revision_id) != (
+            scope.workflow_id, scope.workflow_revision_id,
+        ):
+            raise ValueError("Execution receipt is outside the requested workflow revision.")
+        return evidence
+
+    @staticmethod
+    def _evidence_matches_scope(
+        principal: HostPrincipal,
+        scope: RecoveryScope,
+        evidence: VerifiedReceiptEvidence,
+    ) -> bool:
+        if not isinstance(evidence, VerifiedReceiptEvidence) or not evidence.is_intact():
+            return False
+        if getattr(principal, "is_authenticated", False) is not True:
+            return False
+        if getattr(principal, "principal_id", None) != evidence.principal_id:
+            return False
+        return (
+            evidence.execution_id == scope.execution_run_id
+            and evidence.owner_id == evidence.principal_id
+            and evidence.workflow_id == scope.workflow_id
+            and evidence.workflow_revision_id == scope.workflow_revision_id
+        )
+
+    def _evaluate_checked(
+        self,
+        scope: RecoveryScope,
+        definition: ImmutableTestDefinition,
+        receipt: PersistedExecutionReceipt,
+        *,
+        case_binding: str,
+    ) -> TerminalAssertionEvidence | None:
+        scope_snapshot = copy.deepcopy(scope)
+        definition_snapshot = copy.deepcopy(definition)
+        receipt_snapshot = copy.deepcopy(receipt)
+        evidence = self._evaluate(scope, definition, receipt, case_binding=case_binding)
+        if evidence is None or not (
+            _same_evidence_value(scope, scope_snapshot)
+            and _same_evidence_value(definition, definition_snapshot)
+            and _same_evidence_value(receipt, receipt_snapshot)
+        ):
+            return None
+        return evidence
+
     def evaluate_registered(
         self, principal: HostPrincipal, scope: RecoveryScope, definition: ImmutableTestDefinition,
     ) -> TerminalAssertionEvidence | None:
         """Evaluate only a receipt that passed the Member 4 registered-case gate.
 
-        Reads through ``read_registered_case_receipt`` so the exact case and
-        definition binding is enforced by Member 4 itself, regardless of which
+        Reads through ``RegisteredCaseReceiptReader`` composition so the exact
+        case and definition binding, protected provenance and one immutable
+        evidence snapshot are enforced by Member 4 itself, regardless of which
         authorized reader the host configured. A general authorized reader
         alone therefore cannot satisfy this path, and an ordinary/unbound,
         partial or differently bound receipt is refused.
         """
         try:
-            receipt = Member4AuthorizedExecutionAdapter.read_registered_case_receipt(
-                self._receipts,
-                principal=principal,
-                execution_id=scope.execution_run_id,
+            evidence = self.read_registered_evidence(principal, scope, definition)
+            return self.evaluate_registered_evidence(principal, scope, definition, evidence)
+        except _EVIDENCE_ERRORS:
+            return None
+
+    def evaluate_registered_evidence(
+        self,
+        principal: HostPrincipal,
+        scope: RecoveryScope,
+        definition: ImmutableTestDefinition,
+        evidence: VerifiedReceiptEvidence,
+    ) -> TerminalAssertionEvidence | None:
+        """Evaluate registered assertions against one already verified evidence object."""
+        try:
+            if not self._evidence_matches_scope(principal, scope, evidence):
+                return None
+            expected = RegisteredCaseBinding(
                 case_id=definition.case.test_case_id,
                 definition_digest=definition.digest,
-                definition_revision_id=definition.reference.definition_revision_id,
             )
-            if (receipt.workflow_id, receipt.workflow_revision_id) != (
-                scope.workflow_id,
-                scope.workflow_revision_id,
-            ):
-                raise ValueError(
-                    "Execution receipt is outside the requested workflow revision."
-                )
-            scope_snapshot = copy.deepcopy(scope)
-            definition_snapshot = copy.deepcopy(definition)
-            receipt_snapshot = copy.deepcopy(receipt)
-            evidence = self._evaluate(scope, definition, receipt, case_binding="required")
-            if evidence is None or not (
-                _same_evidence_value(scope, scope_snapshot)
-                and _same_evidence_value(definition, definition_snapshot)
-                and _same_evidence_value(receipt, receipt_snapshot)
+            if evidence.binding != expected:
+                return None
+            provenance = evidence.provenance
+            if (
+                provenance is None
+                or provenance.definition_revision_id
+                != definition.reference.definition_revision_id
+                or provenance.case_id != expected.case_id
+                or provenance.definition_digest != expected.definition_digest
             ):
                 return None
-            return evidence
+            receipt = evidence.receipt_snapshot()
+            return self._evaluate_checked(
+                scope, definition, receipt, case_binding="required"
+            )
+        except _EVIDENCE_ERRORS:
+            return None
+
+    def evaluate_evidence(
+        self,
+        principal: HostPrincipal,
+        scope: RecoveryScope,
+        definition: ImmutableTestDefinition,
+        evidence: VerifiedReceiptEvidence,
+        *,
+        case_binding: str = "match_if_present",
+    ) -> TerminalAssertionEvidence | None:
+        """Evaluate against the exact verified evidence snapshot used for status validation."""
+        try:
+            if case_binding not in ("match_if_present", "required"):
+                raise ValueError("Unknown registered-case binding policy.")
+            if not self._evidence_matches_scope(principal, scope, evidence):
+                return None
+            expected = RegisteredCaseBinding(
+                case_id=definition.case.test_case_id,
+                definition_digest=definition.digest,
+            )
+            if evidence.binding is not None:
+                if evidence.binding != expected:
+                    return None
+                provenance = evidence.provenance
+                if (
+                    provenance is None
+                    or provenance.definition_revision_id
+                    != definition.reference.definition_revision_id
+                    or provenance.case_id != expected.case_id
+                    or provenance.definition_digest != expected.definition_digest
+                ):
+                    return None
+            elif case_binding == "required":
+                return None
+            receipt = evidence.receipt_snapshot()
+            return self._evaluate_checked(
+                scope, definition, receipt, case_binding=case_binding
+            )
         except _EVIDENCE_ERRORS:
             return None
 
@@ -379,9 +507,30 @@ class ReceiptBackedRecoveryVerification:
             workflow_revision_id=candidate.revision_id,
             execution_run_id=execution.run_id,
         )
-        original_receipt = self._assertions._read(self._principal, scope)
-        candidate_receipt = self._assertions._read(self._principal, candidate_scope)
-        actual_status = _status_value(candidate_receipt.status)
+
+        evidence_cache: dict[tuple[str, str, str], VerifiedReceiptEvidence] = {}
+
+        def read_evidence(evidence_scope: RecoveryScope) -> VerifiedReceiptEvidence:
+            key = (
+                evidence_scope.workflow_id,
+                evidence_scope.workflow_revision_id,
+                evidence_scope.execution_run_id,
+            )
+            cached = evidence_cache.get(key)
+            if cached is not None:
+                if (cached.workflow_id, cached.workflow_revision_id, cached.execution_id) != key:
+                    raise ValueError("Cached receipt evidence is outside the requested scope.")
+                return cached
+            evidence = self._assertions.read_terminal_evidence(self._principal, evidence_scope)
+            evidence_cache[key] = evidence
+            return evidence
+
+        try:
+            original_top_evidence = read_evidence(scope)
+            candidate_evidence = read_evidence(candidate_scope)
+        except _EVIDENCE_ERRORS:
+            return None
+        actual_status = candidate_evidence.terminal_status
         if actual_status not in _SUPPORTED_TERMINAL_STATES:
             return None
         receipt_status = VerificationStatus.PASSED if actual_status == "SUCCESS" else VerificationStatus.FAILED
@@ -396,54 +545,58 @@ class ReceiptBackedRecoveryVerification:
                 or set(definitions) != expected):
             return None
 
-        case_runs = None
+        # M5 requires authoritative per-case associations for every failed and
+        # regression case. Without them, fail closed instead of reusing top-level runs.
+        if self._case_runs is None:
+            return None
         original_graph_digest = fingerprint(read_graph(record.original))
-        if self._case_runs is not None:
-            case_runs = self._case_runs.get_case_runs(self._principal, scope, record)
-            if case_runs is None or set(case_runs) != expected:
-                return None
+        case_runs = self._case_runs.get_case_runs(self._principal, scope, record)
+        if case_runs is None or set(case_runs) != expected:
+            return None
 
-        case_run_ids = None if case_runs is None else {}
+        case_run_ids = {}
         assertion_receipts = []
         expected_assertions = {}
         for definition in registered.definitions:
             original_scope = scope
             rerun_scope = candidate_scope
-            original_evidence = original_receipt
-            rerun_evidence = candidate_receipt
-            if case_runs is not None:
-                case_record = case_runs[definition.reference]
-                if (case_record.recovery_scope != scope or case_record.test != definition.reference
-                        or case_record.definition_digest != definition.digest
-                        or case_record.requirements_reference != registered.requirements_reference
-                        or case_record.original_graph_digest != original_graph_digest):
-                    return None
-                case_run = case_record.run
-                original_scope = case_run.original_scope
-                if (original_scope.workflow_id != scope.workflow_id
-                        or original_scope.workflow_revision_id != scope.workflow_revision_id
-                        or case_run.candidate != record.candidate):
-                    return None
-                verified_run = check_registered_candidate_run(
-                    original_scope, record.original, candidate,
-                    subject_id=subject, lookup=lambda *_: case_run,
-                )
-                if verified_run is None or verified_run.run_id == scope.execution_run_id:
-                    return None
-                rerun_scope = candidate_scope.model_copy(update={"execution_run_id": verified_run.run_id})
-                original_evidence = self._assertions._read(self._principal, original_scope)
-                rerun_evidence = self._assertions._read(self._principal, rerun_scope)
-                actual = _status_value(rerun_evidence.status)
-                expected_status = "SUCCESS" if verified_run.status == VerificationStatus.PASSED else "FAILED"
-                if actual != expected_status:
-                    return None
-                case_run_ids[definition.reference.test_id] = verified_run.run_id
-            original = self._assertions._evaluate(
-                original_scope, definition, original_evidence,
+            original_evidence = original_top_evidence
+            rerun_evidence = candidate_evidence
+            case_record = case_runs[definition.reference]
+            if (case_record.recovery_scope != scope or case_record.test != definition.reference
+                    or case_record.definition_digest != definition.digest
+                    or case_record.requirements_reference != registered.requirements_reference
+                    or case_record.original_graph_digest != original_graph_digest):
+                return None
+            case_run = case_record.run
+            original_scope = case_run.original_scope
+            if (original_scope.workflow_id != scope.workflow_id
+                    or original_scope.workflow_revision_id != scope.workflow_revision_id
+                    or case_run.candidate != record.candidate):
+                return None
+            verified_run = check_registered_candidate_run(
+                original_scope, record.original, candidate,
+                subject_id=subject, lookup=lambda *_: case_run,
+            )
+            if verified_run is None or verified_run.run_id == scope.execution_run_id:
+                return None
+            rerun_scope = candidate_scope.model_copy(update={"execution_run_id": verified_run.run_id})
+            try:
+                original_evidence = read_evidence(original_scope)
+                rerun_evidence = read_evidence(rerun_scope)
+            except _EVIDENCE_ERRORS:
+                return None
+            actual = rerun_evidence.terminal_status
+            expected_status = "SUCCESS" if verified_run.status == VerificationStatus.PASSED else "FAILED"
+            if actual != expected_status:
+                return None
+            case_run_ids[definition.reference.test_id] = verified_run.run_id
+            original = self._assertions.evaluate_evidence(
+                self._principal, original_scope, definition, original_evidence,
                 case_binding="match_if_present",
             )
-            rerun = self._assertions._evaluate(
-                rerun_scope, definition, rerun_evidence,
+            rerun = self._assertions.evaluate_evidence(
+                self._principal, rerun_scope, definition, rerun_evidence,
                 case_binding="match_if_present",
             )
             if original is None or rerun is None or original.passed != (definition.reference in regression):
