@@ -50,6 +50,7 @@ from app.services.reliability.execution_adapter import (
     ExecutionResult,
     validate_execution_evidence,
 )
+from app.services.reliability.orchestration import ReliabilityOrchestrator
 from app.services.testing.definition_digest import compute_test_definition_digest
 from app.services.testing.registered_case_registry import RegisteredTestCaseLookup
 
@@ -749,7 +750,9 @@ def test_contract_unauthenticated_principal_denied_before_claim():
 def test_contract_m5_assertion_rejects_receipt_bound_to_other_case():
     store = ReceiptOnlyStore(_receipt(execution_id=ORIGINAL_RUN, case_id="case-other"))
     assertions = TerminalReceiptAssertions(store, evidence_source="member4_engine")
-    assert assertions.evaluate(OWNER, SCOPE, DEFINITION) is None
+    # The registered entry point enforces the binding even though the configured
+    # reader is only a general authorized reader.
+    assert assertions.evaluate_registered(OWNER, SCOPE, DEFINITION) is None
 
 
 def test_contract_m5_assertion_rejects_receipt_bound_to_other_definition():
@@ -757,7 +760,7 @@ def test_contract_m5_assertion_rejects_receipt_bound_to_other_definition():
         _receipt(execution_id=ORIGINAL_RUN, definition_digest="c" * 64)
     )
     assertions = TerminalReceiptAssertions(store, evidence_source="member4_engine")
-    assert assertions.evaluate(OWNER, SCOPE, DEFINITION) is None
+    assert assertions.evaluate_registered(OWNER, SCOPE, DEFINITION) is None
 
 
 def test_contract_m5_assertion_uses_exact_bound_receipt():
@@ -990,6 +993,140 @@ def test_contract_real_registry_assertion_evaluates_bound_receipt():
     evidence = assertions.evaluate(OWNER, run_scope, DEFINITION)
     assert evidence is not None and evidence.passed is True
     assert evidence.definition_digest == DEFINITION_DIGEST
+
+
+# ---------------------------------------------------------------------------
+# H. Actual M5 registered-case assertion entry point (security regressions)
+# ---------------------------------------------------------------------------
+
+
+def registered_case_source(scope: RecoveryScope = SCOPE, principal_id: str = "owner"):
+    baseline = VerificationBaseline(
+        **scope.model_dump(),
+        failed_tests=(),
+        regression_tests=(DEFINITION.reference,),
+    )
+    registered = RegisteredVerificationBaseline(
+        principal_id, baseline, (BASELINE_ID, BASELINE_DIGEST), (DEFINITION,)
+    )
+    return HostBaselineSource(registered, scope)
+
+
+def registered_assertions(store):
+    """M5 assertions configured with a *general* authorized reader only."""
+    return TerminalReceiptAssertions(store, evidence_source="member4_engine")
+
+
+def evaluate_through_m5(store):
+    """Drive the real M5 entry point: ReliabilityOrchestrator.evaluate_case."""
+    orchestrator = ReliabilityOrchestrator(
+        registered_case_source(), assertions=registered_assertions(store)
+    )
+    return orchestrator.evaluate_case(
+        OWNER,
+        SCOPE,
+        baseline_id=BASELINE_ID,
+        baseline_digest=BASELINE_DIGEST,
+        case_id=CASE_ID,
+        definition_digest=DEFINITION_DIGEST,
+        execution_id=ORIGINAL_RUN,
+    )
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        _receipt(execution_id=ORIGINAL_RUN, case_id=None, definition_digest=None),
+        _receipt(execution_id=ORIGINAL_RUN, case_id=None, definition_digest=DEFINITION_DIGEST),
+        _receipt(execution_id=ORIGINAL_RUN, case_id=CASE_ID, definition_digest=None),
+        _receipt(execution_id=ORIGINAL_RUN, case_id="case-other"),
+        _receipt(execution_id=ORIGINAL_RUN, definition_digest="c" * 64),
+        _receipt(execution_id=ORIGINAL_RUN, input_digest="b" * 64),
+        _receipt(execution_id=ORIGINAL_RUN, workflow_id="workflow-other"),
+        _receipt(execution_id=ORIGINAL_RUN, workflow_revision_id="revision-other"),
+        _receipt(execution_id=ORIGINAL_RUN, is_trusted=False),
+        _receipt(execution_id=ORIGINAL_RUN, is_trusted=None),
+        _receipt(execution_id=ORIGINAL_RUN, status="RUNNING"),
+        _receipt(execution_id=ORIGINAL_RUN, output_result=None, node_logs=None),
+    ],
+)
+def test_contract_m5_registered_entry_point_rejects_invalid_receipts(receipt):
+    # Direct M5 assertion entry point.
+    assert registered_assertions(ReceiptOnlyStore(receipt)).evaluate_registered(
+        OWNER, SCOPE, DEFINITION
+    ) is None
+    # Actual orchestrated entry point used by the Reliability Lab.
+    assert evaluate_through_m5(ReceiptOnlyStore(receipt)) is None
+
+
+def test_contract_m5_registered_entry_point_rejects_historical_unbound_receipt():
+    # A receipt persisted before case binding existed has no case fields at all.
+    historical = SimpleNamespace(
+        **{
+            key: value
+            for key, value in vars(_receipt(execution_id=ORIGINAL_RUN)).items()
+            if key not in ("case_id", "definition_digest")
+        }
+    )
+    assert registered_assertions(
+        ReceiptOnlyStore(historical)
+    ).evaluate_registered(OWNER, SCOPE, DEFINITION) is None
+    assert evaluate_through_m5(ReceiptOnlyStore(historical)) is None
+
+
+def test_contract_m5_registered_entry_point_accepts_exact_bound_receipt():
+    receipt = _receipt(execution_id=ORIGINAL_RUN)
+    evidence = registered_assertions(ReceiptOnlyStore(receipt)).evaluate_registered(
+        OWNER, SCOPE, DEFINITION
+    )
+    assert evidence is not None and evidence.passed is True
+    assert evidence.execution_id == ORIGINAL_RUN
+    assert evidence.definition_digest == DEFINITION_DIGEST
+    assert evaluate_through_m5(ReceiptOnlyStore(receipt)) == (("assertion-1", True),)
+
+
+def test_contract_m5_registered_path_cannot_bypass_strong_reader():
+    # A general authorized reader (not RegisteredCaseReceiptReader) supplies a
+    # receipt bound to another case. The ordinary path consumes it, but the
+    # registered entry point must still refuse, proving the guard lives in the
+    # registered path rather than in the caller's reader choice.
+    store = ReceiptOnlyStore(_receipt(execution_id=ORIGINAL_RUN, case_id="case-other"))
+    assertions = registered_assertions(store)
+    assert assertions.evaluate(OWNER, SCOPE, DEFINITION) is not None
+    assert assertions.evaluate_registered(OWNER, SCOPE, DEFINITION) is None
+    assert evaluate_through_m5(
+        ReceiptOnlyStore(_receipt(execution_id=ORIGINAL_RUN, case_id="case-other"))
+    ) is None
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"case_id": None, "definition_digest": None},
+        {"case_id": None, "definition_digest": DEFINITION_DIGEST},
+        {"case_id": CASE_ID, "definition_digest": None},
+        {"case_id": "case-other"},
+        {"definition_digest": "c" * 64},
+        {"definition_digest": "not-a-digest"},
+    ],
+)
+def test_contract_registered_case_receipt_reader_rejects_unbound_or_mismatched(overrides):
+    store = ReceiptOnlyStore(_receipt(execution_id=ORIGINAL_RUN, **overrides))
+    reader = RegisteredCaseReceiptReader(
+        store, case_id=CASE_ID, definition_digest=DEFINITION_DIGEST
+    )
+    with pytest.raises((CaseBindingError, ReceiptIntegrityError)):
+        reader.get_authorized_receipt(OWNER, ORIGINAL_RUN)
+
+
+def test_contract_ordinary_evaluation_remains_compatible_with_unbound_receipt():
+    # Property 10: ordinary non-registered execution/evaluation keeps working.
+    unbound = _receipt(execution_id=ORIGINAL_RUN, case_id=None, definition_digest=None)
+    evidence = registered_assertions(ReceiptOnlyStore(unbound)).evaluate(
+        OWNER, SCOPE, DEFINITION
+    )
+    assert evidence is not None and evidence.passed is True
+    assert evidence.execution_id == ORIGINAL_RUN
 
 
 # ---------------------------------------------------------------------------

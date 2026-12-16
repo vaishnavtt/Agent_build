@@ -4,7 +4,8 @@
 **fail-closed** until Member 1 lands the authoritative persistence extension and it passes
 acceptance. Nothing here replaces or duplicates the Member 1 execution ledger.
 
-**Base:** `integration/assembly-dec10` @ `6d2ae1d`.
+**Base:** `integration/assembly-dec10` @ `f570a9c` (merged; supersedes the original
+`6d2ae1d` base, which PR #27 advanced with the M5 `evaluate_registered` entry point).
 
 ---
 
@@ -94,8 +95,15 @@ enforces that a case binding is complete and well-formed. A receipt with only `c
 only `definition_digest`, or with malformed values, is never terminal evidence. An ordinary
 execution receipt that carries either binding field is rejected by the M4 adapter.
 
-During assertion evaluation, a bound receipt must match the definition under evaluation;
-a receipt bound to another case or definition yields no evidence (M5/M6 reject it).
+During assertion evaluation the binding policy is explicit:
+
+- Ordinary `evaluate(...)` ignores case binding for backward compatibility with ordinary
+  execution receipts.
+- Registered evaluation (`evaluate_registered(...)`) requires the exact binding and reads
+  through `read_registered_case_receipt(...)`, so a general authorized reader alone cannot
+  satisfy the path.
+- Registered recovery in M6 uses `match_if_present`: a historical unbound receipt is still
+  accepted, but a receipt bound to another case or definition is rejected.
 
 `read_registered_case_receipt(...)` adds the exact-binding requirement for restart readback:
 the durable receipt must still carry the same `case_id`/`definition_digest`, so a restart
@@ -103,13 +111,19 @@ cannot lose or change the binding.
 
 ## 5. Member 5 / Member 6 consumption
 
-- **M5 assertions:** wrap the authorized reader with
-  `RegisteredCaseReceiptReader(store, case_id=..., definition_digest=...)` and pass it to
-  `TerminalReceiptAssertions`. Assertions then evaluate the exact trusted receipt; a
-  different or unbound receipt yields no evidence.
-- **M6:** every M6 path reads through `read_terminal_receipt`, so unbound/partial case
-  receipts cannot become M6 evidence. M6's own candidate/case-run cross-checks are
-  unchanged and must not be weakened.
+- **M5 assertions:** the actual entry point is
+  `TerminalReceiptAssertions.evaluate_registered(...)`, called by
+  `ReliabilityOrchestrator.evaluate_case(...)`. It now reads through
+  `Member4AuthorizedExecutionAdapter.read_registered_case_receipt(...)`, so the exact
+  binding is enforced by Member 4 regardless of which authorized reader the host passed.
+  `RegisteredCaseReceiptReader(store, case_id=..., definition_digest=...)` remains available
+  as an explicit per-case reader for hosts that prefer to pre-bind the reader; it is no
+  longer the only way to enforce the binding. An ordinary/unbound, partial or differently
+  bound receipt yields no evidence.
+- **M6:** every M6 path reads through `read_terminal_receipt`, so partial case receipts
+  cannot become M6 evidence; registered recovery additionally rejects a present-but-mismatched
+  binding while keeping historical unbound receipts compatible. M6's own candidate/case-run
+  cross-checks are unchanged and must not be weakened.
 - No production `VerificationEvidenceSource` yet: the host-side baseline source is still
   Amekh's dependency. Fixture providers are contract doubles, not evidence.
 
@@ -131,15 +145,18 @@ that should not be present.
 
 | Owner | Item |
 |---|---|
-| Alan (M1) | Migration 010: nullable `case_id`/`definition_digest` + both-or-neither constraint; `claim_registered_case` with the semantics above; binding shipped in authorized receipt reads. |
-| Amekh (M5/M6) | Production `VerificationEvidenceSource`; M5 PR #4 rebase; confirm the registered-case assertion wrapper is the accepted consumption point. |
+| Alan (M1) | Migration 010: nullable `case_id`/`definition_digest` + both-or-neither constraint; `claim_registered_case` with the semantics above; binding shipped in authorized receipt reads. Not yet present on any remote ref (highest migration is 009), so production dispatch stays fail-closed. |
+| Amekh (M5/M6) | PR #24 (open) and merged PR #27 provide `evaluate_registered`; this change routes that entry point through `read_registered_case_receipt`. Confirm the composition is the accepted consumption point and whether `RegisteredCaseReceiptReader` should remain the explicit wrapper. |
 
 ## 9. Test evidence
 
-`backend/tests/test_member4_registered_case_execution.py` — 41 contract tests covering valid
+`backend/tests/test_member4_registered_case_execution.py` — 63 contract tests covering valid
 claim, missing/partial binding, ordinary-with-binding rejection (claim and receipt),
 exact replay without redispatch, conflicting case/definition/input/workflow/revision,
 independent digest mismatch, untrusted/wrong/missing receipt, restart readback, cross-user
-and wrong-scope denial, M5 receipt-bound assertion, M5/M6 rejection of unbound or mismatched
-case evidence, and real M5 registry alignment (registry real, evidence source double).
-All provider doubles are fixtures; they do **not** constitute production acceptance.
+and wrong-scope denial, M5 receipt-bound assertion, the actual M5 registered entry point
+(`TerminalReceiptAssertions.evaluate_registered` and `ReliabilityOrchestrator.evaluate_case`)
+against ordinary/unbound, historical, partial, mismatched, wrong-input, wrong-scope,
+untrusted and nonterminal receipts, rejection of the general-reader bypass, ordinary
+evaluation compatibility, and real M5 registry alignment (registry real, evidence source
+double). All provider doubles are fixtures; they do **not** constitute production acceptance.

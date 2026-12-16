@@ -104,13 +104,30 @@ class TerminalReceiptAssertions:
     def evaluate_registered(
         self, principal: HostPrincipal, scope: RecoveryScope, definition: ImmutableTestDefinition,
     ) -> TerminalAssertionEvidence | None:
-        """Evaluate only if the authorized receipt itself binds this registered case."""
+        """Evaluate only a receipt that passed the Member 4 registered-case gate.
+
+        Reads through ``read_registered_case_receipt`` so the exact case and
+        definition binding is enforced by Member 4 itself, regardless of which
+        authorized reader the host configured. A general authorized reader
+        alone therefore cannot satisfy this path, and an ordinary/unbound,
+        partial or differently bound receipt is refused.
+        """
         try:
-            receipt = self._read(principal, scope)
-            if (getattr(receipt, "case_id", None) != definition.case.test_case_id
-                    or getattr(receipt, "definition_digest", None) != definition.digest):
-                return None
-            return self._evaluate(scope, definition, receipt)
+            receipt = Member4AuthorizedExecutionAdapter.read_registered_case_receipt(
+                self._receipts,
+                principal=principal,
+                execution_id=scope.execution_run_id,
+                case_id=definition.case.test_case_id,
+                definition_digest=definition.digest,
+            )
+            if (receipt.workflow_id, receipt.workflow_revision_id) != (
+                scope.workflow_id,
+                scope.workflow_revision_id,
+            ):
+                raise ValueError(
+                    "Execution receipt is outside the requested workflow revision."
+                )
+            return self._evaluate(scope, definition, receipt, case_binding="required")
         except _EVIDENCE_ERRORS:
             return None
 
@@ -119,19 +136,29 @@ class TerminalReceiptAssertions:
         scope: RecoveryScope,
         definition: ImmutableTestDefinition,
         receipt: PersistedExecutionReceipt,
+        *,
+        case_binding: str = "ignore",
     ) -> TerminalAssertionEvidence | None:
+        if case_binding not in ("ignore", "match_if_present", "required"):
+            raise ValueError("Unknown registered-case binding policy.")
         case = TestCaseSchema.model_validate(definition.case.model_dump())
         digest = compute_test_definition_digest(case)
-        # A receipt bound to a registered case must match the definition under
-        # evaluation; an unbound receipt stays valid for ordinary execution.
-        bound_binding = (
+        # Ordinary evaluation ignores case binding for compatibility. Registered
+        # recovery rejects a receipt bound to a different case/definition while
+        # still accepting historical unbound receipts. Registered evaluation
+        # requires the exact binding outright.
+        binding = (
             getattr(receipt, "case_id", None),
             getattr(receipt, "definition_digest", None),
         )
+        expected_binding = (case.test_case_id, digest)
+        if case_binding == "required" and binding != expected_binding:
+            return None
+        if case_binding == "match_if_present" and binding not in ((None, None), expected_binding):
+            return None
         if (case.test_case_id != definition.reference.test_id or digest != definition.digest
                 or not case.deterministic_verifiable or not case.typed_assertions
-                or receipt.input_digest != _input_digest(case.sample_input)
-                or bound_binding not in ((None, None), (case.test_case_id, digest))):
+                or receipt.input_digest != _input_digest(case.sample_input)):
             return None
 
         terminal = _status_value(receipt.status)
@@ -343,8 +370,14 @@ class ReceiptBackedRecoveryVerification:
                 if actual != expected_status:
                     return None
                 case_run_ids[definition.reference.test_id] = verified_run.run_id
-            original = self._assertions._evaluate(original_scope, definition, original_evidence)
-            rerun = self._assertions._evaluate(rerun_scope, definition, rerun_evidence)
+            original = self._assertions._evaluate(
+                original_scope, definition, original_evidence,
+                case_binding="match_if_present",
+            )
+            rerun = self._assertions._evaluate(
+                rerun_scope, definition, rerun_evidence,
+                case_binding="match_if_present",
+            )
             if original is None or rerun is None or original.passed != (definition.reference in regression):
                 return None
             outcomes = {
