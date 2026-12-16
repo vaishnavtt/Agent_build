@@ -237,6 +237,10 @@ def validate_candidate_coverage(principal, scope, candidate, source, case_source
         if runs is None or set(runs) != set(expected) or set(contexts) != set(expected):
             return None
         graph_digest = fingerprint(read_graph(record.original))
+        protected_associations = deepcopy((principal, scope, candidate, baseline, contexts, definitions, runs, record))
+        def associations_intact():
+            return _same_evidence((principal, scope, candidate, baseline, contexts, definitions, runs, record),
+                                  protected_associations)
         # Check the entire original association set before any evaluation or write.
         originals = {}
         candidates = {}
@@ -259,6 +263,8 @@ def validate_candidate_coverage(principal, scope, candidate, source, case_source
                 return None
             original_ids.add(original_scope.execution_run_id)
             original = _verified_snapshot(assertions, principal, original_scope)
+            if not associations_intact():
+                return None
             if (getattr(original, "case_id", None) != ref.test_id
                     or getattr(original, "definition_digest", None) != definition.digest
                     or getattr(original, "definition_revision_id", None) != ref.definition_revision_id
@@ -282,6 +288,8 @@ def validate_candidate_coverage(principal, scope, candidate, source, case_source
             if not _matches_context(candidate_context, definition, candidate_scope, baseline.requirements_reference):
                 return None
             candidate_receipt = _verified_snapshot(assertions, principal, candidate_scope)
+            if not associations_intact():
+                return None
             if (_status_value(candidate_receipt.status) != "SUCCESS"
                     or getattr(candidate_receipt, "case_id", None) != ref.test_id
                     or getattr(candidate_receipt, "definition_digest", None) != definition.digest
@@ -290,6 +298,8 @@ def validate_candidate_coverage(principal, scope, candidate, source, case_source
                 return None
             candidates[ref] = candidate_receipt
         # Protect the complete set before any evaluator or persistence provider can run.
+        if not associations_intact():
+            return None
         guarded = deepcopy((principal, scope, candidate, baseline, contexts, definitions, originals, candidates))
         def intact():
             return _same_evidence((principal, scope, candidate, baseline, contexts, definitions, originals, candidates), guarded)
