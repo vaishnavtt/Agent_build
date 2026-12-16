@@ -23,7 +23,6 @@ Node 24 clean lockfile installation, 47 frontend tests, TypeScript and the produ
 
 The final file-backed SQLite backend run passed 415 tests with the actual pinned Member 4 and Member 5 source archives. A separate detached probe used the assembly planner and graph generator, Member 4 runtime at `ef11b5cf04ee29edf4b1e5c55f1367513f031989`, and Member 5 evaluator at `a114aee5c0e09ee0ca1f89d36e9758d4ad16d283`. It verified Input.output to Output.input, the exact baseline pair, two real node logs, exact echo output, wrong-value rejection, and missing-evidence rejection. No persisted workflow, revision, run, or assertion was claimed.
 
-
 ## Post-merge Results and provider coordination
 
 Common checkpoint: `0aa374951a8c3cba7ad4fd86575d3bf925fe89eb` (PR #2 merged). The editor Results tab had a hardcoded candidate score, profile, skills and email-delivery claim. It now shows unavailable pending an exact verified receipt. The existing Tests tab is explicitly labeled as demonstration data. Shared execution and reliability implementation remain with Members 4 and 5.

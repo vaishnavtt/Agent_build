@@ -146,17 +146,17 @@ export const EditorBottomPanel: React.FC = () => {
         <div className="h-56 overflow-y-auto p-4 bg-white text-xs">
           {/* Results Tab */}
           {activeTab === 'results' && (
-            <div className="space-y-3">
+            <div role="status" className="space-y-3">
               <div className="flex items-center justify-between pb-2 border-b border-[#EAE8E5]">
                 <div className="flex items-center gap-2">
                   <span className="font-extrabold text-[#111111]">Candidate evaluation</span>
                 </div>
-                <span className="text-[11px] text-[#777777]">Execution evidence required</span>
+                <span className="text-[11px] text-[#777777]">Execution results unavailable</span>
               </div>
 
               <div className="p-3.5 rounded-2xl bg-[#F7F6F4] border border-[#EAE8E5] space-y-1 shadow-subtle">
                 <p className="font-bold text-[#777777] text-[10px] uppercase tracking-wider">No verified candidate result</p>
-                <p className="text-[11px] text-[#777777] leading-relaxed font-medium">Candidate scores, recommendations, and follow-up actions appear only after valid execution evidence is available.</p>
+                <p className="text-[11px] text-[#777777] leading-relaxed font-medium">Results require a verified execution receipt for this workflow revision.</p>
               </div>
             </div>
           )}
@@ -164,6 +164,7 @@ export const EditorBottomPanel: React.FC = () => {
           {/* Test Cases Tab */}
           {activeTab === 'tests' && (
             <div className="space-y-2">
+              <p className="text-[#777777]">Demo test cases and outcomes. Verified reliability assertions are unavailable here.</p>
               <table className="w-full text-left text-xs">
                 <thead>
                   <tr className="border-b border-[#EAE8E5] text-[#777777] text-[11px]">
