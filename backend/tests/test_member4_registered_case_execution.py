@@ -50,7 +50,10 @@ from app.services.reliability.execution_adapter import (
     ExecutionResult,
     validate_execution_evidence,
 )
-from app.services.reliability.orchestration import ReliabilityOrchestrator
+from app.services.reliability.orchestration import (
+    AssertionPersistenceAcknowledgment,
+    ReliabilityOrchestrator,
+)
 from app.services.testing.definition_digest import compute_test_definition_digest
 from app.services.testing.registered_case_registry import RegisteredTestCaseLookup
 
@@ -1127,6 +1130,218 @@ def test_contract_ordinary_evaluation_remains_compatible_with_unbound_receipt():
     )
     assert evidence is not None and evidence.passed is True
     assert evidence.execution_id == ORIGINAL_RUN
+
+
+# ---------------------------------------------------------------------------
+# H2. Zero-side-effect proof at the actual registered-case entry point
+# ---------------------------------------------------------------------------
+#
+# The defect this section pins: an M5 entry point that routes a registered case
+# through the *ordinary* ``evaluate`` accepts an ordinary trusted receipt, a
+# receipt bound to another case, and a receipt bound to another definition, and
+# still evaluates assertions and persists outcomes. These tests fail if that
+# composition ever returns. Every invalid receipt must produce zero assertion
+# evaluations and zero persistence attempts.
+
+
+class CountingAssertionEvaluator:
+    """Count real assertion evaluations so refusal cannot be masked by ``None``."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.calls = 0
+
+    def evaluate(self, assertion, evidence):
+        self.calls += 1
+        return self._inner.evaluate(assertion, evidence)
+
+
+class RecordingAssertionStore:
+    """CONTRACT DOUBLE: records persistence attempts and acknowledges exactly."""
+
+    def __init__(self):
+        self.calls = []
+
+    def persist(self, principal, context, execution_id, outcomes):
+        self.calls.append((principal, context, execution_id, outcomes))
+        return AssertionPersistenceAcknowledgment(
+            principal.principal_id,
+            context.workflow_id,
+            context.workflow_revision_id,
+            context.baseline_id,
+            context.baseline_digest,
+            context.case_id,
+            context.definition_digest,
+            context.input_digest,
+            execution_id,
+            outcomes,
+            True,
+        )
+
+
+def instrumented_entry(receipt):
+    """Build the real M5 entry point with counters on evaluation and persistence."""
+    assertions = registered_assertions(ReceiptOnlyStore(receipt))
+    evaluator = CountingAssertionEvaluator(assertions._evaluator)
+    assertions._evaluator = evaluator
+    store = RecordingAssertionStore()
+    orchestrator = ReliabilityOrchestrator(
+        registered_case_source(), assertions=assertions, store=store
+    )
+    return assertions, evaluator, store, orchestrator
+
+
+def execute_instrumented(orchestrator, **overrides):
+    kwargs = dict(
+        baseline_id=BASELINE_ID,
+        baseline_digest=BASELINE_DIGEST,
+        case_id=CASE_ID,
+        definition_digest=DEFINITION_DIGEST,
+        execution_id=ORIGINAL_RUN,
+    )
+    kwargs.update(overrides)
+    return orchestrator.evaluate_case(OWNER, SCOPE, **kwargs)
+
+
+HISTORICAL_UNBOUND = SimpleNamespace(
+    **{
+        key: value
+        for key, value in vars(_receipt(execution_id=ORIGINAL_RUN)).items()
+        if key not in ("case_id", "definition_digest")
+    }
+)
+
+INVALID_REGISTERED_RECEIPTS = [
+    pytest.param(
+        _receipt(execution_id=ORIGINAL_RUN, case_id=None, definition_digest=None),
+        id="ordinary-trusted",
+    ),
+    pytest.param(HISTORICAL_UNBOUND, id="historical-unbound"),
+    pytest.param(
+        _receipt(execution_id=ORIGINAL_RUN, case_id=CASE_ID, definition_digest=None),
+        id="partial-binding",
+    ),
+    pytest.param(
+        _receipt(execution_id=ORIGINAL_RUN, case_id="case-other"),
+        id="mismatched-case-id",
+    ),
+    pytest.param(
+        _receipt(execution_id=ORIGINAL_RUN, definition_digest="c" * 64),
+        id="mismatched-definition-digest",
+    ),
+    pytest.param(
+        _receipt(execution_id=ORIGINAL_RUN, input_digest="b" * 64),
+        id="incorrect-input-digest",
+    ),
+    pytest.param(
+        _receipt(execution_id=ORIGINAL_RUN, workflow_id="workflow-other"),
+        id="wrong-workflow-identity",
+    ),
+    pytest.param(
+        _receipt(execution_id=ORIGINAL_RUN, workflow_revision_id="revision-other"),
+        id="wrong-immutable-revision",
+    ),
+    pytest.param(
+        _receipt(execution_id=ORIGINAL_RUN, is_trusted=False),
+        id="untrusted",
+    ),
+    pytest.param(
+        _receipt(execution_id=ORIGINAL_RUN, status="RUNNING"),
+        id="nonterminal",
+    ),
+]
+
+
+@pytest.mark.parametrize("receipt", INVALID_REGISTERED_RECEIPTS)
+def test_contract_invalid_registered_receipt_has_zero_side_effects(receipt):
+    assertions, evaluator, store, orchestrator = instrumented_entry(receipt)
+
+    # Direct M5 assertion entry point refuses without evaluating.
+    assert assertions.evaluate_registered(OWNER, SCOPE, DEFINITION) is None
+    # Orchestrated entry point refuses without evaluating or persisting.
+    assert execute_instrumented(orchestrator) is None
+
+    assert evaluator.calls == 0
+    assert store.calls == []
+
+
+def test_contract_valid_registered_receipt_evaluates_once_and_acknowledges_exactly():
+    assertions, evaluator, store, orchestrator = instrumented_entry(
+        _receipt(execution_id=ORIGINAL_RUN)
+    )
+
+    assert execute_instrumented(orchestrator) == (("assertion-1", True),)
+
+    assert evaluator.calls == len(DEFINITION.case.typed_assertions) == 1
+    assert len(store.calls) == 1
+    principal, context, execution_id, outcomes = store.calls[0]
+    assert principal == OWNER
+    assert execution_id == ORIGINAL_RUN
+    assert outcomes == (("assertion-1", True),)
+    assert (context.case_id, context.definition_digest) == (CASE_ID, DEFINITION_DIGEST)
+    assert context.input_digest == _input_digest(PAYLOAD)
+    assert (context.baseline_id, context.baseline_digest) == (BASELINE_ID, BASELINE_DIGEST)
+    assert (
+        context.workflow_id,
+        context.workflow_revision_id,
+    ) == (WORKFLOW_ID, REVISION_ID)
+
+
+def test_contract_m5_entry_point_uses_registered_assertion_path():
+    """Pin the composition: registered cases must never use ordinary ``evaluate``."""
+
+    class SpyAssertions(TerminalReceiptAssertions):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.ordinary_calls = 0
+            self.registered_calls = 0
+
+        def evaluate(self, *args, **kwargs):
+            self.ordinary_calls += 1
+            return super().evaluate(*args, **kwargs)
+
+        def evaluate_registered(self, *args, **kwargs):
+            self.registered_calls += 1
+            return super().evaluate_registered(*args, **kwargs)
+
+    assertions = SpyAssertions(
+        ReceiptOnlyStore(_receipt(execution_id=ORIGINAL_RUN)),
+        evidence_source="member4_engine",
+    )
+    orchestrator = ReliabilityOrchestrator(registered_case_source(), assertions=assertions)
+
+    assert execute_instrumented(orchestrator) == (("assertion-1", True),)
+    assert assertions.registered_calls == 1
+    assert assertions.ordinary_calls == 0
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"baseline_id": "bl-other"}, id="wrong-baseline-id"),
+        pytest.param({"baseline_digest": "b" * 64}, id="wrong-baseline-digest"),
+    ],
+)
+def test_contract_registered_entry_point_rejects_unrelated_baseline_without_side_effects(
+    overrides,
+):
+    assertions, evaluator, store, orchestrator = instrumented_entry(
+        _receipt(execution_id=ORIGINAL_RUN)
+    )
+
+    assert execute_instrumented(orchestrator, **overrides) is None
+    assert evaluator.calls == 0
+    assert store.calls == []
+
+
+def test_contract_registered_entry_point_rejects_wrong_execution_scope_without_side_effects():
+    assertions, evaluator, store, orchestrator = instrumented_entry(
+        _receipt(execution_id=ORIGINAL_RUN)
+    )
+
+    assert execute_instrumented(orchestrator, execution_id="other-run") is None
+    assert evaluator.calls == 0
+    assert store.calls == []
 
 
 # ---------------------------------------------------------------------------

@@ -127,6 +127,28 @@ cannot lose or change the binding.
 - No production `VerificationEvidenceSource` yet: the host-side baseline source is still
   Amekh's dependency. Fixture providers are contract doubles, not evidence.
 
+### 5.1 Independently reported bypass — reproduction and status
+
+The reported defect (ordinary trusted receipt, another case's receipt, and another definition's
+receipt all accepted at the registered-case assertion entry point) **reproduces on
+`origin/integration/member5-fixes` @ `1d336be`** ("feat(member5): add provider-backed reliability
+orchestration"). There, `ReliabilityOrchestrator.evaluate_case` calls the *ordinary*
+`TerminalReceiptAssertions.evaluate(...)`, that branch has no `evaluate_registered`, and its
+`read_terminal_receipt` has no case-binding gate. Measured at that commit's real entry point:
+
+| Receipt | Accepted | Evaluations | Persistence calls |
+|---|---|---|---|
+| exact bound | yes | 1 | 1 |
+| ordinary trusted (unbound) | **yes** | 1 | 1 |
+| wrong `case_id` | **yes** | 1 | 1 |
+| wrong `definition_digest` | **yes** | 1 | 1 |
+
+It does **not** reproduce on this branch at `23368f5`/`23368f5+` (nor on base `f570a9c`): the
+entry point reads through `read_registered_case_receipt`, and every invalid receipt is refused
+with zero evaluations and zero persistence attempts. `member5-fixes` is not an ancestor of the
+target, so that composition must be corrected on M5's side; this branch must not be reverted to
+the ordinary `evaluate` call.
+
 ## 6. Ordinary execution compatibility
 
 `Member4AuthorizedExecutionAdapter.execute(..., registered_case=None)` is unchanged:
@@ -150,13 +172,18 @@ that should not be present.
 
 ## 9. Test evidence
 
-`backend/tests/test_member4_registered_case_execution.py` — 63 contract tests covering valid
+`backend/tests/test_member4_registered_case_execution.py` — 78 contract tests covering valid
 claim, missing/partial binding, ordinary-with-binding rejection (claim and receipt),
 exact replay without redispatch, conflicting case/definition/input/workflow/revision,
 independent digest mismatch, untrusted/wrong/missing receipt, restart readback, cross-user
 and wrong-scope denial, M5 receipt-bound assertion, the actual M5 registered entry point
 (`TerminalReceiptAssertions.evaluate_registered` and `ReliabilityOrchestrator.evaluate_case`)
 against ordinary/unbound, historical, partial, mismatched, wrong-input, wrong-scope,
-untrusted and nonterminal receipts, rejection of the general-reader bypass, ordinary
-evaluation compatibility, and real M5 registry alignment (registry real, evidence source
-double). All provider doubles are fixtures; they do **not** constitute production acceptance.
+untrusted and nonterminal receipts, rejection of the general-reader bypass, **zero assertion
+evaluations and zero persistence attempts for each of the ten invalid receipt shapes**
+(instrumented counters, not just `None`), exact single evaluation and exact persistence
+acknowledgment for a valid receipt, a structural pin that `evaluate_case` calls
+`evaluate_registered` and never ordinary `evaluate`, baseline-association and execution-scope
+refusal with zero side effects, ordinary evaluation compatibility, and real M5 registry
+alignment (registry real, evidence source double). All provider doubles are fixtures; they do
+**not** constitute production acceptance.
