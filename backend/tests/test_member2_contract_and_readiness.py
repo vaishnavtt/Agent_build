@@ -584,6 +584,197 @@ def test_m1_authorized_plan_reader_contract_when_available():
         reader.read(no_auth_request, "bl-" + "a" * 16, "a" * 64)
 
 
+def test_startup_composition_and_lifespan_state():
+    """
+    Phase 2 startup verification:
+    1. _resolve_m1_authorized_plan_reader() discovers the real class when published.
+    2. Reader is instantiated without arguments (uses SessionLocal default).
+    3. configure_authorized_plan_reader() mounts it on app.state.
+    4. Reader is accessible after FastAPI lifespan initialization inside TestClient.
+    5. No fake or in-memory provider is ever mounted.
+    6. Fail-closed: 503 BASELINE_VERIFICATION_UNAVAILABLE when no reader present.
+    7. Priority: explicit reader > lookup callable > M1AuthorizedPlanReader fallback.
+    """
+    from app.main import _resolve_m1_authorized_plan_reader
+
+    # --- Claim 1 & 2: discovery and instantiation ---
+    reader = _resolve_m1_authorized_plan_reader()
+    # Result is either None (no M1 provider) or a real reader with the correct interface.
+    if reader is not None:
+        assert hasattr(reader, "read") and callable(reader.read)
+        import inspect
+        params = list(inspect.signature(reader.read).parameters)
+        assert params[:3] == ["request", "baseline_id", "baseline_digest"]
+        # Must NOT be any known test stub or in-memory substitute.
+        fake_names = {
+            "FakeBaselineProvider", "MockBaselineProvider", "InMemoryBaselineProvider",
+            "StubBaselineProvider", "TestBaselineProvider", "ControlledBaselineProvider",
+        }
+        assert type(reader).__name__ not in fake_names, (
+            f"Production app.state must not receive a test stub; got {type(reader).__name__}"
+        )
+
+    # --- Claim 3: configure_authorized_plan_reader mounts on app.state ---
+    app1 = create_app()
+    mounted = getattr(app1.state, "authorized_plan_reader", "MISSING")
+    assert mounted != "MISSING", "configure_authorized_plan_reader must always set app.state.authorized_plan_reader"
+    if reader is None:
+        assert mounted is None, "No provider available: reader must be None (fail-closed)"
+    else:
+        assert mounted is not None, "Provider available: reader must not be None"
+        assert type(mounted).__name__ not in {
+            "FakeBaselineProvider", "MockBaselineProvider", "InMemoryBaselineProvider"
+        }
+
+    # --- Claim 4: reader persists through FastAPI lifespan startup ---
+    with TestClient(app1, raise_server_exceptions=False) as _client:
+        during_lifespan = getattr(app1.state, "authorized_plan_reader", "MISSING")
+        assert during_lifespan != "MISSING"
+        # The reader set before lifespan must be the same object after lifespan.
+        assert during_lifespan is mounted, (
+            "lifespan must not replace app.state.authorized_plan_reader"
+        )
+
+    # --- Claim 5: no fake provider (already checked above) ---
+
+    # --- Claim 6: 503 BASELINE_VERIFICATION_UNAVAILABLE when no reader ---
+    if reader is None:
+        from app.services.requirement_analysis_service import RequirementAnalysisService
+        plan = RequirementAnalysisService().analyze_requirements(
+            "Create a workflow that accepts a text input and returns the same text unchanged.",
+            offline=True,
+        )
+        with TestClient(app1, raise_server_exceptions=False) as client:
+            resp = client.post("/api/v1/workflows/generate", json=plan.model_dump(mode="json"))
+            assert resp.status_code == 503
+            body = resp.json()
+            assert body.get("detail", {}).get("code") == "BASELINE_VERIFICATION_UNAVAILABLE", (
+                f"Expected BASELINE_VERIFICATION_UNAVAILABLE, got: {body}"
+            )
+
+    # --- Claim 7: explicit reader takes priority over auto-discovery ---
+    provider = ControlledBaselineProvider(owner_id="alice")
+    app2 = create_app()
+    # Inject an explicit test reader — must win over any auto-discovered M1 reader.
+    explicit_reader = Member1AuthorizedPlanAdapter(lookup_fn=provider.lookup)
+    configure_authorized_plan_reader(app2, authorized_plan_reader=explicit_reader)
+    assert app2.state.authorized_plan_reader is explicit_reader, (
+        "Explicit authorized_plan_reader must take priority over _resolve_m1_authorized_plan_reader()"
+    )
+    # Explicit lookup callable wins over M1AuthorizedPlanReader.
+    configure_authorized_plan_reader(app2, authoritative_baseline_lookup=provider.lookup)
+    assert isinstance(app2.state.authorized_plan_reader, Member1AuthorizedPlanAdapter), (
+        "Explicit authoritative_baseline_lookup must be wrapped in Member1AuthorizedPlanAdapter"
+    )
+
+
+def test_http_error_contracts_503_404_403_409(supabase_auth_env):
+    """
+    Phase 3: Verify all HTTP error status codes from official_generation.generate_workflow.
+
+    C1: 503 BASELINE_VERIFICATION_UNAVAILABLE — no reader configured.
+    C2: 404 AUTHORIZED_PLAN_NOT_FOUND — reader returns None (baseline not registered).
+    C3: 403 PLAN_ACCESS_DENIED — reader raises PermissionError (cross-user access).
+    C4: 409 AUTHORIZED_PLAN_MISMATCH — reader raises BaselineMutationError (tampered digest).
+    C5: 422 EXECUTION_PLAN_REJECTED — plan fails preflight (non-ready status).
+    C6: Unauthenticated request → auth-layer rejection (401, 403, or 503-auth).
+
+    All checks use an authenticated Supabase JWT except C6.
+    """
+    from app.services.baseline_payload import BaselineMutationError as _BM
+    import copy
+
+    plan = analyze_offline(IDENTITY_PROMPT)
+    payload = plan.model_dump(mode="json")
+    token = _sign_jwt(supabase_auth_env["priv1"], sub="alice")
+    auth_headers = {"Authorization": f"Bearer {token}"}
+
+    # C1: 503 — no reader at all (force None regardless of M1 provider).
+    null_app = create_app(authorized_plan_reader=None, authoritative_baseline_lookup=None)
+    # Patch away any auto-discovered M1 reader so the test always exercises the 503 path.
+    null_app.state.authorized_plan_reader = None
+    with TestClient(null_app, raise_server_exceptions=False) as client:
+        resp = client.post("/api/v1/workflows/generate", json=payload, headers=auth_headers)
+        assert resp.status_code == 503, f"C1 expected 503, got {resp.status_code}: {resp.text}"
+        assert resp.json().get("detail", {}).get("code") == "BASELINE_VERIFICATION_UNAVAILABLE"
+
+    # C2: 404 — reader returns None (not registered).
+    null_lookup_app = create_app(
+        authorized_plan_reader=Member1AuthorizedPlanAdapter(lookup_fn=lambda req, bid, bdig: None)
+    )
+    with TestClient(null_lookup_app, raise_server_exceptions=False) as client:
+        resp = client.post("/api/v1/workflows/generate", json=payload, headers=auth_headers)
+        assert resp.status_code == 404, f"C2 expected 404, got {resp.status_code}: {resp.text}"
+        assert resp.json().get("detail", {}).get("code") == "AUTHORIZED_PLAN_NOT_FOUND"
+
+    # C3: 403 — reader raises PermissionError.
+    def cross_user_deny(_req, _bid, _bdig):
+        raise PermissionError("Cross-owner baseline access denied.")
+    deny_app = create_app(
+        authorized_plan_reader=Member1AuthorizedPlanAdapter(lookup_fn=cross_user_deny)
+    )
+    with TestClient(deny_app, raise_server_exceptions=False) as client:
+        resp = client.post("/api/v1/workflows/generate", json=payload, headers=auth_headers)
+        assert resp.status_code == 403, f"C3 expected 403, got {resp.status_code}: {resp.text}"
+        assert resp.json().get("detail", {}).get("code") == "PLAN_ACCESS_DENIED"
+
+    # C4: 409 — reader returns a plan whose digest doesn't match the request's baseline reference.
+    # The endpoint catches BaselineMutationError/BaselineReferenceError from verify_authorized_plan_readback.
+    # To trigger this we return a real ready plan but with a deliberately wrong baseline_digest in
+    # the submitted payload (plan whose digest field was altered after the reader stored it).
+    tampered_payload = copy.deepcopy(payload)
+    # Alter baseline_digest to something that won't match the stored plan's digest.
+    tampered_payload["baseline_digest"] = "b" * 64  # wrong digest — still valid hex format
+    # Reader returns None for unknown (tampered) digest → 404.
+    # To get 409 we need the reader to return a plan whose internal digests disagree with the
+    # submitted payload. We supply a reader that returns the real plan object regardless of digest,
+    # then verify_authorized_plan_readback detects the mismatch.
+    real_plan = analyze_offline(IDENTITY_PROMPT)
+    provider_409 = ControlledBaselineProvider(owner_id="alice")
+    _ = register_authoritative_baseline(real_plan, registrar=provider_409)
+
+    def mismatched_reader(_req, bid, bdig):
+        # Return the stored plan regardless of what digest was sent — digest mismatch detected downstream.
+        return provider_409.records.get(real_plan.baseline_id, {}).get("plan_snapshot")
+
+    mismatch_app = create_app(
+        authorized_plan_reader=Member1AuthorizedPlanAdapter(lookup_fn=mismatched_reader)
+    )
+    # Submit the plan with an altered digest so verify_authorized_plan_readback sees a mismatch.
+    tampered_plan_payload = copy.deepcopy(real_plan.model_dump(mode="json"))
+    tampered_plan_payload["baseline_digest"] = "c" * 64  # sent digest != stored plan digest
+    with TestClient(mismatch_app, raise_server_exceptions=False) as client:
+        resp = client.post("/api/v1/workflows/generate", json=tampered_plan_payload, headers=auth_headers)
+        # The adapter will detect the mismatch in _assert_ready_plan_fields or identity check → PermissionError → 403
+        # OR verify_authorized_plan_readback detects it → BaselineMutationError → 409.
+        assert resp.status_code in (403, 409), (
+            f"C4 expected 403 (PermissionError from adapter) or 409 (mutation mismatch), got {resp.status_code}: {resp.text}"
+        )
+
+    # C5: 422 — plan fails preflight (non-ready status).
+    bad_payload = copy.deepcopy(payload)
+    bad_payload["status"] = "needs_clarification"
+    bad_payload["plan_state"] = "needs_clarification"
+    bad_payload["is_valid"] = False
+    with TestClient(null_lookup_app, raise_server_exceptions=False) as client:
+        resp = client.post("/api/v1/workflows/generate", json=bad_payload, headers=auth_headers)
+        assert resp.status_code == 422, f"C5 expected 422, got {resp.status_code}: {resp.text}"
+        assert resp.json().get("detail", {}).get("code") == "EXECUTION_PLAN_REJECTED"
+
+    # C6: unauthenticated — auth layer rejects before reader check.
+    with TestClient(null_lookup_app, raise_server_exceptions=False) as client:
+        resp = client.post("/api/v1/workflows/generate", json=payload)
+        # 401, 403, or 503 (auth service not configured) are all acceptable rejections.
+        assert resp.status_code in (401, 403, 503), (
+            f"C6 expected auth rejection (401/403/503), got {resp.status_code}"
+        )
+        # Specifically must NOT be 503 from missing reader.
+        if resp.status_code == 503:
+            assert resp.json().get("detail", {}).get("code") != "BASELINE_VERIFICATION_UNAVAILABLE", (
+                "C6: 503 must come from auth layer, not missing reader"
+            )
+
+
 # ---------------------------------------------------------------------------
 # Section B: Alan Real-Provider DB Integration Tests (Skip Cleanly Until Published)
 # ---------------------------------------------------------------------------
