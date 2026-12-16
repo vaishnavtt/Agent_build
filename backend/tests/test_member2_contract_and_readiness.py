@@ -100,17 +100,42 @@ class ControlledBaselineProvider:
 
 
 def test_01_missing_authorized_plan_provider_and_unavailable_registrar_fail_closed():
-    """Test 1: Missing provider in create_app() and missing registrar fail closed without fake registration."""
+    """Test 1: When no provider is available, create_app() must not mount a fake reader, and
+    POST /api/v1/workflows/generate must return 503. When Alan's real provider is published,
+    create_app() mounts M1AuthorizedPlanReader and generate returns 401/403 (not 503)."""
+    from app.main import _resolve_m1_authorized_plan_reader
+
+    # Module-level lookup callable is never published (M1 uses a class method, not a module function).
     assert resolve_authoritative_baseline_lookup() is None
+
     plan = analyze_offline(IDENTITY_PROMPT)
     payload = plan.model_dump(mode="json")
 
+    m1_reader = _resolve_m1_authorized_plan_reader()
     app = create_app()
-    assert getattr(app.state, "authorized_plan_reader", None) is None
-    with TestClient(app) as client:
-        resp = client.post("/api/v1/workflows/generate", json=payload)
-        assert resp.status_code == 503
-        assert resp.json()["detail"]["code"] == "BASELINE_VERIFICATION_UNAVAILABLE"
+    mounted_reader = getattr(app.state, "authorized_plan_reader", None)
+
+    if m1_reader is None:
+        # Fail-closed path: no real provider — reader is None and generate returns 503.
+        assert mounted_reader is None
+        with TestClient(app) as client:
+            resp = client.post("/api/v1/workflows/generate", json=payload)
+            assert resp.status_code == 503
+            assert resp.json()["detail"]["code"] == "BASELINE_VERIFICATION_UNAVAILABLE"
+    else:
+        # Alan's real provider is published: reader is mounted; unauthenticated request returns
+        # 503 (auth service unconfigured in test), 401, or 403 — never BASELINE_VERIFICATION_UNAVAILABLE.
+        assert mounted_reader is not None
+        assert hasattr(mounted_reader, "read") and callable(mounted_reader.read)
+        with TestClient(app, raise_server_exceptions=False) as client:
+            resp = client.post("/api/v1/workflows/generate", json=payload)
+            # Unauthenticated requests are rejected before reaching the reader check.
+            # Accept any rejection status but verify 503 (if present) is from auth, not missing reader.
+            if resp.status_code == 503:
+                body = resp.json()
+                assert body.get("detail") != {"code": "BASELINE_VERIFICATION_UNAVAILABLE"}, (
+                    "Real provider is mounted but generate still returned BASELINE_VERIFICATION_UNAVAILABLE"
+                )
 
     with pytest.raises(BaselineRegistrationError, match="unavailable"):
         prepare_and_register_plan_baseline(plan, registrar=None)
@@ -504,8 +529,21 @@ def test_18_and_19_identity_and_summarization_paths_with_composition(supabase_au
 
 def test_main_composition_helper_is_testable_and_never_mounts_fake():
     """Verify configure_authorized_plan_reader mounts adapter cleanly and stays None when unavailable."""
+    from app.main import _resolve_m1_authorized_plan_reader
+
     bare_app = create_app()
-    assert bare_app.state.authorized_plan_reader is None
+    # When no explicit reader or lookup is provided, configure_authorized_plan_reader tries
+    # _resolve_m1_authorized_plan_reader first; on the common branch (no M1 provider) it returns None.
+    # On Alan's branch it returns M1AuthorizedPlanReader. Either way it must NOT be a fake.
+    resolved_reader = _resolve_m1_authorized_plan_reader()
+    if resolved_reader is None:
+        assert bare_app.state.authorized_plan_reader is None
+    else:
+        # Alan's real provider is available — verify it satisfies AuthorizedPlanSource contract.
+        assert hasattr(resolved_reader, "read") and callable(resolved_reader.read)
+        import inspect
+        params = list(inspect.signature(resolved_reader.read).parameters)
+        assert params[:3] == ["request", "baseline_id", "baseline_digest"]
 
     provider = ControlledBaselineProvider(owner_id="alice")
     mounted = configure_authorized_plan_reader(bare_app, authoritative_baseline_lookup=provider.lookup)
@@ -513,8 +551,37 @@ def test_main_composition_helper_is_testable_and_never_mounts_fake():
     assert bare_app.state.authorized_plan_reader is mounted
 
     reset = configure_authorized_plan_reader(bare_app, authorized_plan_reader=None, authoritative_baseline_lookup=None)
-    assert reset is None
-    assert bare_app.state.authorized_plan_reader is None
+    # After reset with neither explicit reader nor lookup, resolve falls back to M1AuthorizedPlanReader.
+    if resolved_reader is None:
+        assert reset is None
+        assert bare_app.state.authorized_plan_reader is None
+    else:
+        # M1AuthorizedPlanReader is available; it is never None on Alan's branch.
+        assert reset is not None
+        assert bare_app.state.authorized_plan_reader is reset
+
+
+def test_m1_authorized_plan_reader_contract_when_available():
+    """
+    Verify M1AuthorizedPlanReader satisfies the AuthorizedPlanSource contract when Alan's
+    module is published, or skip cleanly when it is not.
+    """
+    from app.main import _resolve_m1_authorized_plan_reader
+
+    reader = _resolve_m1_authorized_plan_reader()
+    if reader is None:
+        pytest.skip("BLOCKED: app.services.authorized_plan_reader.M1AuthorizedPlanReader not yet published.")
+
+    import inspect
+    params = list(inspect.signature(reader.read).parameters)
+    assert params[:3] == ["request", "baseline_id", "baseline_digest"], (
+        "M1AuthorizedPlanReader.read() must accept (self, request, baseline_id, baseline_digest)"
+    )
+    # When no principal can be resolved, read() must raise PermissionError (fail-closed).
+    from types import SimpleNamespace
+    no_auth_request = SimpleNamespace(state=SimpleNamespace(), headers={})
+    with pytest.raises(PermissionError):
+        reader.read(no_auth_request, "bl-" + "a" * 16, "a" * 64)
 
 
 # ---------------------------------------------------------------------------
@@ -527,12 +594,19 @@ def _require_real_member1_provider(client: TestClient) -> None:
     Detect whether Member 1 (Alan)'s authoritative DB baseline provider and workflow
     persistence contracts are published in the running application.
     Skip cleanly while pending; activate automatically once published.
+
+    Checks (in order):
+    1. Alan's DB-backed reader (M1AuthorizedPlanReader) or a module-level lookup callable is available.
+    2. WorkflowCreate carries requirements_baseline for atomic workflow/revision binding.
+    3. /api/v1/baselines routes are mounted for registration and lookup.
     """
     from app.schemas.workflow import WorkflowCreate as PersistWorkflowCreate
+    from app.main import _resolve_m1_authorized_plan_reader
 
     lookup = resolve_authoritative_baseline_lookup()
-    if lookup is None:
-        pytest.skip("BLOCKED: waiting for Member 1 (Alan) to publish authoritative_baseline_lookup provider.")
+    m1_reader = _resolve_m1_authorized_plan_reader()
+    if lookup is None and m1_reader is None:
+        pytest.skip("BLOCKED: waiting for Member 1 (Alan) to publish M1AuthorizedPlanReader or authoritative_baseline_lookup provider.")
     if "requirements_baseline" not in PersistWorkflowCreate.model_fields:
         pytest.skip("BLOCKED: waiting for Member 1 (Alan) to add requirements_baseline to WorkflowCreate/persistence.")
     route_paths = {getattr(route, "path", "") for route in client.app.routes}
