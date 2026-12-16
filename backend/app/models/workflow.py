@@ -165,6 +165,7 @@ class WorkflowRevisionModel(Base):
     __tablename__ = "workflow_revisions"
     __table_args__ = (
         UniqueConstraint("workflow_id", "revision_number", name="uq_workflow_revisions_workflow_num"),
+        UniqueConstraint("id", "workflow_id", name="uq_workflow_revisions_id_workflow"),
     )
 
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
@@ -229,6 +230,12 @@ class WorkflowRecoveryModel(Base):
     )
     attempt_number = Column(Integer, nullable=False, default=1)
     status = Column(String(30), default="reserved", nullable=False, index=True)
+    recovery_budget_state = Column(
+        String(30),
+        default="active",
+        server_default="active",
+        nullable=False,
+    )
     idempotency_key = Column(String(100), unique=True, index=True, nullable=True)
     error_context = Column(JSON, nullable=True)
     proposed_patch = Column(JSON, nullable=True)

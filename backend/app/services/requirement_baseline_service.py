@@ -339,6 +339,88 @@ class RequirementBaselineService:
 
     # -- Revision binding ----------------------------------------------------
 
+    def _validate_binding_integrity(
+        self,
+        *,
+        workflow_id: str,
+        revision_id: str,
+        baseline: RequirementBaselineModel,
+        owner_principal_id: Optional[str],
+    ) -> str:
+        """Validate every parent relationship and ownership invariant before binding.
+
+        Returns the consistent workflow/baseline/association owner.  Raises a
+        typed domain error for orphan, cross-owner, or mismatched associations;
+        callers must let the error propagate so their transaction rolls back.
+        """
+        from app.models.workflow import WorkflowModel, WorkflowRevisionModel
+
+        clean_workflow_id = str(workflow_id).strip() if isinstance(workflow_id, str) else ""
+        clean_revision_id = str(revision_id).strip() if isinstance(revision_id, str) else ""
+        if not clean_workflow_id or not clean_revision_id:
+            raise BaselineReferenceError(
+                "Both workflow_id and revision_id are required to bind an immutable baseline."
+            )
+
+        workflow = (
+            self.db.query(WorkflowModel)
+            .filter(WorkflowModel.id == clean_workflow_id)
+            .first()
+        )
+        if workflow is None:
+            raise BaselineNotFoundError(
+                f"Workflow '{clean_workflow_id}' does not exist."
+            )
+        revision = (
+            self.db.query(WorkflowRevisionModel)
+            .filter(WorkflowRevisionModel.id == clean_revision_id)
+            .first()
+        )
+        if revision is None:
+            raise BaselineNotFoundError(
+                f"Revision '{clean_revision_id}' does not exist."
+            )
+        if revision.workflow_id != clean_workflow_id:
+            raise BaselineMutationError(
+                f"Revision '{clean_revision_id}' does not belong to workflow "
+                f"'{clean_workflow_id}'."
+            )
+
+        workflow_owner = (
+            str(workflow.owner_id).strip() if workflow.owner_id is not None else ""
+        )
+        if not workflow_owner:
+            raise BaselineMutationError(
+                f"Workflow '{clean_workflow_id}' has no owner for baseline association."
+            )
+        if owner_principal_id is not None and owner_principal_id != workflow_owner:
+            raise BaselineAuthorizationError(
+                "Association owner does not match the workflow owner."
+            )
+        if baseline.owner_principal_id is None:
+            raise BaselineAuthorizationError(
+                f"Baseline '{baseline.baseline_id}' has no verified owner."
+            )
+        if baseline.owner_principal_id != workflow_owner:
+            raise BaselineAuthorizationError(
+                "Baseline owner does not match the workflow owner."
+            )
+
+        # If the revision already carries authoritative baseline identity
+        # columns, they must match both the baseline and the association.
+        if bool(revision.baseline_id) != bool(revision.baseline_digest):
+            raise BaselineMutationError(
+                f"Revision '{clean_revision_id}' has an incomplete baseline association."
+            )
+        if revision.baseline_id and (
+            revision.baseline_id != baseline.baseline_id
+            or revision.baseline_digest != baseline.baseline_digest
+        ):
+            raise BaselineMutationError(
+                f"Revision '{clean_revision_id}' is already associated with a different baseline."
+            )
+        return workflow_owner
+
     def bind_workflow_revision(
         self,
         baseline_id: str,
@@ -350,40 +432,52 @@ class RequirementBaselineService:
         commit: bool = True,
     ) -> WorkflowBaselineBindingModel:
         """Bind an immutable baseline to a saved workflow_id + revision_id pair."""
-        if not workflow_id or not revision_id:
-            raise BaselineReferenceError(
-                "Both workflow_id and revision_id are required to bind an immutable baseline."
-            )
         baseline = self._get_baseline(baseline_id)
-        if expected_digest and baseline.baseline_digest != expected_digest:
+        stored_digest = self._verify_stored_digest(baseline)
+        if expected_digest is not None and expected_digest != stored_digest:
             raise BaselineMutationError(
                 f"Stale baseline digest supplied for '{baseline_id}'. "
                 "Altered criteria cannot reuse original identity."
             )
+        owner = self._validate_binding_integrity(
+            workflow_id=workflow_id,
+            revision_id=revision_id,
+            baseline=baseline,
+            owner_principal_id=owner_principal_id,
+        )
         existing = self._get_binding(workflow_id, revision_id)
         if existing:
             if (
-                existing.baseline_id != baseline_id
+                existing.baseline_id != baseline.baseline_id
                 or existing.baseline_digest != baseline.baseline_digest
             ):
                 raise BaselineMutationError(
                     f"Workflow '{workflow_id}' revision '{revision_id}' is already immutably "
                     f"bound to baseline '{existing.baseline_id}'."
                 )
+            if existing.owner_principal_id != owner:
+                raise BaselineAuthorizationError(
+                    "Existing baseline association has inconsistent ownership."
+                )
             return existing
         binding = WorkflowBaselineBindingModel(
             workflow_id=workflow_id,
             revision_id=revision_id,
             baseline_id=baseline.baseline_id,
-            baseline_digest=baseline.baseline_digest,
-            owner_principal_id=owner_principal_id,
+            baseline_digest=stored_digest,
+            owner_principal_id=owner,
         )
-        self.db.add(binding)
-        self.db.flush()
-        if commit:
-            self.db.commit()
-            self.db.refresh(binding)
-        return binding
+        try:
+            self.db.add(binding)
+            self.db.flush()
+            if commit:
+                self.db.commit()
+                self.db.refresh(binding)
+            return binding
+        except Exception:
+            if commit:
+                self.db.rollback()
+            raise
 
     def bind_revision_baseline_tx(
         self,
@@ -395,6 +489,8 @@ class RequirementBaselineService:
         owner_principal_id: Optional[str] = None,
     ) -> WorkflowBaselineBindingModel:
         """Bind inside the caller's workflow transaction (no commit)."""
+        if not isinstance(baseline_digest, str) or not baseline_digest.strip():
+            raise BaselineReferenceError("baseline_digest is required.")
         baseline = self._get_baseline(baseline_id)
         if baseline.baseline_digest != baseline_digest:
             raise BaselineMutationError(

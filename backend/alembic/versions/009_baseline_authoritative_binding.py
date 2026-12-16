@@ -5,14 +5,26 @@ Revises: 008_recovery_verification_bindings
 Create Date: 2026-12-14 09:00:00.000000
 
 Creates Member 2's authoritative baseline tables (``requirement_baselines``,
-``workflow_baseline_bindings``) with Member 1's ownership columns when they are
-absent, and adds the immutable revision-side baseline identity columns
-(``baseline_id``, ``baseline_digest``) to ``workflow_revisions``. Everything is
-additive and nullable; historical rows and digests are untouched.
+``workflow_baseline_bindings``) with Member 1's ownership columns and internal
+referential integrity when they are absent, and adds the immutable
+revision-side baseline identity columns (``baseline_id``, ``baseline_digest``)
+to ``workflow_revisions``. Everything is additive and nullable; historical
+rows and digests are untouched.
+
+Internal binding integrity:
+- ``workflow_baseline_bindings.workflow_id`` references ``workflows.id``.
+- ``workflow_baseline_bindings.baseline_id`` references
+  ``requirement_baselines.baseline_id``.
+- ``(revision_id, workflow_id)`` references
+  ``workflow_revisions(id, workflow_id)`` so a binding can only attach a
+  revision that belongs to the exact workflow.
+- ``(workflow_id, revision_id)`` stays unique.
 
 Compatibility with an existing Member 2 baseline schema:
-- Existing tables and rows are preserved.  Missing ownership columns and
-  indexes are added only when absent.
+- Existing tables and rows are preserved.  Missing ownership columns,
+  indexes, and foreign keys are added only when absent and when existing rows
+  satisfy the new constraints.  Orphaned historical rows are preserved as-is
+  instead of being deleted or rewritten.
 - Downgrade removes only what this migration created or added.  Pre-existing
   Member 2 tables and columns are never dropped, and a table created by 009 is
   dropped only when it holds no rows.
@@ -55,6 +67,33 @@ _BINDING_COLUMNS = (
     sa.Column("bound_at", sa.DateTime(timezone=True), nullable=False),
 )
 
+# (constraint name, referred table, local columns, remote columns, ondelete)
+_BINDING_FKS = (
+    (
+        "fk_wf_baseline_bindings_workflow",
+        "workflows",
+        ["workflow_id"],
+        ["id"],
+        "CASCADE",
+    ),
+    (
+        "fk_wf_baseline_bindings_baseline",
+        "requirement_baselines",
+        ["baseline_id"],
+        ["baseline_id"],
+        "RESTRICT",
+    ),
+    (
+        "fk_wf_baseline_bindings_revision_workflow",
+        "workflow_revisions",
+        ["revision_id", "workflow_id"],
+        ["id", "workflow_id"],
+        "CASCADE",
+    ),
+)
+
+_REVISION_COMPOSITE_UNIQUE = "uq_workflow_revisions_id_workflow"
+
 _REVISION_BASELINE_COLUMNS = (
     ("baseline_id", sa.Column("baseline_id", sa.String(length=64), nullable=True)),
     ("baseline_digest", sa.Column("baseline_digest", sa.String(length=64), nullable=True)),
@@ -93,6 +132,57 @@ def _indexes(conn, table: str) -> set:
     return {ix["name"] for ix in sa.inspect(conn).get_indexes(table)}
 
 
+def _fks(conn, table: str) -> dict:
+    return {
+        fk["name"]: fk
+        for fk in sa.inspect(conn).get_foreign_keys(table)
+        if fk.get("name")
+    }
+
+
+def _binding_rows_satisfy_fks(conn) -> bool:
+    """Return True when every existing binding row references real parents."""
+    rows = conn.execute(
+        sa.text(
+            "SELECT workflow_id, revision_id, baseline_id "
+            "FROM workflow_baseline_bindings"
+        )
+    ).fetchall()
+    for workflow_id, revision_id, baseline_id in rows:
+        workflow = conn.execute(
+            sa.text("SELECT 1 FROM workflows WHERE id = :id"),
+            {"id": workflow_id},
+        ).first()
+        if workflow is None:
+            return False
+        revision = conn.execute(
+            sa.text(
+                "SELECT workflow_id FROM workflow_revisions WHERE id = :id"
+            ),
+            {"id": revision_id},
+        ).first()
+        if revision is None or revision[0] != workflow_id:
+            return False
+        baseline = conn.execute(
+            sa.text(
+                "SELECT 1 FROM requirement_baselines WHERE baseline_id = :id"
+            ),
+            {"id": baseline_id},
+        ).first()
+        if baseline is None:
+            return False
+    return True
+
+
+def _toolkit_fk_constraint(name: str, referent: str, local_cols, remote_cols, ondelete: str):
+    return sa.ForeignKeyConstraint(
+        local_cols,
+        [f"{referent}.{col}" for col in remote_cols],
+        name=name,
+        ondelete=ondelete,
+    )
+
+
 def _read_marker(conn) -> set:
     if _MARKER_TABLE not in _tables(conn):
         return set()
@@ -117,6 +207,75 @@ def _write_marker(conn, tokens: set) -> None:
         op.execute(marker.insert().values(table_name=token))
 
 
+def _ensure_revision_composite_unique(conn, tables: set, tokens: set) -> None:
+    if "workflow_revisions" not in tables:
+        return
+    if _REVISION_COMPOSITE_UNIQUE in _indexes(conn, "workflow_revisions"):
+        return
+    uniques = sa.inspect(conn).get_unique_constraints("workflow_revisions")
+    if any(
+        set(uq.get("column_names") or []) == {"id", "workflow_id"}
+        for uq in uniques
+    ):
+        return
+    op.create_index(
+        _REVISION_COMPOSITE_UNIQUE,
+        "workflow_revisions",
+        ["id", "workflow_id"],
+        unique=True,
+    )
+    tokens.add(f"index:workflow_revisions.{_REVISION_COMPOSITE_UNIQUE}")
+
+
+def _create_binding_table(tokens: set) -> None:
+    op.create_table(
+        "workflow_baseline_bindings",
+        *_BINDING_COLUMNS,
+        *[
+            _toolkit_fk_constraint(name, referent, local_cols, remote_cols, ondelete)
+            for name, referent, local_cols, remote_cols, ondelete in _BINDING_FKS
+        ],
+    )
+    tokens.add("table:workflow_baseline_bindings")
+
+
+def _upgrade_existing_binding_table(conn, tokens: set) -> None:
+    existing_cols = _columns(conn, "workflow_baseline_bindings")
+    existing_fks = _fks(conn, "workflow_baseline_bindings")
+    missing_fks = []
+    if _binding_rows_satisfy_fks(conn):
+        for fk_spec in _BINDING_FKS:
+            name, referent, local_cols, remote_cols, _ondelete = fk_spec
+            if name in existing_fks:
+                continue
+            already_present = any(
+                fk.get("constrained_columns") == local_cols
+                and fk.get("referred_table") == referent
+                and fk.get("referred_columns") == remote_cols
+                for fk in existing_fks.values()
+            )
+            if not already_present:
+                missing_fks.append(fk_spec)
+    need_owner = "owner_principal_id" not in existing_cols
+    if not need_owner and not missing_fks:
+        return
+    with op.batch_alter_table("workflow_baseline_bindings", recreate="always") as batch_op:
+        if need_owner:
+            batch_op.add_column(
+                sa.Column("owner_principal_id", sa.String(length=100), nullable=True)
+            )
+            tokens.add("column:workflow_baseline_bindings.owner_principal_id")
+        for name, referent, local_cols, remote_cols, ondelete in missing_fks:
+            batch_op.create_foreign_key(
+                name,
+                referent,
+                local_cols,
+                remote_cols,
+                ondelete=ondelete,
+            )
+            tokens.add(f"fk:workflow_baseline_bindings.{name}")
+
+
 def upgrade() -> None:
     conn = op.get_bind()
     tables = _tables(conn)
@@ -132,15 +291,15 @@ def upgrade() -> None:
                 batch_op.add_column(sa.Column("owner_principal_id", sa.String(length=100), nullable=True))
             tokens.add("column:requirement_baselines.owner_principal_id")
 
+    # Composite parent key required by the binding's (revision_id, workflow_id)
+    # foreign key.  Created before the binding table so new schemas can enforce
+    # the revision/workflow relationship at the database layer.
+    _ensure_revision_composite_unique(conn, tables, tokens)
+
     if "workflow_baseline_bindings" not in tables:
-        op.create_table("workflow_baseline_bindings", *_BINDING_COLUMNS)
-        tokens.add("table:workflow_baseline_bindings")
+        _create_binding_table(tokens)
     else:
-        existing = _columns(conn, "workflow_baseline_bindings")
-        if "owner_principal_id" not in existing:
-            with op.batch_alter_table("workflow_baseline_bindings") as batch_op:
-                batch_op.add_column(sa.Column("owner_principal_id", sa.String(length=100), nullable=True))
-            tokens.add("column:workflow_baseline_bindings.owner_principal_id")
+        _upgrade_existing_binding_table(conn, tokens)
 
     for ix_name, table, cols, unique in _BASELINE_INDEXES:
         if ix_name not in _indexes(conn, table):
@@ -191,6 +350,11 @@ def downgrade() -> None:
         for token in tokens
         if token.startswith("index:")
     }
+    added_fks = {
+        tuple(token.split(":", 1)[1].split(".", 1))
+        for token in tokens
+        if token.startswith("fk:")
+    }
 
     if "workflow_revisions" in tables:
         existing = _columns(conn, "workflow_revisions")
@@ -201,6 +365,11 @@ def downgrade() -> None:
             if ("workflow_revisions", ix_name) in added_indexes
             and ix_name in existing_indexes
         ]
+        if (
+            ("workflow_revisions", _REVISION_COMPOSITE_UNIQUE) in added_indexes
+            and _REVISION_COMPOSITE_UNIQUE in existing_indexes
+        ):
+            drop_indexes.append(_REVISION_COMPOSITE_UNIQUE)
         drop_columns = [
             name
             for name, _column in reversed(_REVISION_BASELINE_COLUMNS)
@@ -238,9 +407,20 @@ def downgrade() -> None:
         # so SQLite never tries to drop an index on a vanished column.
         for ix_name in drop_indexes:
             op.drop_index(ix_name, table_name=table)
-        if (table, "owner_principal_id") in added_columns:
-            if "owner_principal_id" in existing:
-                with op.batch_alter_table(table) as batch_op:
+        fks_to_drop = [
+            fk_name
+            for added_table, fk_name in sorted(added_fks)
+            if added_table == table
+        ]
+        drop_owner = (
+            (table, "owner_principal_id") in added_columns
+            and "owner_principal_id" in existing
+        )
+        if fks_to_drop or drop_owner:
+            with op.batch_alter_table(table, recreate="always") as batch_op:
+                for fk_name in fks_to_drop:
+                    batch_op.drop_constraint(fk_name, type_="foreignkey")
+                if drop_owner:
                     batch_op.drop_column("owner_principal_id")
 
     if _MARKER_TABLE in tables:

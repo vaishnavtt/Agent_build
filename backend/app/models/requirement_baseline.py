@@ -9,7 +9,7 @@ by canonical digest and revisions bind to exactly one immutable baseline.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Column, DateTime, Index, JSON, String, Text
+from sqlalchemy import Column, DateTime, ForeignKey, ForeignKeyConstraint, Index, JSON, String, Text
 
 from app.database.base import Base
 
@@ -49,19 +49,43 @@ class WorkflowBaselineBindingModel(Base):
     """Associates a saved workflow + revision with its immutable requirement baseline."""
 
     __tablename__ = "workflow_baseline_bindings"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["revision_id", "workflow_id"],
+            ["workflow_revisions.id", "workflow_revisions.workflow_id"],
+            name="fk_wf_baseline_bindings_revision_workflow",
+            ondelete="CASCADE",
+        ),
+        Index(
+            "ix_wf_baseline_binding_unique",
+            "workflow_id",
+            "revision_id",
+            unique=True,
+        ),
+    )
 
     id = Column(String(36), primary_key=True, default=_uuid, index=True)
-    workflow_id = Column(String(64), nullable=False, index=True)
+    workflow_id = Column(
+        String(64),
+        ForeignKey(
+            "workflows.id",
+            name="fk_wf_baseline_bindings_workflow",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+        index=True,
+    )
     revision_id = Column(String(64), nullable=False, index=True)
-    baseline_id = Column(String(64), nullable=False, index=True)
+    baseline_id = Column(
+        String(64),
+        ForeignKey(
+            "requirement_baselines.baseline_id",
+            name="fk_wf_baseline_bindings_baseline",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+        index=True,
+    )
     baseline_digest = Column(String(64), nullable=False)
     owner_principal_id = Column(String(100), nullable=True, index=True)
     bound_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
-
-
-Index(
-    "ix_wf_baseline_binding_unique",
-    WorkflowBaselineBindingModel.workflow_id,
-    WorkflowBaselineBindingModel.revision_id,
-    unique=True,
-)
