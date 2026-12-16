@@ -395,6 +395,8 @@ class PlainStore:
             node_logs=report.node_logs,
             metrics=report.metrics,
             is_trusted=True,
+            case_id=None,
+            definition_digest=None,
         )
 
     def get_authorized_receipt(self, principal, execution_id):
@@ -608,9 +610,17 @@ def test_contract_missing_definition_digest_rejected_before_claim():
     assert runner.dispatch_count == 0
 
 
-def test_contract_partial_binding_on_claim_rejected():
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"definition_digest": None},
+        {"case_id": None},
+        {"case_id": None, "definition_digest": None},
+    ],
+)
+def test_contract_partial_binding_on_claim_rejected(overrides):
     store, runner = RegisteredCaseStore(), Runner()
-    store.claim_overrides = {"definition_digest": None}
+    store.claim_overrides = overrides
     with pytest.raises(CaseBindingError, match="different registered case"):
         run_case(store=store, revisions=RevisionReader(), runner=runner)
     assert runner.dispatch_count == 0
@@ -673,6 +683,7 @@ def test_contract_idempotency_key_is_deterministic_and_case_scoped():
         ("input_digest", _input_digest({"in1": "other"})),
         ("workflow_id", "workflow-other"),
         ("workflow_revision_id", "revision-other"),
+        ("owner_id", "other-owner"),
     ],
 )
 def test_contract_conflicting_binding_rejected(field, value):
@@ -777,7 +788,9 @@ def test_contract_missing_receipt_readback_rejected():
     [
         {"case_id": "case-other"},
         {"definition_digest": "c" * 64},
-        {"definition_digest": None},
+        {"case_id": CASE_ID, "definition_digest": None},
+        {"case_id": None, "definition_digest": DEFINITION_DIGEST},
+        {"case_id": None, "definition_digest": None},
     ],
 )
 def test_contract_wrong_case_binding_on_receipt_rejected(overrides):
@@ -812,6 +825,10 @@ def test_contract_authorized_readback_after_restart_preserves_binding():
         store, case_id=CASE_ID, definition_digest=DEFINITION_DIGEST
     )
     assert reader.get_authorized_receipt(OWNER, first.execution_id).case_id == CASE_ID
+    assert reader.get_registered_case_provenance(OWNER, first.execution_id).case_id == CASE_ID
+    assert reader.read_verified_receipt(OWNER, first.execution_id).binding == RegisteredCaseBinding(
+        CASE_ID, DEFINITION_DIGEST
+    )
 
     with pytest.raises(CaseBindingError):
         Member4AuthorizedExecutionAdapter.read_registered_case_receipt(
@@ -819,6 +836,38 @@ def test_contract_authorized_readback_after_restart_preserves_binding():
             principal=OWNER,
             execution_id=first.execution_id,
             case_id="case-2",
+            definition_digest=DEFINITION_DIGEST,
+        )
+
+
+def test_contract_registered_binding_immutable_after_claim():
+    class DriftingClaimStore(RegisteredCaseStore):
+        def persist_terminal(self, claim, report):
+            super().persist_terminal(claim, report)
+            stored = self.claims[claim.idempotency_key]
+            self.claims[claim.idempotency_key] = replace(stored, case_id="case-other")
+
+    store, runner = DriftingClaimStore(), Runner()
+    with pytest.raises(CaseBindingError):
+        run_case(store=store, revisions=RevisionReader(), runner=runner)
+    assert runner.dispatch_count == 1
+    assert store.claims[registered_case_idempotency_key(SCOPE, CASE_ID)].case_id == "case-other"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("workflow_id", "workflow-other"), ("workflow_revision_id", "revision-other")],
+)
+def test_contract_authorized_registered_readback_rejects_scope_drift(field, value):
+    store, runner = RegisteredCaseStore(), Runner()
+    first = run_case(store=store, revisions=RevisionReader(), runner=runner)
+    setattr(store.receipts[first.execution_id], field, value)
+    with pytest.raises(CaseBindingError):
+        Member4AuthorizedExecutionAdapter.read_registered_case_receipt(
+            store,
+            principal=OWNER,
+            execution_id=first.execution_id,
+            case_id=CASE_ID,
             definition_digest=DEFINITION_DIGEST,
         )
 
@@ -1586,6 +1635,8 @@ def test_contract_ordinary_execution_unaffected():
     assert result.case_id is None
     assert result.definition_digest is None
     assert result.receipt.is_trusted is True
+    assert result.receipt.case_id is None
+    assert result.receipt.definition_digest is None
     assert runner.dispatch_count == 1
 
 

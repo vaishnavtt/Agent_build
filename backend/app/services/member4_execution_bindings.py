@@ -38,7 +38,7 @@ from app.services.member4_execution_adapter import (
     Member4AuthorizedExecutionAdapter,
     ReceiptIntegrityError,
     RegisteredCaseBinding,
-    RegisteredCaseClaimProvider,
+    RegisteredCasePersistenceProvider,
     WorkflowRevisionUnavailable,
     _input_digest,
     registered_case_claim_key,
@@ -284,13 +284,18 @@ class M1PersistedReceipt:
 
 
 class M1ExecutionReceiptStore:
-    """Adapt M1's claim/update/receipt services to the M4 adapter protocol.
+    """Adapt M1's claim/update/receipt services to the ordinary M4 protocol.
 
     ``claim`` needs the actual inputs, not just their digest, because M1's
     atomic claim persists ``input_payload`` and computes/stores its own
     digest. The store is therefore constructed per-request with the inputs
     already validated by the adapter; ``claim`` verifies they hash to the
     adapter-supplied digest before delegating.
+
+    M1's registered-case claim/provenance provider has not been published yet.
+    This adapter intentionally does not implement the registered-case provider
+    surface, so production registered-case execution remains fail-closed until
+    the authoritative M1 provider is wired through a thin adapter.
     """
 
     def __init__(self, service: WorkflowService, *, inputs: Mapping[str, Any]) -> None:
@@ -855,7 +860,7 @@ async def execute_registered_case(
     baseline_digest: str,
     case_id: str,
     definition_digest: str,
-    receipts: Optional[RegisteredCaseClaimProvider] = None,
+    receipts: Optional[RegisteredCasePersistenceProvider] = None,
     revisions: Optional[AuthorizedRevisionReader] = None,
     runner: Optional[ExecutionRunner] = None,
 ) -> AuthorizedExecution:

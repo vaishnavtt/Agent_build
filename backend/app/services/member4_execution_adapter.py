@@ -275,6 +275,35 @@ class RegisteredCaseProvenanceReader(Protocol):
     ) -> RegisteredClaimProvenance | None: ...
 
 
+class RegisteredCasePersistenceProvider(
+    ExecutionReceiptStore, RegisteredCaseClaimProvider, RegisteredCaseProvenanceReader, Protocol
+):
+    """M4 adapter-facing contract for the proposed M1 registered-case ledger.
+
+    This is the explicit provider boundary the M4 adapter and binding layer
+    depend on. The method names here are M4 adapter operations, not a claim
+    about M1's unpublished callable names. A thin adapter may connect M1's
+    actual implementation later without changing M4 receipt validation.
+
+    The provider must use the same execution ledger and receipt store as
+    ordinary execution, atomically bind ``case_id`` and ``definition_digest``
+    at claim time, preserve that binding durably, and enforce principal and
+    workflow scope on authorized readback and protected provenance reads.
+    """
+
+    def claim_registered_case(
+        self,
+        *,
+        owner_id: str,
+        workflow_id: str,
+        workflow_revision_id: str,
+        idempotency_key: str,
+        input_digest: str,
+        case_id: str,
+        definition_digest: str,
+    ) -> ExecutionClaim: ...
+
+
 @dataclass(frozen=True)
 class AuthorizedExecution:
     execution_id: str
