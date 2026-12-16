@@ -150,6 +150,32 @@ claim provenance from the authoritative store. A trusted flag, matching `case_id
 return provenance fails closed. The durable receipt and provenance are re-read after restart,
 so a restart cannot lose or change the binding.
 
+### 4.1 Original-context preflight and downstream evidence mutation
+
+Registered evaluation requires the complete original authorized execution context: principal,
+owner, workflow, immutable revision, execution ID, case, definition revision, definition
+digest and input digest. Receipt workflow/revision must match the requested scope, and
+readback requires the exact execution ID. Any mismatch is rejected before assertion
+evaluation or persistence.
+
+M4 returns an isolated deep snapshot from authorized receipt readback. During assertion
+evaluation the execution evidence is built from copied receipt data, inputs are snapshotted
+before evaluation, and the result is rejected if the receipt, definition, scope or execution
+evidence changes while assertions run. Returned evidence holds isolated scope and test
+reference copies. Downstream consumers therefore cannot mutate authoritative receipt evidence
+through M4 readback or assertion evidence, and mutation is rejected before persistence.
+
+### 4.2 PR #28 coordination status (Amekh)
+
+The reported PR #28 checkpoint was `b4e541dd47f8d69fe94f00b76ce6ff6a144da7b1`; the actual
+PR #28 head inspected for isolated compatibility is `28b8b82bad7b1fce65de44729e81caa484214dbd`
+(`fd3c0e0`, `28b8b82`, draft, not merged into PR #29). M4's isolated compatibility run at
+that head passed all 363 selected M5/M6/M4 tests (20 targeted complete-original-context
+preflight and downstream evidence mutation cases passed independently). The exact boundary fields and the
+provider's obligation to return fresh authorized snapshots remain to be confirmed with
+Amekh; until then M4 retains fail-closed isolation and does not import or incorporate PR #28
+changes.
+
 ## 5. Member 5 / Member 6 consumption
 
 - **M5 assertions:** the actual entry point is
@@ -209,11 +235,11 @@ that should not be present.
 | Owner | Item |
 |---|---|
 | Alan (M1) | Migration 010: nullable `case_id`/`definition_digest` + both-or-neither constraint; `claim_registered_case` with the semantics above; `get_registered_case_provenance` on the same authoritative store; binding shipped in authorized receipt reads. Not yet present on any remote ref (highest migration is 009), so production dispatch stays fail-closed. M4 did not guess provider signatures; the additive provenance interface is pending Alan's confirmation. |
-| Amekh (M5/M6) | Compatibility target is PR #28 checkpoint `b4e541dd47f8d69fe94f00b76ce6ff6a144da7b1` (awaiting independent reacceptance; not merged into PR #29). PR #27 provides `evaluate_registered`; M4 routes that entry point through `read_registered_case_receipt` and preserves M6's isolated durable multi-input verification. |
+| Amekh (M5/M6) | Compatibility target is PR #28 head `28b8b82bad7b1fce65de44729e81caa484214dbd` (reported checkpoint `b4e541d`; awaiting independent reacceptance; not merged into PR #29). PR #27 provides `evaluate_registered`; M4 routes that entry point through `read_registered_case_receipt` and preserves M6's isolated durable multi-input verification. Unanswered contract questions: exact PR #28 boundary fields for complete original-context preflight, and whether M5 expects M4 readback/evidence to be a fresh snapshot or provider-immutable value. |
 
 ## 9. Test evidence
 
-`backend/tests/test_member4_registered_case_execution.py` — 123 contract tests covering valid
+`backend/tests/test_member4_registered_case_execution.py` — 130 contract tests covering valid
 claim, strict canonical digest rejection (uppercase, wrong length, whitespace, non-hex and
 matching malformed caller/provider values) with zero claims, zero dispatches and zero
 terminal persistence, missing/partial binding, ordinary-with-binding rejection (claim and
@@ -231,8 +257,10 @@ of the general-reader bypass, **zero assertion evaluations and zero persistence 
 each of the 14 invalid receipt shapes** (instrumented counters, not just `None`), exact single
 evaluation and exact persistence acknowledgment for a valid receipt, a structural pin that
 `evaluate_case` calls `evaluate_registered` and never ordinary `evaluate`, baseline-association
-and execution-scope refusal with zero side effects, ordinary evaluation compatibility, and
-real M5 registry alignment (registry real, evidence source double). Durable candidate tests
+and execution-scope refusal with zero side effects, complete original-context mismatch
+refusal with zero evaluations/persistence, isolated receipt readback, downstream receipt,
+evidence and scope mutation rejection before persistence, ordinary evaluation compatibility,
+and real M5 registry alignment (registry real, evidence source double). Durable candidate tests
 reject stale graph digest, wrong/missing/candidate source revision, baseline mismatch,
 verified candidate, tampered snapshot and workflow mismatch before claim/dispatch/persistence.
 All provider doubles are fixtures; they do **not** constitute production acceptance.

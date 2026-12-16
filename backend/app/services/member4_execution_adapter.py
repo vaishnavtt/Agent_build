@@ -735,7 +735,14 @@ class Member4AuthorizedExecutionAdapter:
             raise ReceiptIntegrityError("The persisted receipt contains no execution evidence.")
         if receipt.metrics is None:
             raise ReceiptIntegrityError("The persisted receipt is missing execution metrics.")
-        return receipt
+        try:
+            # Return an isolated snapshot so downstream consumers cannot mutate
+            # provider-owned evidence after verification.
+            return copy.deepcopy(receipt)
+        except Exception:
+            raise ReceiptIntegrityError(
+                "The authorized receipt evidence cannot be isolated."
+            ) from None
 
     @classmethod
     def read_registered_case_receipt(

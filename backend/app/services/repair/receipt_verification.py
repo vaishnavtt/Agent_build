@@ -1,5 +1,6 @@
 """Join authorized M4 terminal receipts, published M5 assertions and M6 verification."""
 
+import copy
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
@@ -41,8 +42,38 @@ from app.services.validation import WorkflowValidator
 
 
 EvidenceSource = Literal["member4_engine", "injected_fixture"]
-_EVIDENCE_ERRORS = (AttributeError, KeyError, TypeError, ValueError, PermissionError, ExecutionIntegrationError)
+_EVIDENCE_ERRORS = (
+    AttributeError, copy.Error, KeyError, TypeError, ValueError, PermissionError,
+    ExecutionIntegrationError,
+)
 _SUPPORTED_TERMINAL_STATES = {"SUCCESS": "COMPLETED", "FAILED": "FAILED"}
+
+
+def _same_evidence_value(left, right) -> bool:
+    """Compare nested evidence without bool/int or int/float coercion."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if len(left) != len(right):
+            return False
+        return all(
+            key in right and _same_evidence_value(value, right[key])
+            for key, value in left.items()
+        )
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(
+            _same_evidence_value(a, b) for a, b in zip(left, right)
+        )
+    if callable(getattr(left, "model_dump", None)):
+        try:
+            return _same_evidence_value(
+                left.model_dump(mode="python"), right.model_dump(mode="python")
+            )
+        except Exception:
+            return False
+    if hasattr(left, "__dict__"):
+        return _same_evidence_value(vars(left), vars(right))
+    return left == right
 
 
 @dataclass(frozen=True)
@@ -97,7 +128,18 @@ class TerminalReceiptAssertions:
         definition: ImmutableTestDefinition,
     ) -> TerminalAssertionEvidence | None:
         try:
-            return self._evaluate(scope, definition, self._read(principal, scope))
+            receipt = self._read(principal, scope)
+            scope_snapshot = copy.deepcopy(scope)
+            definition_snapshot = copy.deepcopy(definition)
+            receipt_snapshot = copy.deepcopy(receipt)
+            evidence = self._evaluate(scope, definition, receipt)
+            if evidence is None or not (
+                _same_evidence_value(scope, scope_snapshot)
+                and _same_evidence_value(definition, definition_snapshot)
+                and _same_evidence_value(receipt, receipt_snapshot)
+            ):
+                return None
+            return evidence
         except _EVIDENCE_ERRORS:
             return None
 
@@ -128,7 +170,17 @@ class TerminalReceiptAssertions:
                 raise ValueError(
                     "Execution receipt is outside the requested workflow revision."
                 )
-            return self._evaluate(scope, definition, receipt, case_binding="required")
+            scope_snapshot = copy.deepcopy(scope)
+            definition_snapshot = copy.deepcopy(definition)
+            receipt_snapshot = copy.deepcopy(receipt)
+            evidence = self._evaluate(scope, definition, receipt, case_binding="required")
+            if evidence is None or not (
+                _same_evidence_value(scope, scope_snapshot)
+                and _same_evidence_value(definition, definition_snapshot)
+                and _same_evidence_value(receipt, receipt_snapshot)
+            ):
+                return None
+            return evidence
         except _EVIDENCE_ERRORS:
             return None
 
@@ -142,6 +194,9 @@ class TerminalReceiptAssertions:
     ) -> TerminalAssertionEvidence | None:
         if case_binding not in ("ignore", "match_if_present", "required"):
             raise ValueError("Unknown registered-case binding policy.")
+        scope_snapshot = copy.deepcopy(scope)
+        definition_snapshot = copy.deepcopy(definition)
+        receipt_snapshot = copy.deepcopy(receipt)
         case = TestCaseSchema.model_validate(definition.case.model_dump())
         digest = compute_test_definition_digest(case)
         # Ordinary evaluation ignores case binding for compatibility. Registered
@@ -172,9 +227,9 @@ class TerminalReceiptAssertions:
 
         evidence = ExecutionResult(
             status=status,
-            output_data=receipt.output_result,
-            error=receipt.error_message,
-            error_code=receipt.error_code,
+            output_data=copy.deepcopy(receipt.output_result),
+            error=copy.deepcopy(receipt.error_message),
+            error_code=copy.deepcopy(receipt.error_code),
             execution_id=receipt.execution_id,
             snapshot_id=scope.workflow_revision_id,
             duration_ms=duration,
@@ -193,7 +248,19 @@ class TerminalReceiptAssertions:
             (f"assertion-{index}", self._evaluator.evaluate(assertion, evidence).passed)
             for index, assertion in enumerate(case.typed_assertions, start=1)
         )
-        return TerminalAssertionEvidence(scope, definition.reference, digest, terminal, receipt.execution_id, self._source, outcomes)
+        # Reject evidence that changed while assertions were evaluating. Return
+        # isolated copies so downstream consumers cannot mutate authority data.
+        if not (
+            _same_evidence_value(scope, scope_snapshot)
+            and _same_evidence_value(definition, definition_snapshot)
+            and _same_evidence_value(receipt, receipt_snapshot)
+            and _same_evidence_value(evidence.output_data, receipt.output_result)
+        ):
+            return None
+        return TerminalAssertionEvidence(
+            copy.deepcopy(scope), copy.deepcopy(definition.reference), digest, terminal,
+            receipt.execution_id, self._source, outcomes,
+        )
 
 
 @dataclass(frozen=True)

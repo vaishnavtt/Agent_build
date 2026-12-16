@@ -1885,6 +1885,14 @@ def test_contract_provenance_mismatch_rejected_without_evaluation_or_persistence
     assert evaluator.calls == 0
     assert store.claim_calls == 0
     assert store.persist_calls == 0
+    recording = RecordingAssertionStore()
+    orchestrator = ReliabilityOrchestrator(
+        registered_case_source(),
+        assertions=registered_assertions(ProvenanceStore(receipt, **overrides)),
+        store=recording,
+    )
+    assert execute_instrumented(orchestrator) is None
+    assert recording.calls == []
     with pytest.raises(CaseBindingError):
         Member4AuthorizedExecutionAdapter.read_registered_case_receipt(
             store,
@@ -1914,3 +1922,135 @@ def test_contract_valid_protected_provenance_reads_and_acknowledges_once():
     assert evaluator.calls == 1
     assert len(recording.calls) == 1
     assert store.claim_calls == 0 and store.persist_calls == 0
+
+
+def test_contract_read_registered_case_receipt_returns_isolated_snapshot():
+    receipt = _receipt(execution_id=ORIGINAL_RUN)
+    store = ProtectedReceiptStore(receipt)
+    isolated = Member4AuthorizedExecutionAdapter.read_registered_case_receipt(
+        store,
+        principal=OWNER,
+        execution_id=ORIGINAL_RUN,
+        case_id=CASE_ID,
+        definition_digest=DEFINITION_DIGEST,
+        definition_revision_id=DEFINITION.reference.definition_revision_id,
+    )
+    isolated.output_result["result"] = "tampered"
+    assert store._receipt.output_result["result"] == EXPECTED
+
+
+def test_contract_downstream_receipt_mutation_rejected_before_persistence():
+    receipt = _receipt(execution_id=ORIGINAL_RUN)
+    assertions = registered_assertions(ProtectedReceiptStore(receipt))
+    evaluator = CountingAssertionEvaluator(assertions._evaluator)
+    assertions._evaluator = evaluator
+    original_evaluate = assertions._evaluate
+
+    def mutating_evaluate(scope, definition, evaluated_receipt, **kwargs):
+        evidence = original_evaluate(scope, definition, evaluated_receipt, **kwargs)
+        evaluated_receipt.output_result["result"] = "tampered"
+        return evidence
+
+    assertions._evaluate = mutating_evaluate
+    recording = RecordingAssertionStore()
+    orchestrator = ReliabilityOrchestrator(
+        registered_case_source(), assertions=assertions, store=recording
+    )
+    assert execute_instrumented(orchestrator) is None
+    assert evaluator.calls == 1
+    assert recording.calls == []
+    assert receipt.output_result["result"] == EXPECTED
+
+
+def test_contract_downstream_evidence_mutation_rejected_before_persistence():
+    receipt = _receipt(execution_id=ORIGINAL_RUN)
+    assertions = registered_assertions(ProtectedReceiptStore(receipt))
+    inner = assertions._evaluator
+
+    class MutatingEvidenceEvaluator:
+        def __init__(self):
+            self.calls = 0
+
+        def evaluate(self, assertion, evidence):
+            self.calls += 1
+            result = inner.evaluate(assertion, evidence)
+            evidence.output_data["result"] = "tampered"
+            return result
+
+    evaluator = MutatingEvidenceEvaluator()
+    assertions._evaluator = evaluator
+    recording = RecordingAssertionStore()
+    orchestrator = ReliabilityOrchestrator(
+        registered_case_source(), assertions=assertions, store=recording
+    )
+    assert execute_instrumented(orchestrator) is None
+    assert evaluator.calls == 1
+    assert recording.calls == []
+    assert receipt.output_result["result"] == EXPECTED
+
+
+def test_contract_downstream_scope_mutation_rejected_before_persistence():
+    scope = SCOPE.model_copy(deep=True)
+    receipt = _receipt(execution_id=ORIGINAL_RUN)
+    assertions = registered_assertions(ProtectedReceiptStore(receipt))
+    inner = assertions._evaluator
+
+    class MutatingScopeEvaluator:
+        def __init__(self):
+            self.calls = 0
+
+        def evaluate(self, assertion, evidence):
+            self.calls += 1
+            result = inner.evaluate(assertion, evidence)
+            scope.workflow_id = "workflow-other"
+            return result
+
+    evaluator = MutatingScopeEvaluator()
+    assertions._evaluator = evaluator
+    recording = RecordingAssertionStore()
+    orchestrator = ReliabilityOrchestrator(
+        registered_case_source(scope=scope), assertions=assertions, store=recording
+    )
+    assert orchestrator.evaluate_case(
+        OWNER,
+        scope,
+        baseline_id=BASELINE_ID,
+        baseline_digest=BASELINE_DIGEST,
+        case_id=CASE_ID,
+        definition_digest=DEFINITION_DIGEST,
+        execution_id=ORIGINAL_RUN,
+    ) is None
+    assert evaluator.calls == 1
+    assert recording.calls == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"workflow_id": "workflow-other"},
+        {"workflow_revision_id": "revision-other"},
+        {"execution_run_id": "other-run"},
+    ],
+)
+def test_contract_complete_original_context_mismatch_rejected_without_side_effects(overrides):
+    scope = SCOPE.model_copy(update=overrides)
+    receipt = _receipt(execution_id=ORIGINAL_RUN)
+    assertions = registered_assertions(ProtectedReceiptStore(receipt))
+    evaluator = CountingAssertionEvaluator(assertions._evaluator)
+    assertions._evaluator = evaluator
+    recording = RecordingAssertionStore()
+    orchestrator = ReliabilityOrchestrator(
+        registered_case_source(scope=scope), assertions=assertions, store=recording
+    )
+    assert assertions.evaluate_registered(OWNER, scope, DEFINITION) is None
+    assert orchestrator.evaluate_case(
+        OWNER,
+        scope,
+        baseline_id=BASELINE_ID,
+        baseline_digest=BASELINE_DIGEST,
+        case_id=CASE_ID,
+        definition_digest=DEFINITION_DIGEST,
+        execution_id=ORIGINAL_RUN,
+    ) is None
+    assert evaluator.calls == 0
+    assert recording.calls == []
