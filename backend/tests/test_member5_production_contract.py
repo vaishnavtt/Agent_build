@@ -262,3 +262,134 @@ def test_candidate_uses_one_isolated_verified_receipt(setup, change):
     else:
         assert result is not None
         assert counts == {"reads": 1, "evaluate": 4, "persist": 2}
+
+@pytest.mark.parametrize("defect", ["later_context", "status", "nested_dict", "nested_list", "nested_type", "scalar",
+    "added", "removed", "context", "definition", "outcomes", "persist_context", "persist_outcomes",
+    "bad_ack", "bad_readback", "stable"])
+def test_protected_evidence_pipeline(setup, defect):
+    from copy import deepcopy
+    counts = {"original": 0, "candidate": 0, "evaluate": 0, "persist": 0}
+    writes = []
+    contexts = {}
+    for definition in (setup.failed, setup.regression):
+        ref = definition.reference
+        association = setup.cases[ref]
+        for rid in (association.run.original_scope.execution_run_id, association.run.execution.run_id):
+            old = setup.readers.receipts[rid]
+            output = deepcopy(old.output_result)
+            output["nested"] = {"list": [1, {"value": "original"}]}
+            setup.readers.receipts[rid] = SimpleNamespace(**{**vars(old), "output_result": output}, metrics=old.metrics,
+                definition_revision_id=ref.definition_revision_id)
+        baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
+        original = RegisteredTestCaseLookup(setup.readers).resolve_registered_case(setup.principal, setup.scope,
+            baseline_id=baseline_id, baseline_digest=baseline_digest, case_id=ref.test_id,
+            definition_digest=definition.digest)
+        contexts[ref] = (original, replace(original, workflow_revision_id="candidate"))
+    if defect == "later_context":
+        a, b = contexts[setup.regression.reference]
+        contexts[setup.regression.reference] = (replace(a, case_id="substituted"), b)
+    read = setup.readers.get_authorized_receipt
+    def counted_read(principal, run_id):
+        counts["candidate" if run_id.startswith("candidate") else "original"] += 1
+        return read(principal, run_id)
+    setup.readers.get_authorized_receipt = counted_read
+    evaluate = setup.assertions._evaluate
+    def altered(scope, definition, receipt):
+        counts["evaluate"] += 1
+        if scope.execution_run_id == "candidate-run":
+            if defect == "status": receipt.status = "FAILED"
+            if defect == "nested_dict": receipt.output_result["nested"]["list"][1]["value"] = "modified"
+            if defect == "nested_list": receipt.output_result["nested"]["list"].append(3)
+            if defect == "nested_type": receipt.output_result["nested"]["list"][0] = True
+            if defect == "scalar": receipt.output_result["text"] = "modified"
+            if defect == "added": receipt.output_result["added"] = True
+            if defect == "removed": receipt.output_result.pop("nested")
+            if defect == "context": contexts[setup.failed.reference][1].input_payload["text"] = "modified"
+            if defect == "definition": definition.case.typed_assertions[0].expected_value = "modified"
+        result = evaluate(scope, definition, receipt)
+        if defect == "outcomes" and scope.execution_run_id == "candidate-run":
+            result = replace(result, assertions=(("assertion-1", False),))
+        return result
+    setup.assertions._evaluate = altered
+    class Store:
+        records = {}
+        def persist(self, principal, context, revision, execution_id, outcomes):
+            counts["persist"] += 1
+            ack = ProductionAssertionAcknowledgment(principal.principal_id, context.workflow_id,
+                context.workflow_revision_id, context.baseline_id, context.baseline_digest, context.case_id,
+                revision, context.definition_digest, context.input_digest, execution_id, outcomes, True)
+            writes.append((execution_id, outcomes))
+            self.records[execution_id] = ack
+            if defect == "persist_context": context.input_payload["text"] = "modified"
+            if defect == "persist_outcomes": return replace(ack, outcomes=(("assertion-1", False),))
+            if defect == "bad_ack": return replace(ack, execution_id="wrong")
+            return ack
+        def read_assertion(self, principal, context, revision, execution_id):
+            ack = self.records[execution_id]
+            return replace(ack, execution_id="wrong") if defect == "bad_readback" else ack
+    result = validate_candidate_coverage(setup.principal, setup.scope, setup.candidate, setup.readers,
+        SimpleNamespace(get_case_runs=lambda *_: setup.cases), contexts, setup.assertions, Store())
+    if defect == "stable":
+        assert result is not None
+        assert counts == {"original": 2, "candidate": 2, "evaluate": 4, "persist": 2}
+    else:
+        assert result is None
+        if defect == "later_context":
+            assert counts == {"original": 1, "candidate": 0, "evaluate": 0, "persist": 0}
+        elif defect in ("persist_context", "persist_outcomes", "bad_ack", "bad_readback"):
+            assert counts == {"original": 2, "candidate": 2, "evaluate": 4, "persist": 1}
+            assert len(writes) == 1  # invocation in the controlled provider; no durability claim
+        else:
+            assert counts == {"original": 2, "candidate": 2, "evaluate": 2, "persist": 0}
+            assert writes == []
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_all_originals_preflight_before_any_candidate_read(setup, position):
+    from tests.test_receipt_verification import make_definition
+    from app.services.repair.receipt_verification import RegisteredCaseExecution
+    from app.schemas.repair import CandidateExecution
+    third = make_definition("third", "format", "plain")
+    baseline = setup.readers.baseline
+    new_baseline = baseline.baseline.model_copy(update={"regression_tests": baseline.baseline.regression_tests + (third.reference,)})
+    setup.readers.baseline = replace(baseline, baseline=new_baseline, definitions=baseline.definitions + (third,))
+    template = setup.cases[setup.regression.reference]
+    orig_scope = template.run.original_scope.model_copy(update={"execution_run_id": "original-third"})
+    run = replace(template.run, original_scope=orig_scope,
+        execution=CandidateExecution(run_id="candidate-third", status="passed"))
+    setup.cases[third.reference] = replace(template, test=third.reference, definition_digest=third.digest, run=run)
+    contexts = {}
+    for definition in (setup.failed, setup.regression, third):
+        ref = definition.reference
+        if ref == third.reference:
+            for name, source in (("original-third", "original-regression"), ("candidate-third", "candidate-regression")):
+                old = setup.readers.receipts[source]
+                setup.readers.receipts[name] = SimpleNamespace(**{**vars(old), "execution_id": name, "case_id": ref.test_id, "definition_digest": definition.digest})
+        for rid in (setup.cases[ref].run.original_scope.execution_run_id, setup.cases[ref].run.execution.run_id):
+            old = setup.readers.receipts[rid]
+            setup.readers.receipts[rid] = SimpleNamespace(**{**vars(old), "metrics": old.metrics,
+                "definition_revision_id": ref.definition_revision_id})
+        baseline_id, baseline_digest = baseline.requirements_reference
+        original = RegisteredTestCaseLookup(setup.readers).resolve_registered_case(setup.principal, setup.scope,
+            baseline_id=baseline_id, baseline_digest=baseline_digest, case_id=ref.test_id, definition_digest=definition.digest)
+        contexts[ref] = (original, replace(original, workflow_revision_id="candidate"))
+    ref = (setup.failed.reference, setup.regression.reference, third.reference)[position]
+    original, candidate = contexts[ref]
+    contexts[ref] = (replace(original, case_id="wrong"), candidate)
+    counts = {"original": 0, "candidate": 0, "evaluate": 0, "persist": 0}
+    read = setup.readers.get_authorized_receipt
+    def counted(principal, run_id):
+        counts["candidate" if run_id.startswith("candidate") else "original"] += 1
+        return read(principal, run_id)
+    setup.readers.get_authorized_receipt = counted
+    evaluate = setup.assertions._evaluate
+    def counted_evaluate(*args):
+        counts["evaluate"] += 1
+        return evaluate(*args)
+    setup.assertions._evaluate = counted_evaluate
+    class Store:
+        def persist(self, *args): counts["persist"] += 1
+    result = validate_candidate_coverage(setup.principal, setup.scope, setup.candidate, setup.readers,
+        SimpleNamespace(get_case_runs=lambda *_: setup.cases), contexts, setup.assertions, Store())
+    assert result is None
+    assert counts == {"original": position, "candidate": 0, "evaluate": 0, "persist": 0}
