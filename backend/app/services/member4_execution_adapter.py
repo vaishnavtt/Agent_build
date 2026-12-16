@@ -107,6 +107,20 @@ class RegisteredCaseBinding:
             raise CaseBindingError("A valid registered definition digest is required.")
 
 
+def registered_case_claim_key(
+    workflow_id: str, workflow_revision_id: str, execution_id: str, case_id: str
+) -> str:
+    """Canonical protected-claim key for one registered case run.
+
+    Material is the original recovery identity plus the case ID - deliberately
+    not the definition or input digest, so a changed definition or input under
+    the same case/run surfaces as a durable claim conflict instead of a second
+    execution.
+    """
+    material = "\x1f".join((workflow_id, workflow_revision_id, execution_id, case_id))
+    return "m4case:" + hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
 def _is_valid_identifier(value: Any) -> bool:
     return (
         isinstance(value, str)
@@ -223,6 +237,45 @@ class RegisteredCaseClaimProvider(Protocol):
 
 
 @dataclass(frozen=True)
+class RegisteredClaimProvenance:
+    """Immutable provenance of a protected registered-case execution claim.
+
+    Only the authoritative execution provider (the same ledger that performed
+    the atomic registered-case claim) may supply this. A receipt's own
+    ``case_id``/``definition_digest`` fields are *not* provenance: an ordinary
+    execution row could be written with those labels. The claim identity ties
+    the receipt to the protected claim that created it.
+    """
+
+    claim_id: str
+    execution_id: str
+    owner_id: str
+    workflow_id: str
+    workflow_revision_id: str
+    baseline_id: str
+    baseline_digest: str
+    case_id: str
+    definition_revision_id: str
+    definition_digest: str
+    input_digest: str
+    idempotency_key: str
+
+
+class RegisteredCaseProvenanceReader(Protocol):
+    """Optional provider surface required only for registered-case evidence.
+
+    The ordinary ``get_authorized_receipt`` surface stays unchanged: this
+    method is additive and must be implemented by the protected claim store.
+    """
+
+    def get_registered_case_provenance(
+        self,
+        principal: HostPrincipal,
+        execution_id: str,
+    ) -> RegisteredClaimProvenance | None: ...
+
+
+@dataclass(frozen=True)
 class AuthorizedExecution:
     execution_id: str
     status: str
@@ -265,6 +318,16 @@ class RegisteredCaseReceiptReader:
                 "The authorized receipt is not bound to the requested registered case."
             )
         return receipt
+
+    def get_registered_case_provenance(self, principal: HostPrincipal, execution_id: str):
+        """Forward protected provenance without fabricating it from the receipt."""
+        reader = getattr(self._receipts, "get_registered_case_provenance", None)
+        if not callable(reader):
+            raise CaseBindingError(
+                "The authorized store cannot establish protected registered-case "
+                "claim provenance."
+            )
+        return reader(principal, execution_id)
 
 
 _TERMINAL_STATUSES = frozenset({"SUCCESS", "FAILED", "REJECTED", "CANCELLED"})
@@ -672,11 +735,16 @@ class Member4AuthorizedExecutionAdapter:
         execution_id: str,
         case_id: str,
         definition_digest: str,
+        definition_revision_id: str | None = None,
     ) -> PersistedExecutionReceipt:
-        """Authorized readback that requires the exact registered-case binding.
+        """Authorized readback that requires protected registered-case provenance.
 
-        Restart-safe: the binding is re-checked against the durable receipt, so
-        a restart can neither lose nor change it. No execution or write occurs.
+        Matching ``case_id``/``definition_digest`` fields are not proof: an
+        ordinary trusted execution row can be labelled with them. The
+        authoritative store must also return the immutable provenance of the
+        protected claim that produced this exact execution row. A store that
+        cannot establish that provenance fails closed. Restart-safe: the
+        binding and provenance are re-read from durable state; no write occurs.
         """
         expected = RegisteredCaseBinding(case_id=case_id, definition_digest=definition_digest)
         receipt = cls.read_terminal_receipt(
@@ -686,7 +754,67 @@ class Member4AuthorizedExecutionAdapter:
             raise CaseBindingError(
                 "The authorized receipt is not bound to the requested registered case."
             )
+        cls._require_protected_provenance(
+            reader, principal, receipt, expected, definition_revision_id
+        )
         return receipt
+
+    @staticmethod
+    def _require_protected_provenance(
+        reader: AuthorizedReceiptReader,
+        principal: HostPrincipal,
+        receipt: PersistedExecutionReceipt,
+        expected: RegisteredCaseBinding,
+        definition_revision_id: str | None,
+    ) -> None:
+        provenance_reader = getattr(reader, "get_registered_case_provenance", None)
+        if not callable(provenance_reader):
+            raise CaseBindingError(
+                "The authorized store cannot establish protected registered-case "
+                "claim provenance; refusing registered-case evidence."
+            )
+        provenance = provenance_reader(principal, receipt.execution_id)
+        if provenance is None:
+            raise CaseBindingError(
+                "Protected registered-case claim provenance is unavailable."
+            )
+
+        def field(name: str):
+            value = getattr(provenance, name, _MISSING_TRUST)
+            if value is _MISSING_TRUST:
+                raise CaseBindingError(
+                    "Protected registered-case claim provenance is incomplete."
+                )
+            return value
+
+        if (
+            field("execution_id") != receipt.execution_id
+            or field("owner_id") != receipt.owner_id
+            or field("workflow_id") != receipt.workflow_id
+            or field("workflow_revision_id") != receipt.workflow_revision_id
+            or field("input_digest") != receipt.input_digest
+            or field("idempotency_key") != receipt.idempotency_key
+            or field("case_id") != expected.case_id
+            or field("definition_digest") != expected.definition_digest
+        ):
+            raise CaseBindingError(
+                "Protected claim provenance does not match the registered receipt."
+            )
+        if not _is_valid_identifier(field("claim_id")):
+            raise CaseBindingError("Protected claim identity is invalid.")
+        if not _is_valid_identifier(field("baseline_id")):
+            raise CaseBindingError("Protected baseline identity is invalid.")
+        if not _is_valid_identifier(field("definition_revision_id")):
+            raise CaseBindingError("Protected definition revision is invalid.")
+        if not _is_valid_digest(field("baseline_digest")):
+            raise CaseBindingError("Protected canonical baseline digest is invalid.")
+        if (
+            definition_revision_id is not None
+            and field("definition_revision_id") != definition_revision_id
+        ):
+            raise CaseBindingError(
+                "Protected definition revision does not match the requested definition."
+            )
 
     @staticmethod
     def _subject_id(principal: HostPrincipal) -> str:

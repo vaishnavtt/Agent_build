@@ -119,6 +119,7 @@ class TerminalReceiptAssertions:
                 execution_id=scope.execution_run_id,
                 case_id=definition.case.test_case_id,
                 definition_digest=definition.digest,
+                definition_revision_id=definition.reference.definition_revision_id,
             )
             if (receipt.workflow_id, receipt.workflow_revision_id) != (
                 scope.workflow_id,

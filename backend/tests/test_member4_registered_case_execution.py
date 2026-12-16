@@ -27,6 +27,7 @@ from app.services.member4_execution_adapter import (
     ReceiptUnavailable,
     RegisteredCaseBinding,
     RegisteredCaseReceiptReader,
+    RegisteredClaimProvenance,
     WorkflowRevisionUnavailable,
     _input_digest,
 )
@@ -40,6 +41,7 @@ from app.services.repair.receipt_verification import (
     RegisteredVerificationBaseline,
     TerminalReceiptAssertions,
 )
+from app.services.repair.graph_policy import fingerprint
 from app.services.repair.recovery_contracts import (
     BaselineTest,
     RecoveryScope,
@@ -115,23 +117,62 @@ class Revision:
     id: str
     workflow_id: str
     snapshot: dict
+    graph_digest: str | None = None
+    requirements_baseline: dict | None = None
+    is_candidate: bool = False
+    source_revision_id: str | None = None
+
+
+_AUTO = object()
 
 
 class RevisionReader:
     """CONTRACT DOUBLE: authorized immutable revision reader."""
 
-    def __init__(self, owner_id: str = "owner", workflow_id: str = WORKFLOW_ID, revision_id: str = REVISION_ID):
+    def __init__(
+        self,
+        owner_id: str = "owner",
+        workflow_id: str = WORKFLOW_ID,
+        revision_id: str = REVISION_ID,
+        *,
+        snapshot: dict | None = None,
+        graph_digest=_AUTO,
+        requirements_baseline=_AUTO,
+        is_candidate: bool = False,
+    ):
         self.owner_id = owner_id
-        self.revision = Revision(
-            id=revision_id,
-            workflow_id=workflow_id,
-            snapshot={
+        if snapshot is None:
+            snapshot = {
                 "id": workflow_id,
                 "name": "Registered case workflow",
                 "revision_id": revision_id,
+                "metadata": {
+                    "id": workflow_id,
+                    "name": "Registered case workflow",
+                    "requirements_baseline": {
+                        "baseline_id": BASELINE_ID,
+                        "baseline_digest": BASELINE_DIGEST,
+                    },
+                },
                 "nodes": copy.deepcopy(NODES),
                 "edges": copy.deepcopy(EDGES),
-            },
+            }
+        snapshot = copy.deepcopy(snapshot)
+        if requirements_baseline is _AUTO:
+            metadata = snapshot.get("metadata")
+            requirements_baseline = (
+                dict(metadata["requirements_baseline"])
+                if isinstance(metadata, dict)
+                and isinstance(metadata.get("requirements_baseline"), dict)
+                else None
+            )
+        self.revision = Revision(
+            id=revision_id,
+            workflow_id=workflow_id,
+            snapshot=snapshot,
+            graph_digest=fingerprint(snapshot) if graph_digest is _AUTO else graph_digest,
+            requirements_baseline=requirements_baseline,
+            is_candidate=is_candidate,
         )
         self.calls = 0
 
@@ -288,6 +329,31 @@ class RegisteredCaseStore:
             raise PermissionError("Execution receipt access denied.")
         return receipt
 
+    def get_registered_case_provenance(self, principal, execution_id):
+        """Provenance comes from the atomic claim, not from receipt fields."""
+        if principal.is_authenticated is not True:
+            raise PermissionError("A verified host principal is required.")
+        for claim in self.claims.values():
+            if claim.execution_id != execution_id or claim.case_id is None:
+                continue
+            if principal.principal_id != claim.owner_id:
+                raise PermissionError("Execution receipt access denied.")
+            return RegisteredClaimProvenance(
+                claim_id=claim.idempotency_key,
+                execution_id=claim.execution_id,
+                owner_id=claim.owner_id,
+                workflow_id=claim.workflow_id,
+                workflow_revision_id=claim.workflow_revision_id,
+                baseline_id=BASELINE_ID,
+                baseline_digest=BASELINE_DIGEST,
+                case_id=claim.case_id,
+                definition_revision_id=f"definition-{claim.case_id}",
+                definition_digest=claim.definition_digest,
+                input_digest=claim.input_digest,
+                idempotency_key=claim.idempotency_key,
+            )
+        return None
+
 
 class PlainStore:
     """CONTRACT DOUBLE: ordinary-only store (no atomic case binding)."""
@@ -371,6 +437,8 @@ def run_case(
     scope=SCOPE,
     context=None,
     case_id=CASE_ID,
+    baseline_id=BASELINE_ID,
+    baseline_digest=BASELINE_DIGEST,
     definition_digest=DEFINITION_DIGEST,
     lookup=None,
 ):
@@ -379,8 +447,8 @@ def run_case(
             lookup=lookup or StubLookup(make_context() if context is None else context),
             principal=principal,
             scope=scope,
-            baseline_id=BASELINE_ID,
-            baseline_digest=BASELINE_DIGEST,
+            baseline_id=baseline_id,
+            baseline_digest=baseline_digest,
             case_id=case_id,
             definition_digest=definition_digest,
             receipts=store,
@@ -462,7 +530,7 @@ def test_contract_missing_case_id_rejected_before_claim():
 
 def test_contract_missing_definition_digest_rejected_before_claim():
     store, runner = RegisteredCaseStore(), Runner()
-    with pytest.raises(CaseBindingError):
+    with pytest.raises(ReceiptIntegrityError, match="canonical"):
         run_case(
             store=store,
             revisions=RevisionReader(),
@@ -470,7 +538,7 @@ def test_contract_missing_definition_digest_rejected_before_claim():
             context=make_context(definition_digest=""),
             definition_digest="",
         )
-    with pytest.raises(ReceiptIntegrityError, match="incomplete"):
+    with pytest.raises(ReceiptIntegrityError, match="canonical"):
         run_case(
             store=store,
             revisions=RevisionReader(),
@@ -822,13 +890,74 @@ def _receipt(**overrides):
 
 
 class ReceiptOnlyStore:
-    """CONTRACT DOUBLE: returns one pre-built receipt for any read."""
+    """CONTRACT DOUBLE: returns one pre-built receipt for any read.
+
+    Deliberately exposes no protected claim provenance, modelling a general
+    authorized reader that cannot prove a registered-case claim.
+    """
 
     def __init__(self, receipt):
         self._receipt = receipt
 
     def get_authorized_receipt(self, principal, execution_id):
         return self._receipt
+
+
+class ProtectedReceiptStore(ReceiptOnlyStore):
+    """CONTRACT DOUBLE: protected claim record plus the receipt it produced.
+
+    Provenance is derived from the stored claim, never from the receipt's own
+    case fields, so an injected ordinary receipt cannot acquire provenance by
+    relabelling itself. This is a test double for the M1 provider surface, not
+    production acceptance.
+    """
+
+    def __init__(self, receipt, *, claim=None):
+        super().__init__(receipt)
+        self.claim = self._default_claim(receipt) if claim is None else claim
+        self.claim_calls = 0
+        self.persist_calls = 0
+
+    @staticmethod
+    def _default_claim(receipt):
+        return ExecutionClaim(
+            state=ClaimState.COMPLETED,
+            execution_id=receipt.execution_id,
+            owner_id=receipt.owner_id,
+            workflow_id=receipt.workflow_id,
+            workflow_revision_id=receipt.workflow_revision_id,
+            idempotency_key=registered_case_idempotency_key(SCOPE, CASE_ID),
+            input_digest=_input_digest(PAYLOAD),
+            case_id=CASE_ID,
+            definition_digest=DEFINITION_DIGEST,
+        )
+
+    def claim(self, **kwargs):
+        self.claim_calls += 1
+        raise AssertionError("unexpected claim during registered-case read")
+
+    def persist_terminal(self, *args, **kwargs):
+        self.persist_calls += 1
+        raise AssertionError("unexpected persistence during registered-case read")
+
+    def get_registered_case_provenance(self, principal, execution_id):
+        claim = self.claim
+        if claim is None or claim.execution_id != execution_id:
+            return None
+        return RegisteredClaimProvenance(
+            claim_id=claim.idempotency_key,
+            execution_id=claim.execution_id,
+            owner_id=claim.owner_id,
+            workflow_id=claim.workflow_id,
+            workflow_revision_id=claim.workflow_revision_id,
+            baseline_id=BASELINE_ID,
+            baseline_digest=BASELINE_DIGEST,
+            case_id=claim.case_id,
+            definition_revision_id=DEFINITION.reference.definition_revision_id,
+            definition_digest=claim.definition_digest,
+            input_digest=claim.input_digest,
+            idempotency_key=claim.idempotency_key,
+        )
 
 
 @pytest.mark.parametrize(
@@ -1051,6 +1180,8 @@ def evaluate_through_m5(store):
         _receipt(execution_id=ORIGINAL_RUN, is_trusted=None),
         _receipt(execution_id=ORIGINAL_RUN, status="RUNNING"),
         _receipt(execution_id=ORIGINAL_RUN, output_result=None, node_logs=None),
+        _receipt(execution_id=ORIGINAL_RUN, definition_digest="not-a-digest"),
+        _receipt(execution_id=ORIGINAL_RUN, definition_digest="A" * 64),
     ],
 )
 def test_contract_m5_registered_entry_point_rejects_invalid_receipts(receipt):
@@ -1079,13 +1210,13 @@ def test_contract_m5_registered_entry_point_rejects_historical_unbound_receipt()
 
 def test_contract_m5_registered_entry_point_accepts_exact_bound_receipt():
     receipt = _receipt(execution_id=ORIGINAL_RUN)
-    evidence = registered_assertions(ReceiptOnlyStore(receipt)).evaluate_registered(
+    evidence = registered_assertions(ProtectedReceiptStore(receipt)).evaluate_registered(
         OWNER, SCOPE, DEFINITION
     )
     assert evidence is not None and evidence.passed is True
     assert evidence.execution_id == ORIGINAL_RUN
     assert evidence.definition_digest == DEFINITION_DIGEST
-    assert evaluate_through_m5(ReceiptOnlyStore(receipt)) == (("assertion-1", True),)
+    assert evaluate_through_m5(ProtectedReceiptStore(receipt)) == (("assertion-1", True),)
 
 
 def test_contract_m5_registered_path_cannot_bypass_strong_reader():
@@ -1181,7 +1312,7 @@ class RecordingAssertionStore:
 
 def instrumented_entry(receipt):
     """Build the real M5 entry point with counters on evaluation and persistence."""
-    assertions = registered_assertions(ReceiptOnlyStore(receipt))
+    assertions = registered_assertions(ProtectedReceiptStore(receipt))
     evaluator = CountingAssertionEvaluator(assertions._evaluator)
     assertions._evaluator = evaluator
     store = RecordingAssertionStore()
@@ -1218,6 +1349,10 @@ INVALID_REGISTERED_RECEIPTS = [
     ),
     pytest.param(HISTORICAL_UNBOUND, id="historical-unbound"),
     pytest.param(
+        _receipt(execution_id=ORIGINAL_RUN, case_id=None, definition_digest=DEFINITION_DIGEST),
+        id="partial-definition-only",
+    ),
+    pytest.param(
         _receipt(execution_id=ORIGINAL_RUN, case_id=CASE_ID, definition_digest=None),
         id="partial-binding",
     ),
@@ -1246,8 +1381,24 @@ INVALID_REGISTERED_RECEIPTS = [
         id="untrusted",
     ),
     pytest.param(
+        _receipt(execution_id=ORIGINAL_RUN, is_trusted=None),
+        id="untrusted-missing",
+    ),
+    pytest.param(
         _receipt(execution_id=ORIGINAL_RUN, status="RUNNING"),
         id="nonterminal",
+    ),
+    pytest.param(
+        _receipt(execution_id=ORIGINAL_RUN, output_result=None, node_logs=None),
+        id="missing-output-and-logs",
+    ),
+    pytest.param(
+        _receipt(execution_id=ORIGINAL_RUN, definition_digest="not-a-digest"),
+        id="malformed-definition-digest",
+    ),
+    pytest.param(
+        _receipt(execution_id=ORIGINAL_RUN, definition_digest="A" * 64),
+        id="non-canonical-definition-digest",
     ),
 ]
 
@@ -1305,7 +1456,7 @@ def test_contract_m5_entry_point_uses_registered_assertion_path():
             return super().evaluate_registered(*args, **kwargs)
 
     assertions = SpyAssertions(
-        ReceiptOnlyStore(_receipt(execution_id=ORIGINAL_RUN)),
+        ProtectedReceiptStore(_receipt(execution_id=ORIGINAL_RUN)),
         evidence_source="member4_engine",
     )
     orchestrator = ReliabilityOrchestrator(registered_case_source(), assertions=assertions)
@@ -1392,3 +1543,315 @@ def test_contract_ordinary_execution_rejects_bound_receipt():
                 inputs=copy.deepcopy(PAYLOAD),
             )
         )
+
+
+# ---------------------------------------------------------------------------
+# I. Correction 1: canonical baseline digest validation
+# ---------------------------------------------------------------------------
+
+NON_CANONICAL_DIGESTS = [
+    ("uppercase", "A" * 64),
+    ("short-40", "a" * 40),
+    ("long-65", "a" * 65),
+    ("leading-space", " " + "a" * 64),
+    ("trailing-space", "a" * 64 + " "),
+    ("non-hex", "g" * 64),
+    ("empty", ""),
+    ("not-a-digest", "not-a-digest"),
+]
+
+
+@pytest.mark.parametrize(
+    "label,digest", NON_CANONICAL_DIGESTS, ids=[label for label, _ in NON_CANONICAL_DIGESTS]
+)
+def test_contract_non_canonical_baseline_digest_rejected_before_claim(label, digest):
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(ReceiptIntegrityError):
+        run_case(
+            store=store,
+            revisions=RevisionReader(),
+            runner=runner,
+            context=make_context(baseline_digest=digest),
+            baseline_digest=digest,
+        )
+    assert store.claims == {}
+    assert runner.dispatch_count == 0
+    assert store.persisted_reports == []
+
+
+@pytest.mark.parametrize("digest", ["A" * 64, "a" * 40, "g" * 64])
+def test_contract_matching_malformed_caller_and_provider_digest_rejected(digest):
+    # The provider echoes the caller's malformed value: equality alone is not
+    # canonicality and must not reach the protected claim.
+    lookup = StubLookup(make_context(baseline_digest=digest))
+    with pytest.raises(ReceiptIntegrityError):
+        resolve_registered_case_for_execution(
+            lookup=lookup,
+            principal=OWNER,
+            scope=SCOPE,
+            baseline_id=BASELINE_ID,
+            baseline_digest=digest,
+            case_id=CASE_ID,
+            definition_digest=DEFINITION_DIGEST,
+        )
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(ReceiptIntegrityError):
+        run_case(
+            store=store,
+            revisions=RevisionReader(),
+            runner=runner,
+            lookup=lookup,
+            baseline_digest=digest,
+        )
+    assert store.claims == {}
+    assert runner.dispatch_count == 0
+    assert store.persisted_reports == []
+
+
+def test_contract_valid_canonical_baseline_digest_still_executes():
+    store, runner = RegisteredCaseStore(), Runner()
+    result = run_case(store=store, revisions=RevisionReader(), runner=runner)
+    assert result.status == "SUCCESS"
+    assert runner.dispatch_count == 1
+
+
+# ---------------------------------------------------------------------------
+# J. Correction 2: authoritative graph and baseline association
+# ---------------------------------------------------------------------------
+
+
+def _assert_no_registered_side_effects(store, runner):
+    assert store.claims == {}
+    assert store.persisted_reports == []
+    assert runner.dispatch_count == 0
+
+
+def test_contract_registered_case_requires_independent_graph_digest():
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(WorkflowRevisionUnavailable):
+        run_case(
+            store=store,
+            revisions=RevisionReader(graph_digest=None),
+            runner=runner,
+        )
+    _assert_no_registered_side_effects(store, runner)
+
+
+def test_contract_registered_case_rejects_stale_graph_digest():
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(WorkflowRevisionUnavailable):
+        run_case(
+            store=store,
+            revisions=RevisionReader(graph_digest="b" * 64),
+            runner=runner,
+        )
+    _assert_no_registered_side_effects(store, runner)
+
+
+def test_contract_registered_case_ignores_content_derived_graph_digest():
+    snapshot = RevisionReader().revision.snapshot
+    snapshot["metadata"]["graph_digest"] = fingerprint(snapshot)
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(WorkflowRevisionUnavailable):
+        run_case(
+            store=store,
+            revisions=RevisionReader(snapshot=snapshot, graph_digest=None),
+            runner=runner,
+        )
+    _assert_no_registered_side_effects(store, runner)
+
+
+def test_contract_registered_case_rejects_substituted_graph_content():
+    clean = RevisionReader()
+    substituted = copy.deepcopy(clean.revision.snapshot)
+    substituted["nodes"][1]["position"] = {"x": 99, "y": 99}
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(WorkflowRevisionUnavailable):
+        run_case(
+            store=store,
+            revisions=RevisionReader(
+                snapshot=substituted, graph_digest=clean.revision.graph_digest
+            ),
+            runner=runner,
+        )
+    _assert_no_registered_side_effects(store, runner)
+
+
+def test_contract_registered_case_rejects_missing_baseline_association():
+    snapshot = RevisionReader().revision.snapshot
+    del snapshot["metadata"]["requirements_baseline"]
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(WorkflowRevisionUnavailable):
+        run_case(
+            store=store,
+            revisions=RevisionReader(snapshot=snapshot, requirements_baseline=None),
+            runner=runner,
+        )
+    _assert_no_registered_side_effects(store, runner)
+
+
+def test_contract_registered_case_rejects_baseline_mismatch():
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(WorkflowRevisionUnavailable):
+        run_case(
+            store=store,
+            revisions=RevisionReader(
+                requirements_baseline={
+                    "baseline_id": BASELINE_ID,
+                    "baseline_digest": "b" * 64,
+                }
+            ),
+            runner=runner,
+        )
+    _assert_no_registered_side_effects(store, runner)
+
+
+def test_contract_registered_case_rejects_inconsistent_baseline_column_and_metadata():
+    snapshot = RevisionReader().revision.snapshot
+    snapshot["metadata"]["requirements_baseline"]["baseline_digest"] = "b" * 64
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(WorkflowRevisionUnavailable):
+        run_case(
+            store=store,
+            revisions=RevisionReader(
+                snapshot=snapshot,
+                requirements_baseline={
+                    "baseline_id": BASELINE_ID,
+                    "baseline_digest": BASELINE_DIGEST,
+                },
+            ),
+            runner=runner,
+        )
+    _assert_no_registered_side_effects(store, runner)
+
+
+def test_contract_registered_case_rejects_candidate_revision():
+    store, runner = RegisteredCaseStore(), Runner()
+    with pytest.raises(WorkflowRevisionUnavailable):
+        run_case(
+            store=store,
+            revisions=RevisionReader(is_candidate=True),
+            runner=runner,
+        )
+    _assert_no_registered_side_effects(store, runner)
+
+
+# ---------------------------------------------------------------------------
+# K. Correction 3: protected registered receipt provenance
+# ---------------------------------------------------------------------------
+
+
+def test_contract_trusted_ordinary_key_with_injected_case_fields_rejected():
+    # Reproduces the independent finding: a trusted ordinary execution row is
+    # labelled with a matching case_id/definition_digest. The protected claim
+    # record still carries the ordinary key, so provenance cannot match.
+    receipt = _receipt(
+        execution_id=ORIGINAL_RUN,
+        idempotency_key="ordinary-owner-key",
+        case_id=CASE_ID,
+        definition_digest=DEFINITION_DIGEST,
+    )
+    store = ProtectedReceiptStore(receipt)
+    assertions = registered_assertions(store)
+    evaluator = CountingAssertionEvaluator(assertions._evaluator)
+    assertions._evaluator = evaluator
+
+    assert assertions.evaluate_registered(OWNER, SCOPE, DEFINITION) is None
+    assert evaluate_through_m5(store) is None
+    assert evaluator.calls == 0
+    assert store.claim_calls == 0
+    assert store.persist_calls == 0
+
+
+def test_contract_general_reader_without_provenance_fails_closed():
+    store = ReceiptOnlyStore(_receipt(execution_id=ORIGINAL_RUN))
+    assertions = registered_assertions(store)
+    evaluator = CountingAssertionEvaluator(assertions._evaluator)
+    assertions._evaluator = evaluator
+
+    assert assertions.evaluate_registered(OWNER, SCOPE, DEFINITION) is None
+    assert evaluator.calls == 0
+    with pytest.raises(CaseBindingError, match="provenance"):
+        Member4AuthorizedExecutionAdapter.read_registered_case_receipt(
+            store,
+            principal=OWNER,
+            execution_id=ORIGINAL_RUN,
+            case_id=CASE_ID,
+            definition_digest=DEFINITION_DIGEST,
+        )
+
+
+class ProvenanceStore(ProtectedReceiptStore):
+    """Test double that mutates one authoritative provenance field."""
+
+    def __init__(self, receipt, **overrides):
+        super().__init__(receipt)
+        self._overrides = overrides
+
+    def get_registered_case_provenance(self, principal, execution_id):
+        provenance = super().get_registered_case_provenance(principal, execution_id)
+        return None if provenance is None else replace(provenance, **self._overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"claim_id": ""}, id="missing-claim-identity"),
+        pytest.param({"execution_id": "other-run"}, id="wrong-execution-identity"),
+        pytest.param({"owner_id": "intruder"}, id="wrong-owner"),
+        pytest.param({"workflow_id": "workflow-other"}, id="wrong-workflow"),
+        pytest.param({"workflow_revision_id": "revision-other"}, id="wrong-revision"),
+        pytest.param({"baseline_id": ""}, id="missing-baseline-id"),
+        pytest.param({"baseline_digest": "A" * 64}, id="non-canonical-baseline-digest"),
+        pytest.param({"baseline_digest": ""}, id="empty-baseline-digest"),
+        pytest.param({"case_id": "case-other"}, id="wrong-case"),
+        pytest.param({"definition_revision_id": "definition-other"}, id="wrong-definition-revision"),
+        pytest.param({"definition_digest": "c" * 64}, id="wrong-definition-digest"),
+        pytest.param({"input_digest": "b" * 64}, id="wrong-input-digest"),
+        pytest.param({"idempotency_key": "ordinary-owner-key"}, id="ordinary-key"),
+    ],
+)
+def test_contract_provenance_mismatch_rejected_without_evaluation_or_persistence(overrides):
+    # A well-formed baseline id/digest is authoritative claim data: the
+    # evidence boundary has no independent baseline to compare it against, so
+    # identity/association is enforced at claim time (section J). Here the
+    # provenance baseline must at least be canonical, otherwise it is refused.
+    receipt = _receipt(execution_id=ORIGINAL_RUN)
+    store = ProvenanceStore(receipt, **overrides)
+    assertions = registered_assertions(store)
+    evaluator = CountingAssertionEvaluator(assertions._evaluator)
+    assertions._evaluator = evaluator
+
+    assert assertions.evaluate_registered(OWNER, SCOPE, DEFINITION) is None
+    assert evaluator.calls == 0
+    assert store.claim_calls == 0
+    assert store.persist_calls == 0
+    with pytest.raises(CaseBindingError):
+        Member4AuthorizedExecutionAdapter.read_registered_case_receipt(
+            store,
+            principal=OWNER,
+            execution_id=ORIGINAL_RUN,
+            case_id=CASE_ID,
+            definition_digest=DEFINITION_DIGEST,
+            definition_revision_id=DEFINITION.reference.definition_revision_id,
+        )
+
+
+def test_contract_valid_protected_provenance_reads_and_acknowledges_once():
+    receipt = _receipt(execution_id=ORIGINAL_RUN)
+    store = ProtectedReceiptStore(receipt)
+    read = Member4AuthorizedExecutionAdapter.read_registered_case_receipt(
+        store,
+        principal=OWNER,
+        execution_id=ORIGINAL_RUN,
+        case_id=CASE_ID,
+        definition_digest=DEFINITION_DIGEST,
+        definition_revision_id=DEFINITION.reference.definition_revision_id,
+    )
+    assert read.execution_id == ORIGINAL_RUN
+
+    assertions, evaluator, recording, orchestrator = instrumented_entry(receipt)
+    assert execute_instrumented(orchestrator) == (("assertion-1", True),)
+    assert evaluator.calls == 1
+    assert len(recording.calls) == 1
+    assert store.claim_calls == 0 and store.persist_calls == 0

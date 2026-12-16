@@ -67,26 +67,61 @@ Required transaction semantics:
 M4 never writes the binding and never simulates atomicity in application code. If the store
 does not expose `claim_registered_case`, the boundary refuses to claim or dispatch.
 
+### 2.1 Protected claim provenance (registered receipts only)
+
+A trusted ordinary receipt with injected `case_id`/`definition_digest` fields is not proof of
+a protected registered-case claim. The same authoritative store must also expose:
+
+```python
+def get_registered_case_provenance(
+    self, principal: HostPrincipal, execution_id: str
+) -> RegisteredClaimProvenance | None: ...
+```
+
+`RegisteredClaimProvenance` carries immutable claim data: `claim_id`, `execution_id`,
+`owner_id`, `workflow_id`, `workflow_revision_id`, `baseline_id`, `baseline_digest`,
+`case_id`, `definition_revision_id`, `definition_digest`, `input_digest` and
+`idempotency_key`. The provider must return it only for the exact protected claim that
+produced the execution row. M4 never fabricates provenance from receipt fields or from an
+idempotency-key prefix. If the reader cannot supply provenance, registered receipt readback
+and assertion evaluation refuse the receipt. Ordinary receipt reading is unchanged.
+
 ## 3. Member 4 validation sequence
 
 `execute_registered_case` (in `member4_execution_bindings.py`):
 
-1. Resolve the case through the M5 `RegisteredTestCaseLookup` and validate scope, baseline,
+1. Validate every caller digest strictly before any lookup or claim: exactly 64 lowercase
+   hexadecimal characters, no trimming and no normalization. Matching malformed caller and
+   provider values are still rejected. This covers baseline, definition and input digests.
+2. Resolve the case through the M5 `RegisteredTestCaseLookup` and validate scope, baseline,
    case and definition identity (`resolve_registered_case_for_execution`).
-2. Require a store implementing `claim_registered_case` and an authorized immutable
+3. Require a store implementing `claim_registered_case` and an authorized immutable
    revision reader, else raise `ReceiptIntegrityError` (durable binding unavailable).
-3. Build `RegisteredCaseBinding(case_id, definition_digest)`; both fields required and
-   well-formed. Missing/partial/invalid → `CaseBindingError`.
-4. Recompute `_input_digest(input_payload)` independently and compare with the registry
+4. Authorize and pin the exact original immutable revision: require an independently
+   registered M1 `graph_digest` (never a digest derived from the snapshot or its metadata),
+   recompute the canonical graph digest and require equality, and require the stored baseline
+   column to match the snapshot baseline metadata. A candidate revision is rejected here.
+5. Build `RegisteredCaseBinding(case_id, definition_digest)`; both fields required and
+   canonical. Missing/partial/invalid → `CaseBindingError`.
+6. Recompute `_input_digest(input_payload)` independently and compare with the registry
    digest before any claim.
-5. Claim through the provider with the derived idempotency key.
-6. Validate the returned claim: exact identity + exact binding; an ordinary claim carrying
+7. Claim through the provider with the derived idempotency key. The adapter is pinned to the
+   exact validated revision, so it cannot dispatch a re-read row.
+8. Validate the returned claim: exact identity + exact binding; an ordinary claim carrying
    binding fields is rejected; `CONFLICT` → `IdempotencyConflict`; `COMPLETED` → readback
    only (no redispatch); `IN_PROGRESS` → `RUNNING`, no dispatch.
-7. Dispatch the M4 engine, validate the report identity, persist terminal evidence through
+9. Dispatch the M4 engine, validate the report identity, persist terminal evidence through
    the existing trusted writer.
-8. Read back the authorized receipt and require the exact binding plus the exact runner
-   evidence.
+10. Read back the authorized receipt, require the exact binding and protected claim
+    provenance, and require the exact runner evidence.
+
+Durable candidate execution (`execute_registered_candidate_durable`) applies the same
+independent graph-digest check to the candidate and its source revision. Before any claim or
+dispatch it requires: authorized owner, exact candidate revision, candidate eligibility
+(not active/verified), exact non-candidate source revision in the same workflow, equal
+canonical baseline reference, and expected `graph_digest` matching the recomputed snapshot
+digest for both revisions. If exact candidate-to-source association cannot be established,
+dispatch is refused.
 
 ## 4. Receipt validation and readback
 
@@ -105,9 +140,11 @@ During assertion evaluation the binding policy is explicit:
 - Registered recovery in M6 uses `match_if_present`: a historical unbound receipt is still
   accepted, but a receipt bound to another case or definition is rejected.
 
-`read_registered_case_receipt(...)` adds the exact-binding requirement for restart readback:
-the durable receipt must still carry the same `case_id`/`definition_digest`, so a restart
-cannot lose or change the binding.
+`read_registered_case_receipt(...)` requires both the exact receipt binding and protected
+claim provenance from the authoritative store. A trusted flag, matching `case_id` and
+`definition_digest` fields, or an idempotency-key prefix are not proof. A store that cannot
+return provenance fails closed. The durable receipt and provenance are re-read after restart,
+so a restart cannot lose or change the binding.
 
 ## 5. Member 5 / Member 6 consumption
 
@@ -167,23 +204,31 @@ that should not be present.
 
 | Owner | Item |
 |---|---|
-| Alan (M1) | Migration 010: nullable `case_id`/`definition_digest` + both-or-neither constraint; `claim_registered_case` with the semantics above; binding shipped in authorized receipt reads. Not yet present on any remote ref (highest migration is 009), so production dispatch stays fail-closed. |
-| Amekh (M5/M6) | PR #24 (open) and merged PR #27 provide `evaluate_registered`; this change routes that entry point through `read_registered_case_receipt`. Confirm the composition is the accepted consumption point and whether `RegisteredCaseReceiptReader` should remain the explicit wrapper. |
+| Alan (M1) | Migration 010: nullable `case_id`/`definition_digest` + both-or-neither constraint; `claim_registered_case` with the semantics above; `get_registered_case_provenance` on the same authoritative store; binding shipped in authorized receipt reads. Not yet present on any remote ref (highest migration is 009), so production dispatch stays fail-closed. M4 did not guess provider signatures; the additive provenance interface is pending Alan's confirmation. |
+| Amekh (M5/M6) | Compatibility target is PR #28 checkpoint `b4e541dd47f8d69fe94f00b76ce6ff6a144da7b1` (awaiting independent reacceptance; not merged into PR #29). PR #27 provides `evaluate_registered`; M4 routes that entry point through `read_registered_case_receipt` and preserves M6's isolated durable multi-input verification. |
 
 ## 9. Test evidence
 
-`backend/tests/test_member4_registered_case_execution.py` — 78 contract tests covering valid
-claim, missing/partial binding, ordinary-with-binding rejection (claim and receipt),
-exact replay without redispatch, conflicting case/definition/input/workflow/revision,
-independent digest mismatch, untrusted/wrong/missing receipt, restart readback, cross-user
-and wrong-scope denial, M5 receipt-bound assertion, the actual M5 registered entry point
-(`TerminalReceiptAssertions.evaluate_registered` and `ReliabilityOrchestrator.evaluate_case`)
-against ordinary/unbound, historical, partial, mismatched, wrong-input, wrong-scope,
-untrusted and nonterminal receipts, rejection of the general-reader bypass, **zero assertion
-evaluations and zero persistence attempts for each of the ten invalid receipt shapes**
-(instrumented counters, not just `None`), exact single evaluation and exact persistence
-acknowledgment for a valid receipt, a structural pin that `evaluate_case` calls
-`evaluate_registered` and never ordinary `evaluate`, baseline-association and execution-scope
-refusal with zero side effects, ordinary evaluation compatibility, and real M5 registry
-alignment (registry real, evidence source double). All provider doubles are fixtures; they do
-**not** constitute production acceptance.
+`backend/tests/test_member4_registered_case_execution.py` — 121 contract tests covering valid
+claim, strict canonical digest rejection (uppercase, wrong length, whitespace, non-hex and
+matching malformed caller/provider values) with zero claims, zero dispatches and zero
+terminal persistence, missing/partial binding, ordinary-with-binding rejection (claim and
+receipt), exact replay without redispatch, conflicting case/definition/input/workflow/revision,
+independent digest mismatch, authoritative graph-digest and baseline association checks
+(stale digest, content-derived digest, substituted graph, missing/inconsistent baseline,
+candidate revision), untrusted/wrong/missing receipt, protected claim provenance
+(trusted ordinary key with injected case fields rejected with zero evaluations and zero
+persistence, general reader without provenance fails closed, provenance field mismatches
+rejected), valid protected provenance readback and acknowledgment, restart readback,
+cross-user and wrong-scope denial, M5 receipt-bound assertion, the actual M5 registered entry
+point (`TerminalReceiptAssertions.evaluate_registered` and
+`ReliabilityOrchestrator.evaluate_case`) against all **14 invalid receipt probes**, rejection
+of the general-reader bypass, **zero assertion evaluations and zero persistence attempts for
+each of the 14 invalid receipt shapes** (instrumented counters, not just `None`), exact single
+evaluation and exact persistence acknowledgment for a valid receipt, a structural pin that
+`evaluate_case` calls `evaluate_registered` and never ordinary `evaluate`, baseline-association
+and execution-scope refusal with zero side effects, ordinary evaluation compatibility, and
+real M5 registry alignment (registry real, evidence source double). Durable candidate tests
+reject stale graph digest, wrong/missing/candidate source revision, baseline mismatch,
+verified candidate, tampered snapshot and workflow mismatch before claim/dispatch/persistence.
+All provider doubles are fixtures; they do **not** constitute production acceptance.

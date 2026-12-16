@@ -8,7 +8,7 @@ import pytest
 
 from app.schemas.repair import CandidateExecution, VerificationStatus
 from app.schemas.testing import TestCaseSchema as Member5TestCase, TypedOutputAssertion
-from app.services.member4_execution_adapter import _input_digest
+from app.services.member4_execution_adapter import RegisteredClaimProvenance, _input_digest
 from app.services.official_plan_assembly import analyze_offline, generate_verified_plan
 from app.services.repair.consumer_adapter import RegisteredCandidateRun
 from app.services.repair.graph_policy import canonical, fingerprint, read_graph
@@ -60,6 +60,28 @@ class ControlledReaders:
 
     def get_authorized_receipt(self, principal, execution_id):
         return self.receipts.get(execution_id)
+
+    def get_registered_case_provenance(self, principal, execution_id):
+        receipt = self.receipts.get(execution_id)
+        if receipt is None or receipt.case_id is None:
+            return None
+        if principal.principal_id != receipt.owner_id:
+            raise PermissionError("Execution receipt access denied.")
+        baseline_id, baseline_digest = self.baseline.requirements_reference
+        return RegisteredClaimProvenance(
+            claim_id=f"claim-{receipt.execution_id}",
+            execution_id=receipt.execution_id,
+            owner_id=receipt.owner_id,
+            workflow_id=receipt.workflow_id,
+            workflow_revision_id=receipt.workflow_revision_id,
+            baseline_id=baseline_id,
+            baseline_digest=baseline_digest,
+            case_id=receipt.case_id,
+            definition_revision_id=f"definition-{receipt.case_id}",
+            definition_digest=receipt.definition_digest,
+            input_digest=receipt.input_digest,
+            idempotency_key=receipt.idempotency_key,
+        )
 
     def get_baseline(self, principal, scope):
         return self.baseline

@@ -16,7 +16,6 @@ must never be exposed as an HTTP operation to ordinary workflow owners.
 from __future__ import annotations
 
 import copy
-import hashlib
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -42,6 +41,7 @@ from app.services.member4_execution_adapter import (
     RegisteredCaseClaimProvider,
     WorkflowRevisionUnavailable,
     _input_digest,
+    registered_case_claim_key,
 )
 from app.services.repair.graph_policy import fingerprint as canonical_graph_digest
 from app.services.repair.recovery_contracts import RecoveryScope
@@ -86,20 +86,102 @@ def _status_str(value: Any) -> str:
 def _registered_graph_digest(revision: Any) -> Optional[str]:
     """Expected digest from an independently registered source, if any.
 
-    Sources, in order: an M1 revision ``graph_digest`` attribute (future
-    M1 registry column — interface requested from Alan), then a
-    ``graph_digest`` recorded in the stored snapshot metadata at
-    registration time. A digest computed from the snapshot being checked
-    is never used as its own expected value.
+    The only accepted source is the M1 immutable-revision ``graph_digest``
+    column, which is written independently of the snapshot being checked.
+    A digest embedded in the snapshot (including ``metadata.graph_digest``) is
+    content-derived and is therefore never used as its own expected value.
     """
-    expected = getattr(revision, "graph_digest", None)
-    if expected is None:
-        snapshot = getattr(revision, "snapshot", None)
-        if isinstance(snapshot, Mapping):
-            metadata = snapshot.get("metadata")
-            if isinstance(metadata, Mapping):
-                expected = metadata.get("graph_digest")
+    return getattr(revision, "graph_digest", None)
+
+
+def _canonical_digest(value: Any, message: str) -> str:
+    """Accept only a canonical lowercase SHA-256 hex digest; never repair."""
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise ReceiptIntegrityError(message)
+    return value
+
+
+def _authoritative_graph_digest(revision: Any) -> str:
+    """Verify the snapshot against the independently registered digest."""
+    expected = _registered_graph_digest(revision)
+    if not Member4AuthorizedExecutionAdapter._valid_digest(expected):
+        raise WorkflowRevisionUnavailable(
+            "The authorized immutable workflow revision is unavailable."
+        )
+    try:
+        actual = canonical_graph_digest(revision.snapshot)
+    except (TypeError, ValueError):
+        raise WorkflowRevisionUnavailable(
+            "The authorized immutable workflow revision is unavailable."
+        ) from None
+    if actual != expected:
+        raise WorkflowRevisionUnavailable(
+            "The authorized immutable workflow revision is unavailable."
+        )
     return expected
+
+
+def _canonical_baseline_reference(revision: Any) -> tuple[str, str]:
+    """Return the authoritative baseline association of an immutable revision.
+
+    Requires both the stored baseline column and the snapshot metadata to agree
+    on the exact canonical reference. A revision without a registered baseline
+    cannot host a registered case.
+    """
+    snapshot = getattr(revision, "snapshot", None)
+    if not isinstance(snapshot, Mapping) or "requirements_baseline" in snapshot:
+        raise WorkflowRevisionUnavailable(
+            "The authorized baseline association is unavailable."
+        )
+    metadata = snapshot.get("metadata")
+    reference = metadata.get("requirements_baseline") if isinstance(metadata, Mapping) else None
+    if not isinstance(reference, Mapping) or set(reference) != {
+        "baseline_id",
+        "baseline_digest",
+    }:
+        raise WorkflowRevisionUnavailable(
+            "The authorized baseline association is unavailable."
+        )
+    baseline_id = reference["baseline_id"]
+    baseline_digest = reference["baseline_digest"]
+    if (
+        not Member4AuthorizedExecutionAdapter._valid_identifier(baseline_id)
+        or not Member4AuthorizedExecutionAdapter._valid_digest(baseline_digest)
+    ):
+        raise WorkflowRevisionUnavailable(
+            "The authorized baseline association is invalid."
+        )
+    expected = {"baseline_id": baseline_id, "baseline_digest": baseline_digest}
+    stored = getattr(revision, "requirements_baseline", None)
+    if not isinstance(stored, Mapping) or dict(stored) != expected:
+        raise WorkflowRevisionUnavailable(
+            "The authorized baseline association is inconsistent."
+        )
+    return baseline_id, baseline_digest
+
+
+class _PinnedRevisionReader:
+    """Return exactly the revision that was validated, never a re-read row.
+
+    Removes the validate-then-resolve window so the adapter can only dispatch
+    the graph whose digest and baseline association were just verified.
+    """
+
+    def __init__(self, revision: Any) -> None:
+        self._revision = revision
+
+    def get_authorized_revision(self, principal, workflow_id: str, revision_id: str):
+        revision = self._revision
+        if (getattr(revision, "workflow_id", None), getattr(revision, "id", None)) != (
+            workflow_id,
+            revision_id,
+        ):
+            return None
+        return revision
 
 
 class M1AuthorizedRevisionReader:
@@ -133,24 +215,7 @@ class M1AuthorizedRevisionReader:
                     "The authorized immutable workflow revision is unavailable."
                 )
             return
-        if (
-            not isinstance(expected, str)
-            or len(expected) != 64
-            or any(c not in "0123456789abcdef" for c in expected)
-        ):
-            raise WorkflowRevisionUnavailable(
-                "The authorized immutable workflow revision is unavailable."
-            )
-        try:
-            actual = canonical_graph_digest(revision.snapshot)
-        except (TypeError, ValueError):
-            raise WorkflowRevisionUnavailable(
-                "The authorized immutable workflow revision is unavailable."
-            ) from None
-        if actual != expected:
-            raise WorkflowRevisionUnavailable(
-                "The authorized immutable workflow revision is unavailable."
-            )
+        _authoritative_graph_digest(revision)
 
     def get_authorized_revision(self, principal, workflow_id: str, revision_id: str):
         from types import SimpleNamespace
@@ -183,7 +248,10 @@ class M1AuthorizedRevisionReader:
             workflow_id=revision.workflow_id,
             snapshot=snapshot,
             is_candidate=bool(getattr(revision, "is_candidate", False)),
+            is_active=bool(getattr(revision, "is_active", False)),
+            is_verified=bool(getattr(revision, "is_verified", False)),
             graph_digest=getattr(revision, "graph_digest", None),
+            requirements_baseline=getattr(revision, "requirements_baseline", None),
             source_revision_id=getattr(revision, "source_revision_id", None),
         )
 
@@ -547,11 +615,13 @@ async def execute_registered_candidate_durable(
 
     Gates before dispatch: owner authorization + exact immutable revision
     (candidate-aware reader), persisted registered graph-digest verification
-    (strict), candidate identity, and bounded candidate policy (safe nodes,
-    counts, sizes; timeout/output limits in the runner wrapper). Execution
-    flows through the production adapter (M1 atomic claim, engine, trusted
-    terminal persistence, authorized readback). Active production revision
-    and baseline are never modified; the candidate is never promoted.
+    (strict), candidate identity and eligibility, exact candidate-to-source
+    revision association, authoritative baseline association, and bounded
+    candidate policy (safe nodes, counts, sizes; timeout/output limits in the
+    runner wrapper). Execution flows through the production adapter (M1 atomic
+    claim, engine, trusted terminal persistence, authorized readback). Active
+    production revision and baseline are never modified; the candidate is
+    never promoted.
     """
     effective_policy = policy or CandidateExecutionPolicy()
     service = WorkflowService(db)
@@ -567,9 +637,36 @@ async def execute_registered_candidate_durable(
         )
     if not revision.is_candidate:
         raise PermissionError("Revision is not a registered candidate revision.")
+    if revision.is_active or revision.is_verified:
+        raise PermissionError(
+            "An active or verified revision is not an executable candidate."
+        )
+    source_revision_id = getattr(revision, "source_revision_id", None)
+    if not Member4AuthorizedExecutionAdapter._valid_identifier(source_revision_id):
+        raise WorkflowRevisionUnavailable(
+            "The authorized candidate source revision is unavailable."
+        )
+    source = reader.get_authorized_revision(principal, workflow_id, source_revision_id)
+    if (
+        source is None
+        or source.id != source_revision_id
+        or source.workflow_id != workflow_id
+        or source.is_candidate
+    ):
+        raise WorkflowRevisionUnavailable(
+            "The authorized candidate source revision is unavailable."
+        )
+    # The expected digest for both revisions comes from M1's independent
+    # graph_digest column (the reader ran with require_registered_graph_digest).
+    _authoritative_graph_digest(revision)
+    _authoritative_graph_digest(source)
+    if _canonical_baseline_reference(revision) != _canonical_baseline_reference(source):
+        raise WorkflowRevisionUnavailable(
+            "The candidate does not preserve the authorized requirements baseline."
+        )
     enforce_candidate_graph_policy(revision.snapshot, inputs, effective_policy)
     adapter = Member4AuthorizedExecutionAdapter(
-        revisions=reader,
+        revisions=_PinnedRevisionReader(revision),
         receipts=M1ExecutionReceiptStore(service, inputs=inputs),
         runner=_CandidatePolicyRunner(engine, effective_policy),
     )
@@ -637,6 +734,12 @@ def resolve_registered_case_for_execution(
     candidate input, digest-verified here.
     """
     subject_id = Member4AuthorizedExecutionAdapter._subject_id(principal)
+    _canonical_digest(
+        baseline_digest, "A canonical SHA-256 baseline digest is required."
+    )
+    _canonical_digest(
+        definition_digest, "A canonical SHA-256 definition digest is required."
+    )
     if lookup is None or not callable(getattr(lookup, "resolve_registered_case", None)):
         raise PermissionError("Registered case lookup is unavailable.")
     context = lookup.resolve_registered_case(
@@ -663,6 +766,12 @@ def resolve_registered_case_for_execution(
         if actual != expected_value:
             raise ReceiptIntegrityError(
                 "Registered case context does not match the authorized scope."
+            )
+        if field_name in ("baseline_digest", "definition_digest"):
+            # A provider echoing a malformed value must still be rejected;
+            # matching malformed caller and provider values are not canonical.
+            _canonical_digest(
+                actual, "A canonical SHA-256 registered-case digest is required."
             )
     payload = _context_field(context, "input_payload")
     if not isinstance(payload, Mapping):
@@ -692,10 +801,49 @@ def registered_case_idempotency_key(scope: RecoveryScope, case_id: str) -> str:
     """
     if not Member4AuthorizedExecutionAdapter._valid_identifier(case_id):
         raise ReceiptIntegrityError("A valid registered case ID is required.")
-    material = "\x1f".join(
-        (scope.workflow_id, scope.workflow_revision_id, scope.execution_run_id, case_id)
+    return registered_case_claim_key(
+        scope.workflow_id, scope.workflow_revision_id, scope.execution_run_id, case_id
     )
-    return "m4case:" + hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _registered_case_revision(
+    revisions: AuthorizedRevisionReader,
+    *,
+    principal,
+    workflow_id: str,
+    workflow_revision_id: str,
+    baseline_id: str,
+    baseline_digest: str,
+) -> Any:
+    """Authorize and pin the exact immutable revision for a registered case.
+
+    Requires an independently registered graph digest (never one derived from
+    the snapshot), an exact canonical baseline association, and an authorized
+    original (non-candidate) revision. No claim or dispatch happens here.
+    """
+    revision = revisions.get_authorized_revision(
+        principal, workflow_id, workflow_revision_id
+    )
+    if (
+        revision is None
+        or getattr(revision, "id", None) != workflow_revision_id
+        or getattr(revision, "workflow_id", None) != workflow_id
+        or not isinstance(getattr(revision, "snapshot", None), Mapping)
+        or not revision.snapshot
+    ):
+        raise WorkflowRevisionUnavailable(
+            "The authorized immutable workflow revision is unavailable."
+        )
+    if bool(getattr(revision, "is_candidate", False)):
+        raise WorkflowRevisionUnavailable(
+            "A registered case requires an authorized original revision."
+        )
+    _authoritative_graph_digest(revision)
+    if _canonical_baseline_reference(revision) != (baseline_id, baseline_digest):
+        raise WorkflowRevisionUnavailable(
+            "The authorized baseline association does not match the registered case."
+        )
+    return revision
 
 
 async def execute_registered_case(
@@ -745,6 +893,18 @@ async def execute_registered_case(
             "refusing to dispatch."
         )
 
+    # Correction 2: establish the authoritative graph and baseline association
+    # before any claim. The pinned reader guarantees the adapter dispatches the
+    # exact revision whose digest and baseline were verified here.
+    revision = _registered_case_revision(
+        revisions,
+        principal=principal,
+        workflow_id=scope.workflow_id,
+        workflow_revision_id=scope.workflow_revision_id,
+        baseline_id=baseline_id,
+        baseline_digest=baseline_digest,
+    )
+
     binding = RegisteredCaseBinding(
         case_id=_context_field(context, "case_id"),
         definition_digest=_context_field(context, "definition_digest"),
@@ -756,6 +916,10 @@ async def execute_registered_case(
         raise ReceiptIntegrityError(
             "Registered case context does not match the authorized scope."
         )
+    if (context.baseline_id, context.baseline_digest) != (baseline_id, baseline_digest):
+        raise ReceiptIntegrityError(
+            "Registered case context does not match the authorized baseline."
+        )
     payload = copy.deepcopy(dict(_context_field(context, "input_payload")))
     # Independent recomputation: the registry payload must hash to the digest
     # the registry and claim will both be bound to.
@@ -763,7 +927,7 @@ async def execute_registered_case(
         raise ReceiptIntegrityError("Registered case input digest does not match its payload.")
 
     adapter = Member4AuthorizedExecutionAdapter(
-        revisions=revisions,
+        revisions=_PinnedRevisionReader(revision),
         receipts=receipts,
         runner=runner if runner is not None else M4EngineRunner(),
     )
