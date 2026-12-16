@@ -697,12 +697,14 @@ def test_migration_003_synthetic_revision_provenance_and_duplicate_abort(tmp_pat
     assert not [t for t in inspect(dup_eng).get_table_names() if t.startswith("_alembic_tmp_")]
     dup_eng.dispose()
 
-def test_migration_008_duplicate_scope_guard(tmp_path):
-    """Migration 008 must abort before any schema change when duplicate
-    (workflow_id, revision_id, execution_id, attempt_number) rows exist."""
+def test_migration_008_duplicate_scope_upgrade_is_safe_and_fail_closed(tmp_path):
+    """Migration 008 safely upgrades nullable historical duplicate scopes:
+    all rows stay intact, the ambiguous scope is marked fail-closed, and new
+    rows for that scope are rejected."""
     from alembic import command as ac
     from alembic.config import Config as AC
     from sqlalchemy import inspect as si
+    from sqlalchemy.exc import IntegrityError
     db_file = tmp_path / "dup_recovery.db"
     db_url = f"sqlite:///{db_file.resolve().as_posix()}"
     cfg = AC(); cfg.set_main_option("script_location","alembic"); cfg.set_main_option("sqlalchemy.url",db_url)
@@ -713,14 +715,20 @@ def test_migration_008_duplicate_scope_guard(tmp_path):
         for rid in ("r1","r2"):
             conn.execute(text("INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,reserved_at) VALUES (:id,'wf-dr',NULL,NULL,1,'reserved','2026-12-01')"),{"id":rid})
     eng.dispose()
-    with pytest.raises(Exception, match="[Mm]igration 008 aborted|duplicate"):
-        ac.upgrade(cfg, "008_recovery_verification_bindings")
+    ac.upgrade(cfg, "008_recovery_verification_bindings")
     eng2 = create_engine(db_url)
     cols = {c["name"] for c in si(eng2).get_columns("workflow_recoveries")}
-    assert "candidate_revision_id" not in cols
+    assert "candidate_revision_id" in cols and "recovery_budget_state" in cols
     assert not any(t.startswith("_alembic_tmp_") for t in si(eng2).get_table_names())
     with eng2.connect() as conn:
-        assert conn.execute(text("SELECT COUNT(*) FROM workflow_recoveries WHERE workflow_id='wf-dr'")).scalar() == 2
+        rows = conn.execute(text("SELECT id, attempt_number, recovery_budget_state FROM workflow_recoveries WHERE workflow_id='wf-dr' ORDER BY id")).fetchall()
+        assert [(r.id, r.attempt_number, r.recovery_budget_state) for r in rows] == [
+            ("r1", 1, "ambiguous_fail_closed"),
+            ("r2", 1, "ambiguous_fail_closed"),
+        ]
+    with pytest.raises(IntegrityError):
+        with eng2.begin() as conn:
+            conn.execute(text("INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,reserved_at) VALUES ('r3','wf-dr',NULL,NULL,2,'reserved','2026-12-02')"))
     eng2.dispose()
 
 
@@ -748,8 +756,9 @@ def test_migration_008_succeeds_without_duplicates(tmp_path):
     eng2.dispose()
 
 
-def test_migration_008_retry_after_duplicate_resolved(tmp_path):
-    """Retrying migration 008 after operator resolves duplicates must succeed."""
+def test_migration_008_downgrade_after_duplicate_upgrade(tmp_path):
+    """Downgrade after a safe duplicate upgrade preserves rows and removes only
+    the additive migration 008 schema."""
     from alembic import command as ac
     from alembic.config import Config as AC
     from sqlalchemy import inspect as si
@@ -763,20 +772,16 @@ def test_migration_008_retry_after_duplicate_resolved(tmp_path):
         for rid in ("rr1","rr2"):
             conn.execute(text("INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,reserved_at) VALUES (:id,'wf-rr',NULL,NULL,1,'reserved','2026-12-01')"),{"id":rid})
     eng.dispose()
-    with pytest.raises(Exception, match="[Mm]igration 008 aborted|duplicate"):
-        ac.upgrade(cfg, "008_recovery_verification_bindings")
-    eng3 = create_engine(db_url)
-    with eng3.begin() as conn:
-        conn.execute(text("UPDATE workflow_recoveries SET attempt_number=2 WHERE id='rr2'"))
-    eng3.dispose()
     ac.upgrade(cfg, "008_recovery_verification_bindings")
-    eng4 = create_engine(db_url)
-    cols = {c["name"] for c in si(eng4).get_columns("workflow_recoveries")}
-    assert "candidate_revision_id" in cols
-    with eng4.connect() as conn:
-        rows = conn.execute(text("SELECT id, attempt_number FROM workflow_recoveries WHERE workflow_id='wf-rr' ORDER BY id")).fetchall()
-        assert [(r.id, r.attempt_number) for r in rows] == [("rr1", 1), ("rr2", 2)]
-    eng4.dispose()
+    ac.downgrade(cfg, "007_revision_graph_digest_and_candidate_registration")
+    eng3 = create_engine(db_url)
+    cols = {c["name"] for c in si(eng3).get_columns("workflow_recoveries")}
+    assert "candidate_revision_id" not in cols and "recovery_budget_state" not in cols
+    assert not any(t.startswith("_alembic_tmp_") for t in si(eng3).get_table_names())
+    with eng3.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM workflow_recoveries WHERE workflow_id='wf-rr'")).scalar() == 2
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "007_revision_graph_digest_and_candidate_registration"
+    eng3.dispose()
 
 
 def _recovery_schema_snapshot(engine):
@@ -807,10 +812,10 @@ def _fk_signature(engine):
     return sorted(sig, key=repr)
 
 
-def test_migration_008_duplicate_scopes_reject_preserve_history_and_retry(tmp_path):
-    """Historical 007 DB with duplicate recovery-attempt scopes fails fast,
-    preserves every row, leaves no temp tables, and retries cleanly after the
-    operator resolves the duplicate without deleting history."""
+def test_migration_008_duplicate_scopes_safe_upgrade_preserve_history(tmp_path):
+    """Historical 007 DB with duplicate recovery-attempt scopes upgrades safely:
+    every original field and linked evidence survives, the ambiguous scope is
+    fail-closed for new recoveries, and non-ambiguous new scopes stay unique."""
     from alembic import command as ac
     from alembic.config import Config as AC
     from sqlalchemy.exc import IntegrityError
@@ -827,6 +832,10 @@ def test_migration_008_duplicate_scopes_reject_preserve_history_and_retry(tmp_pa
             "VALUES ('wf-hist','Historical','active','1.0.0',1,'owner-1','[]','[]','{}','[]','2026-12-01','2026-12-01')"
         ))
         conn.execute(text(
+            "INSERT INTO workflows (id,name,status,version,is_active,owner_id,nodes,edges,configuration,tags,created_at,updated_at) "
+            "VALUES ('wf-clean','Clean','active','1.0.0',1,'owner-2','[]','[]','{}','[]','2026-12-01','2026-12-01')"
+        ))
+        conn.execute(text(
             "INSERT INTO workflow_revisions (id,workflow_id,revision_number,version,snapshot,change_summary,created_by,is_active,is_verified,created_at) "
             "VALUES ('rev-hist','wf-hist',1,'1.0.0','{}','initial','tester',1,1,'2026-12-01')"
         ))
@@ -836,55 +845,80 @@ def test_migration_008_duplicate_scopes_reject_preserve_history_and_retry(tmp_pa
         ))
         for rid, key in (("rec-dup-1", "key-1"), ("rec-dup-2", "key-2")):
             conn.execute(text(
-                "INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,idempotency_key,reserved_at) "
-                "VALUES (:id,'wf-hist','rev-hist','exec-hist',1,'FAILED',:key,'2026-12-01')"
+                "INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,idempotency_key,error_context,proposed_patch,reserved_at) "
+                "VALUES (:id,'wf-hist','rev-hist','exec-hist',1,'FAILED',:key,'{\"evidence\":\"keep\"}','{\"patch\":\"kept\"}','2026-12-01')"
             ), {"id": rid, "key": key})
+        conn.execute(text(
+            "INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,idempotency_key,reserved_at) "
+            "VALUES ('rec-clean-1','wf-clean',NULL,NULL,1,'reserved','key-clean','2026-12-01')"
+        ))
     eng.dispose()
 
     eng_before = create_engine(db_url)
-    schema_before = _recovery_schema_snapshot(eng_before)
     with eng_before.connect() as conn:
-        rows_before = [tuple(r) for r in conn.execute(text("SELECT * FROM workflow_recoveries ORDER BY id")).fetchall()]
+        rows_before = [
+            tuple(r)
+            for r in conn.execute(text(
+                "SELECT id, workflow_id, revision_id, execution_id, attempt_number, status, idempotency_key, error_context, proposed_patch "
+                "FROM workflow_recoveries ORDER BY id"
+            )).fetchall()
+        ]
+        evidence_before = tuple(conn.execute(text(
+            "SELECT id, workflow_id, revision_id, status, started_at FROM workflow_executions WHERE id='exec-hist'"
+        )).fetchone())
     eng_before.dispose()
-
-    with pytest.raises(Exception, match="Migration 008 aborted"):
-        ac.upgrade(cfg, "008_recovery_verification_bindings")
-
-    eng_after_fail = create_engine(db_url)
-    assert not [t for t in inspect(eng_after_fail).get_table_names() if t.startswith("_alembic_tmp_")]
-    assert _recovery_schema_snapshot(eng_after_fail) == schema_before
-    with eng_after_fail.connect() as conn:
-        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "007_revision_graph_digest_and_candidate_registration"
-        rows_after_fail = [tuple(r) for r in conn.execute(text("SELECT * FROM workflow_recoveries ORDER BY id")).fetchall()]
-        assert rows_after_fail == rows_before
-        assert conn.execute(text("SELECT COUNT(*) FROM workflow_recoveries")).scalar() == 2
-    eng_after_fail.dispose()
-
-    # Operator resolves the duplicate scope by assigning the next attempt number.
-    eng_fix = create_engine(db_url)
-    with eng_fix.begin() as conn:
-        conn.execute(text("UPDATE workflow_recoveries SET attempt_number=2 WHERE id='rec-dup-2'"))
-    eng_fix.dispose()
 
     ac.upgrade(cfg, "008_recovery_verification_bindings")
 
     eng_final = create_engine(db_url)
-    assert not [t for t in inspect(eng_final).get_table_names() if t.startswith("_alembic_tmp_")]
+    tables = inspect(eng_final).get_table_names()
+    assert not [t for t in tables if t.startswith("_alembic_tmp_")]
+    triggers = {r[0] for r in eng_final.connect().execute(text("SELECT name FROM sqlite_master WHERE type='trigger'")).fetchall()}
+    assert "trg_workflow_recoveries_ambiguous_scope_fail_closed" in triggers
     with eng_final.connect() as conn:
-        rows = conn.execute(text(
-            "SELECT id, workflow_id, revision_id, execution_id, attempt_number, status, idempotency_key "
-            "FROM workflow_recoveries ORDER BY id"
-        )).fetchall()
-        assert len(rows) == 2
-        assert rows[0].id == "rec-dup-1" and rows[0].attempt_number == 1
-        assert rows[1].id == "rec-dup-2" and rows[1].attempt_number == 2
-        assert rows[0].idempotency_key == "key-1" and rows[1].idempotency_key == "key-2"
-        with pytest.raises(IntegrityError):
+        rows_after = [
+            tuple(r)
+            for r in conn.execute(text(
+                "SELECT id, workflow_id, revision_id, execution_id, attempt_number, status, idempotency_key, error_context, proposed_patch "
+                "FROM workflow_recoveries ORDER BY id"
+            )).fetchall()
+        ]
+        assert rows_after == rows_before
+        assert [
+            (r.id, r.recovery_budget_state)
+            for r in conn.execute(text(
+                "SELECT id, recovery_budget_state FROM workflow_recoveries ORDER BY id"
+            )).fetchall()
+        ] == [
+            ("rec-clean-1", "active"),
+            ("rec-dup-1", "ambiguous_fail_closed"),
+            ("rec-dup-2", "ambiguous_fail_closed"),
+        ]
+        assert tuple(conn.execute(text(
+            "SELECT id, workflow_id, revision_id, status, started_at FROM workflow_executions WHERE id='exec-hist'"
+        )).fetchone()) == evidence_before
+
+    # Further recovery of the ambiguous historical scope is rejected.
+    with pytest.raises(IntegrityError):
+        with eng_final.begin() as conn:
             conn.execute(text(
                 "INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,reserved_at) "
-                "VALUES ('rec-dup-3','wf-hist','rev-hist','exec-hist',1,'reserved','2026-12-01')"
+                "VALUES ('rec-dup-3','wf-hist','rev-hist','exec-hist',2,'reserved','2026-12-02')"
             ))
-            conn.commit()
+
+    # A conflicting new scope is rejected; a distinct scope is accepted.
+    with eng_final.connect() as conn:
+        conn.execute(text(
+            "INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,reserved_at) "
+            "VALUES ('rec-clean-2','wf-clean',NULL,NULL,2,'reserved','2026-12-02')"
+        ))
+        conn.commit()
+    with pytest.raises(IntegrityError):
+        with eng_final.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,reserved_at) "
+                "VALUES ('rec-clean-dup','wf-clean',NULL,NULL,1,'reserved','2026-12-02')"
+            ))
     eng_final.dispose()
 
 
@@ -983,7 +1017,35 @@ def test_migration_009_populated_roundtrip_preserves_m2_data_indexes_and_fks(tmp
         {ix["name"] for ix in insp_up.get_indexes("workflow_revisions")}
     )
     assert not [t for t in insp_up.get_table_names() if t.startswith("_alembic_tmp_")]
-    assert _fk_signature(eng_up) == pre_fks
+    expected_binding_fks = {
+        (
+            "workflow_baseline_bindings",
+            ("workflow_id",),
+            "workflows",
+            ("id",),
+            "fk_wf_baseline_bindings_workflow",
+            "CASCADE",
+        ),
+        (
+            "workflow_baseline_bindings",
+            ("baseline_id",),
+            "requirement_baselines",
+            ("baseline_id",),
+            "fk_wf_baseline_bindings_baseline",
+            "RESTRICT",
+        ),
+        (
+            "workflow_baseline_bindings",
+            ("revision_id", "workflow_id"),
+            "workflow_revisions",
+            ("id", "workflow_id"),
+            "fk_wf_baseline_bindings_revision_workflow",
+            "CASCADE",
+        ),
+    }
+    up_fks = _fk_signature(eng_up)
+    assert set(up_fks) - set(pre_fks) == expected_binding_fks
+    assert set(pre_fks).issubset(set(up_fks))
     with eng_up.connect() as conn:
         assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
         assert [tuple(r) for r in conn.execute(text(pre_baseline_select)).fetchall()] == pre_baseline_rows
@@ -1030,7 +1092,9 @@ def test_migration_009_populated_roundtrip_preserves_m2_data_indexes_and_fks(tmp
     assert "owner_principal_id" in {c["name"] for c in insp_re.get_columns("workflow_baseline_bindings")}
     assert {"baseline_id", "baseline_digest"}.issubset({c["name"] for c in insp_re.get_columns("workflow_revisions")})
     assert not [t for t in insp_re.get_table_names() if t.startswith("_alembic_tmp_")]
-    assert _fk_signature(eng_re) == pre_fks
+    re_fks = _fk_signature(eng_re)
+    assert set(re_fks) - set(pre_fks) == expected_binding_fks
+    assert set(pre_fks).issubset(set(re_fks))
     with eng_re.connect() as conn:
         assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
         assert conn.execute(text("SELECT COUNT(*) FROM requirement_baselines")).scalar() == 1

@@ -1,4 +1,4 @@
-﻿"""Additive migration 008: recovery verification bindings and scope uniqueness
+"""Additive migration 008: recovery verification bindings and scope uniqueness
 
 Revision ID: 008_recovery_verification_bindings
 Revises: 007_revision_graph_digest_and_candidate_registration
@@ -7,32 +7,26 @@ Create Date: 2026-12-12 13:30:00.000000
 Adds durable recovery-verification binding columns to the existing
 ``workflow_recoveries`` table (no duplicate recovery model, no destructive
 changes). Existing historical rows are preserved; every added column is
-nullable, so the downgrade simply drops the additive bindings again.
+nullable (or has a default), so the downgrade simply drops the additive
+bindings again.
 
 DUPLICATE-SCOPE POLICY
 ----------------------
-Before applying the unique constraint on (workflow_id, revision_id,
-execution_id, attempt_number), the upgrade inspects the existing table for
-duplicate recovery-attempt scopes.
+Older 007 databases can contain duplicate historical recovery-attempt scopes.
+The migration never deletes, rewrites, or arbitrarily renumbers those rows.
+Instead:
 
-If duplicates are found the migration **fails fast** without applying any
-schema change.  The error message names the conflicting (workflow_id,
-revision_id, execution_id, attempt_number) tuples so an operator can
-investigate without touching the data.
-
-Rationale:
-- Duplicate recovery-attempt scopes indicate an inconsistency that existed
-  before this migration.  The correct remediation is manual investigation
-  and resolution by the owning operator, not silent deletion or fabrication
-  of records.
-- A fail-fast approach ensures the migration is fully idempotent: retrying
-  after the operator resolves the duplicates will succeed cleanly.
-- No temporary tables are created.  The only permanent schema changes are
-  additive nullable columns, indexes, foreign keys, and the unique
-  constraint — all applied inside a single batch operation after the guard
-  passes.
-- If the upgrade aborts, no columns have been added, so the table is left in
-  its pre-migration state and the migration can be retried safely.
+* every historical row and its evidence fields stay intact;
+* any scope ``(workflow_id, revision_id, execution_id)`` that contains a
+  duplicate ``(workflow_id, revision_id, execution_id, attempt_number)`` tuple
+  is marked ``recovery_budget_state = 'ambiguous_fail_closed'`` on all of its
+  rows.  The original columns are never changed;
+* ambiguous scopes are preserved as historical evidence, but further recovery
+  of that scope is rejected by a database trigger;
+* all other scopes are protected by a partial unique index on the scope tuple
+  (null-safe through ``COALESCE``), so no conflicting new scope can be added;
+* if the upgrade fails, the Alembic transaction rolls back and no partial
+  schema, trigger, or temporary table remains.
 """
 from alembic import op
 import sqlalchemy as sa
@@ -54,6 +48,15 @@ _ADDED_COLUMNS = (
     ("requirements_baseline_ref", sa.Column("requirements_baseline_ref", sa.JSON(), nullable=True)),
     ("verified_at", sa.Column("verified_at", sa.DateTime(timezone=True), nullable=True)),
     ("restored_revision_id", sa.Column("restored_revision_id", sa.String(length=36), nullable=True)),
+    (
+        "recovery_budget_state",
+        sa.Column(
+            "recovery_budget_state",
+            sa.String(length=30),
+            nullable=False,
+            server_default="active",
+        ),
+    ),
 )
 
 _ADDED_INDEXES = (
@@ -85,6 +88,34 @@ _ADDED_FKS = (
 
 _UNIQUE_CONSTRAINT = "uq_workflow_recoveries_scope_attempt"
 _SCOPE_COLUMNS = ["workflow_id", "revision_id", "execution_id", "attempt_number"]
+_AMBIGUOUS_SCOPE_STATE = "ambiguous_fail_closed"
+_SCOPE_TRIGGER = "trg_workflow_recoveries_ambiguous_scope_fail_closed"
+
+_SCOPE_UNIQUE_INDEX_SQL = f"""
+CREATE UNIQUE INDEX IF NOT EXISTS {_UNIQUE_CONSTRAINT}
+ON workflow_recoveries (
+    workflow_id,
+    COALESCE(revision_id, ''),
+    COALESCE(execution_id, ''),
+    attempt_number
+)
+WHERE recovery_budget_state != '{_AMBIGUOUS_SCOPE_STATE}'
+"""
+
+_SCOPE_TRIGGER_SQL = f"""
+CREATE TRIGGER IF NOT EXISTS {_SCOPE_TRIGGER}
+BEFORE INSERT ON workflow_recoveries
+WHEN EXISTS (
+    SELECT 1 FROM workflow_recoveries
+    WHERE recovery_budget_state = '{_AMBIGUOUS_SCOPE_STATE}'
+      AND workflow_id = NEW.workflow_id
+      AND COALESCE(revision_id, '') = COALESCE(NEW.revision_id, '')
+      AND COALESCE(execution_id, '') = COALESCE(NEW.execution_id, '')
+)
+BEGIN
+    SELECT RAISE(ABORT, 'recovery scope budget is ambiguous and fail-closed');
+END
+"""
 
 
 def _snapshot(conn):
@@ -100,11 +131,12 @@ def _snapshot(conn):
     }
 
 
-def _check_duplicate_scopes(conn) -> None:
-    """Fail fast if duplicate (workflow_id, revision_id, execution_id, attempt_number)
-    rows exist.  Reports conflicting scopes; never deletes or modifies rows.
+def _find_ambiguous_scopes(conn):
+    """Return historical scopes that contain duplicate attempt tuples.
 
-    Raises ValueError so the transaction is rolled back and no schema change lands.
+    Rows are never modified here.  The caller records these scopes in the
+    additive ``recovery_budget_state`` column so historical evidence remains
+    intact while further recovery is fail-closed.
     """
     wr = sa.table(
         "workflow_recoveries",
@@ -113,7 +145,6 @@ def _check_duplicate_scopes(conn) -> None:
         sa.column("execution_id", sa.String),
         sa.column("attempt_number", sa.Integer),
     )
-    # Count rows per scope tuple; any count > 1 is a duplicate.
     result = conn.execute(
         sa.select(
             wr.c.workflow_id,
@@ -130,18 +161,39 @@ def _check_duplicate_scopes(conn) -> None:
         )
         .having(sa.func.count() > 1)
     )
-    duplicates = result.fetchall()
-    if duplicates:
-        lines = [
-            f"  workflow_id={r[0]!r}  revision_id={r[1]!r}  "
-            f"execution_id={r[2]!r}  attempt_number={r[3]}  count={r[4]}"
-            for r in duplicates
-        ]
-        raise ValueError(
-            "Migration 008 aborted: workflow_recoveries contains duplicate "
-            "recovery-attempt scopes that would violate the new unique constraint "
-            f"({_UNIQUE_CONSTRAINT}).  Resolve the following conflicts before "
-            f"retrying:\n" + "\n".join(lines)
+    ambiguous_scopes = set()
+    for row in result.fetchall():
+        ambiguous_scopes.add((row[0], row[1], row[2]))
+    return sorted(
+        ambiguous_scopes,
+        key=lambda item: tuple("" if value is None else str(value) for value in item),
+    )
+
+
+def _mark_ambiguous_scopes(conn, scopes) -> None:
+    """Mark every row of an ambiguous historical scope as fail-closed."""
+    for workflow_id, revision_id, execution_id in scopes:
+        clauses = ["workflow_id = :workflow_id"]
+        params = {
+            "workflow_id": workflow_id,
+            "state": _AMBIGUOUS_SCOPE_STATE,
+        }
+        if revision_id is None:
+            clauses.append("revision_id IS NULL")
+        else:
+            clauses.append("revision_id = :revision_id")
+            params["revision_id"] = revision_id
+        if execution_id is None:
+            clauses.append("execution_id IS NULL")
+        else:
+            clauses.append("execution_id = :execution_id")
+            params["execution_id"] = execution_id
+        conn.execute(
+            sa.text(
+                "UPDATE workflow_recoveries SET recovery_budget_state = :state "
+                "WHERE " + " AND ".join(clauses)
+            ),
+            params,
         )
 
 
@@ -164,10 +216,9 @@ def upgrade() -> None:
             f"{leftover_tmp}"
         )
 
-    # Guard: fail fast before any schema change if duplicates are present.
-    # This check runs outside a batch operation so a ValueError rolls back
-    # the implicit Alembic transaction without leaving partial state.
-    _check_duplicate_scopes(conn)
+    # Identify historical ambiguity before modifying any schema.  Ambiguous
+    # scopes are preserved and marked fail-closed; nothing is deleted.
+    ambiguous_scopes = _find_ambiguous_scopes(conn)
 
     with op.batch_alter_table("workflow_recoveries") as batch_op:
         for name, column in _ADDED_COLUMNS:
@@ -185,11 +236,18 @@ def upgrade() -> None:
                     ["id"],
                     ondelete="SET NULL",
                 )
-        if _UNIQUE_CONSTRAINT not in state["uniques"]:
-            batch_op.create_unique_constraint(
-                _UNIQUE_CONSTRAINT,
-                _SCOPE_COLUMNS,
-            )
+
+    if ambiguous_scopes:
+        _mark_ambiguous_scopes(conn, ambiguous_scopes)
+
+    # Preserve a plain unique constraint if an earlier deployment already
+    # created one; otherwise enforce uniqueness for all non-ambiguous scopes
+    # with a null-safe partial unique index.  Historical duplicate rows in an
+    # ambiguous scope are excluded from the index and protected by the trigger.
+    if _UNIQUE_CONSTRAINT not in state["uniques"]:
+        conn.execute(sa.text(_SCOPE_UNIQUE_INDEX_SQL))
+
+    conn.execute(sa.text(_SCOPE_TRIGGER_SQL))
 
 
 def downgrade() -> None:
@@ -197,6 +255,10 @@ def downgrade() -> None:
     state = _snapshot(conn)
     if state is None:
         return
+
+    conn.execute(sa.text(f"DROP TRIGGER IF EXISTS {_SCOPE_TRIGGER}"))
+    if _UNIQUE_CONSTRAINT in state["indexes"]:
+        conn.execute(sa.text(f"DROP INDEX IF EXISTS {_UNIQUE_CONSTRAINT}"))
 
     with op.batch_alter_table("workflow_recoveries") as batch_op:
         if _UNIQUE_CONSTRAINT in state["uniques"]:
