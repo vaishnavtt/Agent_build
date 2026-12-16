@@ -47,7 +47,15 @@ def test_authorized_echo_receipts_and_assertions_after_restart(tmp_path, supabas
         wf = saved.json()
         workflow, revision = wf["id"], wf["active_revision_id"]
         route = f"/api/v1/workflows/{workflow}/executions"
-        for index, value in enumerate(("ordinary echo", "\u0d2e\u0d32\u0d2f\u0d3e\u0d33\u0d02 \U0001f680")):
+        echo_inputs = (
+            "ordinary echo",
+            "\u0d2e\u0d32\u0d2f\u0d3e\u0d33\u0d02 \U0001f680",
+            "Hello, AgentForge!",
+            "\u0d28\u0d2e\u0d38\u0d4d\u0d15\u0d3e\u0d30\u0d02",
+            "Hello \U0001f60a\U0001f680",
+            "Hello \u0d15\u0d47\u0d30\u0d33\u0d02 \U0001f60a",
+        )
+        for index, value in enumerate(echo_inputs):
             inputs = {"in1": value}
             payload = {"workflow_revision_id": revision, "idempotency_key": f"echo-{index}", "inputs": inputs}
             result = client.post(route, json=payload, headers=owner_headers)
