@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useWorkflow } from '../../context/WorkflowContext';
 import { ElevatedButton } from '../common/ElevatedButton';
+import { DraftTests } from './DraftTests';
 
 export const WorkflowValidationPage: React.FC = () => {
   const {
@@ -485,8 +486,10 @@ export const WorkflowValidationPage: React.FC = () => {
         </div>
       )}
 
+      {!isDemoMode && activeTab === 'tests' && <DraftTests />}
+
       {/* Tab 4: Simulated Test Scenarios */}
-      {activeTab === 'tests' && (
+      {isDemoMode && activeTab === 'tests' && (
         <div className="p-6 rounded-3xl bg-white border border-[#EAE8E5] shadow-card space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
