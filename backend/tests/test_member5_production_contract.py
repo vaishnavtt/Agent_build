@@ -265,7 +265,7 @@ def test_candidate_uses_one_isolated_verified_receipt(setup, change):
 
 @pytest.mark.parametrize("defect", ["later_context", "status", "nested_dict", "nested_list", "nested_type", "scalar",
     "added", "removed", "context", "definition", "outcomes", "persist_context", "persist_outcomes",
-    "bad_ack", "bad_readback", "stable"])
+    "bad_ack", "bad_readback", "provider_read_context", "stable"])
 def test_protected_evidence_pipeline(setup, defect):
     from copy import deepcopy
     counts = {"original": 0, "candidate": 0, "evaluate": 0, "persist": 0}
@@ -291,6 +291,8 @@ def test_protected_evidence_pipeline(setup, defect):
     read = setup.readers.get_authorized_receipt
     def counted_read(principal, run_id):
         counts["candidate" if run_id.startswith("candidate") else "original"] += 1
+        if defect == "provider_read_context" and run_id == "candidate-run":
+            contexts[setup.regression.reference][0].input_payload["text"] = "modified"
         return read(principal, run_id)
     setup.readers.get_authorized_receipt = counted_read
     evaluate = setup.assertions._evaluate
@@ -336,6 +338,8 @@ def test_protected_evidence_pipeline(setup, defect):
         assert result is None
         if defect == "later_context":
             assert counts == {"original": 1, "candidate": 0, "evaluate": 0, "persist": 0}
+        elif defect == "provider_read_context":
+            assert counts == {"original": 2, "candidate": 1, "evaluate": 0, "persist": 0}
         elif defect in ("persist_context", "persist_outcomes", "bad_ack", "bad_readback"):
             assert counts == {"original": 2, "candidate": 2, "evaluate": 4, "persist": 1}
             assert len(writes) == 1  # invocation in the controlled provider; no durability claim
