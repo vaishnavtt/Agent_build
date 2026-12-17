@@ -294,6 +294,7 @@ class WorkflowExecutionRead(BaseModel):
     idempotency_key: Optional[str] = None
     input_digest: Optional[str] = None
     is_trusted: bool = False
+    definition_revision_id: Optional[str] = None
     status: str
     input_payload: Optional[Dict[str, Any]] = None
     output_result: Optional[Dict[str, Any]] = None
