@@ -43,8 +43,10 @@ class Member5StructuralValidation:
     def _validate(self, graph: dict, workflow_id: str) -> tuple[VerificationStatus, ValidationReport]:
         nodes, edges = graph["nodes"], graph["edges"]
         counts = len(nodes), len(edges)
+        digest = fingerprint(graph)
         report = self.validator.validate(nodes=nodes, edges=edges, workflow_id=workflow_id)
-        if (report.workflow_id != workflow_id or (report.total_nodes, report.total_connections) != counts
+        if (fingerprint(graph) != digest or report.workflow_id != workflow_id
+                or (report.total_nodes, report.total_connections) != counts
                 or type(report.is_valid) is not bool or not isinstance(report.errors, list)
                 or report.is_valid == bool(report.errors)):
             return VerificationStatus.NOT_RUN, report
@@ -73,7 +75,7 @@ class Member5StructuralValidation:
             if not actual.workflow_id or not actual.revision_id or actual != expected:
                 return None
             status, report = self._validate(graph, candidate.workflow_id)
-            if status == VerificationStatus.NOT_RUN or fingerprint(graph) != actual.graph_digest:
+            if status == VerificationStatus.NOT_RUN:
                 return None
             codes = tuple(getattr(issue, "issue_type", None) for issue in report.errors)
             if any(not isinstance(code, str) or not code for code in codes):
