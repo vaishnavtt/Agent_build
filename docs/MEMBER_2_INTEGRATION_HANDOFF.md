@@ -2,17 +2,50 @@
 
 - **Member 2 Role:** AI Requirement Analysis & Agent Architect
 - **Working Integration Branch:** `integration/member2-fixes`
-- **Common Integration Checkpoint:** `integration/assembly-dec10` @ `f570a9ca1c6e0666534b46e17e3e2a17657b7076` (PR #27 tip)
+- **NEW Approved Common Checkpoint:** `integration/assembly-dec10` @ `1ab15c3074597f29f2347ce2b57e31e565a7cd48` (PR #30 merged; Sona's React Flow baseline guard + tree `e671ad055aed96706317b0d8055daad6013c5e12`)
+- **Previous Common Checkpoint:** `f570a9ca1c6e0666534b46e17e3e2a17657b7076` (PR #27 tip)
 - **Original Member 2 Published Branch:** `member-2` (`1ad5aeee4a27d296610ea95ffc4bcfe18244d5e7`)
 - **Milestone Targets:** December 14, 2026 (Authorized Echo) / December 18, 2026 (Final Release)
 
 ---
 
+## Checkpoint Reconciliation — December 18, 2026
+
+**New approved common:** `integration/assembly-dec10` @ `1ab15c3074597f29f2347ce2b57e31e565a7cd48`
+**Alan's updated provider:** `integration/member1-baseline-provider` @ `62ad6349f3c7eab67296a5fd4eb1c50399e94dc4`
+**Member 2 branch after reconciliation:** `5edca0d` (see push confirmation)
+
+### What Changed in Common Since Last Session
+
+PR #30 (Sona's React Flow baseline reference fix) merged into common:
+- `backend/app/services/workflow/generator.py` — added `from_react_flow` guard: raises `ValueError` when `metadata.requirements_baseline` exists; uses `WorkflowBaselineCarrier.model_validate(payload)` for structured extraction.
+- `backend/tests/test_requirements_baseline_graph_preservation.py` — added 10 tests: `test_react_flow_import_rejects_noncanonical_baseline_placement` (3 parametrized) and `test_component_registry_ports_survive_react_flow_export` (7 parametrized).
+
+Alan's provider updated from `47d0e69` → `62ad634`:
+- Migration 008/009 safety hardening.
+- Baseline binding integrity and ownership/digest checks.
+- Workflow recovery rollback.
+- New test file `test_pr26_corrections.py` (4 tests).
+- Interface to `M1AuthorizedPlanReader` unchanged.
+
+### M2 Reconciliation Actions
+
+**`backend/app/services/workflow/generator.py`** (commit `5edca0d`):
+- Incorporated Sona's PR #30 guard: `metadata.requirements_baseline` in `from_react_flow` now raises `ValueError`; `WorkflowBaselineCarrier.model_validate(payload)` used for extraction.
+- This was absent from the M2 branch (M2 branch predated PR #30).
+
+**`backend/tests/test_requirements_baseline_graph_preservation.py`** (commit `5edca0d`):
+- Restored 10 tests added by Sona's PR #30 that were absent from the M2 branch.
+
+No other files needed updating — all M2-owned additions remain intact.
+
+---
+
 ## M1 Provider Integration — December 16–17, 2026
 
-**Alan's branch:** `integration/member1-baseline-provider` @ `47d0e6907c4afaa547dc4cf1f4d85375c690f6aa`
-**Common branch:** `integration/assembly-dec10` @ `f570a9ca1c6e0666534b46e17e3e2a17657b7076`
-**Member 2 branch after this session:** `0c0f988` (see exact SHA below)
+**Alan's branch:** `integration/member1-baseline-provider` @ `62ad6349f3c7eab67296a5fd4eb1c50399e94dc4`
+**Common branch:** `integration/assembly-dec10` @ `1ab15c3074597f29f2347ce2b57e31e565a7cd48`
+**Member 2 branch after this session:** `5edca0d` (see push confirmation)
 
 ### Alan's Provider Status
 
@@ -73,13 +106,13 @@ All three issues are owned by Alan:
 
 ---
 
-### Latest Verified Remote Branch SHAs (`git fetch origin --prune`, December 17 2026)
+### Latest Verified Remote Branch SHAs (`git fetch origin --prune`, December 18 2026)
 
 | Branch | SHA | Summary |
 |---|---|---|
-| `origin/integration/assembly-dec10` | `f570a9ca1c6e0666534b46e17e3e2a17657b7076` | Current authoritative common checkpoint (PR #27 tip) |
-| `origin/integration/member2-fixes` | `0c0f9880...` (see push confirmation) | M1AuthorizedPlanReader wired; startup + HTTP + generate→save tests |
-| `origin/integration/member1-baseline-provider` | `47d0e6907c4afaa547dc4cf1f4d85375c690f6aa` | Alan's authoritative baseline provider foundation |
+| `origin/integration/assembly-dec10` | `1ab15c3074597f29f2347ce2b57e31e565a7cd48` | NEW approved common checkpoint (PR #30 merged — Sona's React Flow baseline guard) |
+| `origin/integration/member2-fixes` | `5edca0d` (see push confirmation) | Synced with 1ab15c3; all M2 additions intact; PR #30 baseline guard incorporated |
+| `origin/integration/member1-baseline-provider` | `62ad6349f3c7eab67296a5fd4eb1c50399e94dc4` | Alan's corrected provider (migration safety, binding integrity, recovery rollback) |
 | `origin/integration/member3-fixes` | `43611e16d36d756b7fd4b9aeeff1d0290f2e2c63` | M3 official generation & canonical baseline carrier |
 | `origin/integration/member4-fixes` | `7c15772bfd7e651ffeda0098f934702ad6f69320` | Canonical digest, trust gate, candidate execution |
 | `origin/integration/member5-fixes` | `3394dabbfd0279807d7db5f26f62ef73a4acd204` | Authorized reliability routes and RegisteredTestCaseLookup |
@@ -130,7 +163,7 @@ All three issues are owned by Alan:
 
 ## 9. Test Results
 
-### Member 2 Focused Suite (`integration/member2-fixes` @ `0c0f988`)
+### Member 2 Focused Suite (`integration/member2-fixes` @ `5edca0d`)
 ```
 python -B -m pytest backend/tests/test_member2_contract_and_readiness.py \
   backend/tests/test_member2_authoritative_integration.py \
@@ -139,7 +172,7 @@ python -B -m pytest backend/tests/test_member2_contract_and_readiness.py \
   backend/tests/test_requirements_baseline_graph_preservation.py \
   -q -p no:cacheprovider
 ```
-**Result: `58 passed, 4 skipped` — exit code 0**
+**Result: `68 passed, 4 skipped` — exit code 0**
 
 (4 skipped: `test_m1_authorized_plan_reader_contract_when_available`, `test_generate_to_save_baseline_preservation_controlled_provider`, `test_m1_real_provider_full_baseline_workflow_revision_and_restart_lifecycle`, `test_m1_real_provider_promotion_restoration_and_digest_rejection`)
 
@@ -147,24 +180,30 @@ python -B -m pytest backend/tests/test_member2_contract_and_readiness.py \
 ```
 python -B -m pytest backend/tests -q -p no:cacheprovider
 ```
-**Result: `685 passed, 6 skipped` — exit code 0**
+**Result: `695 passed, 6 skipped` — exit code 0**
 
-### M2 Tests on Alan's Branch
+(10 more passing than previous session — Sona's PR #30 tests now included)
+
+### Common Branch (`1ab15c3`) Full Suite
+```
+python -B -m pytest backend/tests -q -p no:cacheprovider
+```
+**Result: `6 failed, 775 passed, 2 skipped` — exit code 1**
+
+(6 failures: pre-existing `test_gemini_compatibility_probes` — M6-owned, absent from M2 branch)
+
+### M2 Tests on Alan's Updated Provider (`62ad634` with M2 files applied)
 - `test_baseline_persistence.py`: **9 passed**
+- `test_pr26_corrections.py`: **4 passed**
 - `test_member2_contract_and_readiness.py`: **21 passed, 2 skipped**
-  - Passing: reader contract, generate→save end-to-end, all 19 controlled-provider contracts, composition
-  - Skipping: `test_m1_real_provider_*` (waiting for `/api/v1/baselines` routes)
 
-### Startup Composition (Phase 2)
-All 7 claims VERIFIED: discovery, instantiation, `app.state` mounting, lifespan persistence, no fake, 503 fail-closed, priority ordering.
+### Startup Composition (Phase 2 — VERIFIED)
+All 7 claims: discovery, instantiation, `app.state` mounting, lifespan persistence, no fake, 503 fail-closed, priority ordering.
 
-### HTTP Error Contracts (Phase 3)
-All 6 scenarios VERIFIED: 503, 404, 403, 403/409, 422, unauthenticated.
+### HTTP Error Contracts (Phase 3 — VERIFIED)
+All 6 scenarios: 503, 404, 403, 403/409, 422, unauthenticated.
 
-### Save-DTO Investigation
-- Issue 1 (missing field): **UPSTREAM BLOCKER** — Alan's PR #26
-- Issue 2 (digest serialization): **NOT A PRODUCTION DEFECT** — only raw Pydantic objects, not hit via endpoint
-- Issue 3 (missing tables): **UPSTREAM BLOCKER** — Alan's migration 009
+### Save-DTO Investigation — 3 issues, all owned by Alan (PR #26)
 
 ### Restart Persistence — **NOT TESTED** (blocked on `/api/v1/baselines` routes)
 
@@ -181,6 +220,6 @@ Outstanding M1 items: `POST /api/v1/baselines`, `GET /api/v1/baselines/{id}`, `G
 
 ---
 
-**Verification Branch:** `integration/member2-fixes` @ `0c0f9880...` (see push confirmation)
-**Common Checkpoint:** `integration/assembly-dec10` @ `f570a9ca1c6e0666534b46e17e3e2a17657b7076`
-**Alan's Provider Branch:** `integration/member1-baseline-provider` @ `47d0e6907c4afaa547dc4cf1f4d85375c690f6aa`
+**Verification Branch:** `integration/member2-fixes` @ `5edca0d` (see push confirmation)
+**New Approved Common Checkpoint:** `integration/assembly-dec10` @ `1ab15c3074597f29f2347ce2b57e31e565a7cd48`
+**Alan's Updated Provider Branch:** `integration/member1-baseline-provider` @ `62ad6349f3c7eab67296a5fd4eb1c50399e94dc4`
