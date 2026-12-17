@@ -1,4 +1,4 @@
-﻿"""Member 1 authoritative baseline persistence, revision binding, and Member 3 reader tests."""
+"""Member 1 authoritative baseline persistence, revision binding, and Member 3 reader tests."""
 
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -682,7 +682,7 @@ def test_migration_009_baseline_storage_and_revision_columns(tmp_path):
     assert {"baseline_id", "baseline_digest"}.issubset(revision_cols)
     with eng.connect() as conn:
         head = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert head == "009_baseline_authoritative_binding"
+        assert head == "010_registered_case_persistence"
     eng.dispose()
 
     # Downgrade removes only what 009 added; a pre-existing store is never destroyed.

@@ -1,4 +1,4 @@
-﻿"""Service layer for workflow persistence, ownership, immutable revisions, and executions."""
+"""Service layer for workflow persistence, ownership, immutable revisions, and executions."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ from app.services.requirement_baseline_service import (
     BaselineReferenceError,
     RequirementBaselineService,
 )
-from app.services.member4_execution_adapter import _input_digest
+from app.services.member4_execution_adapter import _input_digest, RegisteredClaimProvenance
 
 logger = logging.getLogger(__name__)
 
@@ -1090,6 +1090,9 @@ class WorkflowService:
         *,
         revision_id: Optional[str],
         input_digest: str,
+        case_id: Optional[str] = None,
+        definition_digest: Optional[str] = None,
+        definition_revision_id: Optional[str] = None,
     ) -> Optional[str]:
         """Return None when existing execution matches revision_id & input_digest, else a conflict reason."""
         if existing.revision_id != revision_id:
@@ -1103,6 +1106,28 @@ class WorkflowService:
                 f"Idempotency key '{existing.idempotency_key}' was already used with "
                 f"a different input payload (digest mismatch)."
             )
+        # Registered-case binding must match exactly.
+        if case_id is not None or definition_digest is not None:
+            if (existing.case_id, existing.definition_digest) != (case_id, definition_digest):
+                return (
+                    f"Idempotency key '{existing.idempotency_key}' was already used with "
+                    f"a different registered case binding."
+                )
+            if definition_revision_id is not None and existing.definition_revision_id != definition_revision_id:
+                return (
+                    f"Idempotency key '{existing.idempotency_key}' was already used with "
+                    f"a different definition revision."
+                )
+        elif existing.case_id is not None or existing.definition_digest is not None:
+            return (
+                f"Idempotency key '{existing.idempotency_key}' was already used with "
+                f"a registered case binding."
+            )
+        if definition_revision_id is not None and existing.definition_revision_id is not None and existing.definition_revision_id != definition_revision_id:
+            return (
+                f"Idempotency key '{existing.idempotency_key}' was already used with "
+                f"a different definition revision."
+            )
         return None
 
     def _classify_existing_claim(
@@ -1112,9 +1137,14 @@ class WorkflowService:
         clean_idem: str,
         revision_id: Optional[str],
         input_digest: str,
+        case_id: Optional[str] = None,
+        definition_digest: Optional[str] = None,
+        definition_revision_id: Optional[str] = None,
     ) -> ExecutionClaimResponse:
         conflict_reason = self._evaluate_idempotency_match(
-            existing, revision_id=revision_id, input_digest=input_digest
+            existing, revision_id=revision_id, input_digest=input_digest,
+            case_id=case_id, definition_digest=definition_digest,
+            definition_revision_id=definition_revision_id,
         )
         exec_read = WorkflowExecutionRead.model_validate(existing)
         if conflict_reason is not None:
@@ -1149,6 +1179,13 @@ class WorkflowService:
         self,
         workflow_id: str,
         claim_in: ExecutionClaimRequest,
+        *,
+        case_id: Optional[str] = None,
+        definition_digest: Optional[str] = None,
+        claim_id: Optional[str] = None,
+        baseline_id: Optional[str] = None,
+        baseline_digest: Optional[str] = None,
+        definition_revision_id: Optional[str] = None,
     ) -> ExecutionClaimResponse:
         """Atomically claim an execution slot for (workflow_id, idempotency_key)."""
         wf = self.get_workflow(workflow_id, include_inactive=True)
@@ -1176,6 +1213,40 @@ class WorkflowService:
 
         input_digest = compute_input_digest(claim_in.input_payload)
 
+        # Both-or-neither for registered-case binding.
+        if (case_id is None) != (definition_digest is None):
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="case_id and definition_digest must be both present or both absent.",
+            )
+        if case_id is not None:
+            if claim_id is None:
+                claim_id = claim_in.idempotency_key
+            if definition_revision_id is None:
+                raise HTTPException(
+                    status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="definition_revision_id is required for registered-case execution.",
+                )
+            from app.services.member4_execution_adapter import _is_valid_identifier
+            if not _is_valid_identifier(definition_revision_id):
+                raise HTTPException(
+                    status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="definition_revision_id must be a valid identifier.",
+                )
+            # Derive baseline identity from the revision when not supplied.
+            rev_for_binding = self.get_revision(workflow_id, claim_in.revision_id) if claim_in.revision_id else None
+            if rev_for_binding is not None:
+                if baseline_id is None:
+                    baseline_id = getattr(rev_for_binding, "baseline_id", None)
+                if baseline_digest is None:
+                    baseline_digest = getattr(rev_for_binding, "baseline_digest", None)
+                rb = getattr(rev_for_binding, "requirements_baseline", None)
+                if isinstance(rb, dict):
+                    if baseline_id is None:
+                        baseline_id = rb.get("baseline_id")
+                    if baseline_digest is None:
+                        baseline_digest = rb.get("baseline_digest")
+
         existing = (
             self.db.query(WorkflowExecutionModel)
             .filter(
@@ -1190,6 +1261,9 @@ class WorkflowService:
                 clean_idem=clean_idem,
                 revision_id=rev_id,
                 input_digest=input_digest,
+                case_id=case_id,
+                definition_digest=definition_digest,
+                definition_revision_id=definition_revision_id,
             )
 
         exec_obj = WorkflowExecutionModel(
@@ -1201,6 +1275,12 @@ class WorkflowService:
             input_data=claim_in.input_payload,
             ai_provider=claim_in.ai_provider,
             ai_model=claim_in.ai_model,
+            case_id=case_id,
+            definition_digest=definition_digest,
+            claim_id=claim_id,
+            baseline_id=baseline_id,
+            baseline_digest=baseline_digest,
+            definition_revision_id=definition_revision_id,
         )
 
         try:
@@ -1232,6 +1312,9 @@ class WorkflowService:
                     clean_idem=clean_idem,
                     revision_id=rev_id,
                     input_digest=input_digest,
+                    case_id=case_id,
+                    definition_digest=definition_digest,
+                    definition_revision_id=definition_revision_id,
                 )
             raise
         except SQLAlchemyError as exc:
@@ -1418,6 +1501,58 @@ class WorkflowService:
                 detail=f"Access denied: execution '{execution_id}' has no accessible workflow owner.",
             )
         return record
+
+    def get_registered_case_provenance(
+        self, execution_id: str, principal: VerifiedPrincipal
+    ):
+        """Return protected provenance for a registered-case execution, or None."""
+        record = self.get_execution(execution_id)
+        if not record:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Execution record with ID '{execution_id}' not found.",
+            )
+        if record.workflow:
+            authorize_workflow_owner(record.workflow, principal)
+        elif not (principal.is_admin or principal.is_service_principal):
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied: execution '{execution_id}' has no accessible workflow owner.",
+            )
+        if record.case_id is None or record.definition_digest is None or record.definition_revision_id is None:
+            return None
+        owner_id = record.workflow.owner_id if record.workflow else None
+        if owner_id is None:
+            return None
+        claim_id = record.claim_id or record.idempotency_key or record.id
+        baseline_id = record.baseline_id
+        baseline_digest = record.baseline_digest
+        if baseline_id is None or baseline_digest is None:
+            rev = self.get_revision(record.workflow_id, record.revision_id) if record.revision_id else None
+            if rev is not None:
+                baseline_id = baseline_id or getattr(rev, "baseline_id", None)
+                baseline_digest = baseline_digest or getattr(rev, "baseline_digest", None)
+                rb = getattr(rev, "requirements_baseline", None)
+                if isinstance(rb, dict):
+                    baseline_id = baseline_id or rb.get("baseline_id")
+                    baseline_digest = baseline_digest or rb.get("baseline_digest")
+        if baseline_id is None or baseline_digest is None:
+            return None
+        definition_revision_id = record.definition_revision_id
+        return RegisteredClaimProvenance(
+            claim_id=claim_id,
+            execution_id=record.id,
+            owner_id=owner_id,
+            workflow_id=record.workflow_id,
+            workflow_revision_id=record.revision_id or "",
+            baseline_id=baseline_id,
+            baseline_digest=baseline_digest,
+            case_id=record.case_id,
+            definition_revision_id=definition_revision_id,
+            definition_digest=record.definition_digest,
+            input_digest=record.input_digest or "",
+            idempotency_key=record.idempotency_key or "",
+        )
 
     def update_execution(
         self,
