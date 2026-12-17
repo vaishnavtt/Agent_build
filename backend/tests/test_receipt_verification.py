@@ -8,7 +8,7 @@ import pytest
 
 from app.schemas.repair import CandidateExecution, VerificationStatus
 from app.schemas.testing import TestCaseSchema as Member5TestCase, TypedOutputAssertion
-from app.services.member4_execution_adapter import _input_digest
+from app.services.member4_execution_adapter import RegisteredClaimProvenance, _input_digest
 from app.services.official_plan_assembly import analyze_offline, generate_verified_plan
 from app.services.repair.consumer_adapter import RegisteredCandidateRun
 from app.services.repair.graph_policy import canonical, fingerprint, read_graph
@@ -60,6 +60,28 @@ class ControlledReaders:
 
     def get_authorized_receipt(self, principal, execution_id):
         return self.receipts.get(execution_id)
+
+    def get_registered_case_provenance(self, principal, execution_id):
+        receipt = self.receipts.get(execution_id)
+        if receipt is None or receipt.case_id is None:
+            return None
+        if principal.principal_id != receipt.owner_id:
+            raise PermissionError("Execution receipt access denied.")
+        baseline_id, baseline_digest = self.baseline.requirements_reference
+        return RegisteredClaimProvenance(
+            claim_id=f"claim-{receipt.execution_id}",
+            execution_id=receipt.execution_id,
+            owner_id=receipt.owner_id,
+            workflow_id=receipt.workflow_id,
+            workflow_revision_id=receipt.workflow_revision_id,
+            baseline_id=baseline_id,
+            baseline_digest=baseline_digest,
+            case_id=receipt.case_id,
+            definition_revision_id=f"definition-{receipt.case_id}",
+            definition_digest=receipt.definition_digest,
+            input_digest=receipt.input_digest,
+            idempotency_key=receipt.idempotency_key,
+        )
 
     def get_baseline(self, principal, scope):
         return self.baseline
@@ -587,3 +609,58 @@ def test_registered_lookup_rejects_noncanonical_provider_digests(setup, field, b
     assert RegisteredTestCaseLookup(setup.readers).resolve_registered_case(setup.principal, setup.scope,
         baseline_id=baseline_id, baseline_digest=baseline_digest, case_id=setup.failed.case.test_case_id,
         definition_digest=supplied_definition) is None
+
+
+class _CountingFlippingReaders:
+    """Return SUCCESS on the first read and a substituted FAILED receipt later."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.reads = {}
+
+    def get_authorized_receipt(self, principal, execution_id):
+        count = self.reads.get(execution_id, 0) + 1
+        self.reads[execution_id] = count
+        receipt = self._inner.get_authorized_receipt(principal, execution_id)
+        if receipt is None:
+            return None
+        if execution_id == "candidate-run" and count > 1:
+            return replace(
+                receipt,
+                status="FAILED",
+                output_result={"text": "substituted", "format": "plain"},
+            )
+        return receipt
+
+    def get_registered_case_provenance(self, principal, execution_id):
+        return self._inner.get_registered_case_provenance(principal, execution_id)
+
+    def get_baseline(self, principal, scope):
+        return self._inner.get_baseline(principal, scope)
+
+    def get_candidate_run(self, principal, scope, candidate_revision_id):
+        return self._inner.get_candidate_run(principal, scope, candidate_revision_id)
+
+
+def test_verification_uses_one_evidence_snapshot_for_status_and_assertions(setup):
+    readers = _CountingFlippingReaders(setup.readers)
+    assertions = TerminalReceiptAssertions(readers, evidence_source="injected_fixture")
+    verifier = ReceiptBackedRecoveryVerification(
+        setup.principal, readers, assertions,
+        case_runs=SimpleNamespace(get_case_runs=lambda *_: setup.cases),
+    )
+    evidence = verifier.verify(setup.candidate, setup.baseline)
+    assert evidence is not None
+    assert evidence.result.status is VerificationStatus.PASSED
+    # One read per execution; no second fetch can substitute a different receipt.
+    assert readers.reads == {
+        "original-run": 1,
+        "candidate-run": 1,
+        "original-regression": 1,
+        "candidate-regression": 1,
+    }
+
+
+def test_verification_requires_case_run_associations(setup):
+    verifier = ReceiptBackedRecoveryVerification(setup.principal, setup.readers, setup.assertions)
+    assert verifier.verify(setup.candidate, setup.baseline) is None
