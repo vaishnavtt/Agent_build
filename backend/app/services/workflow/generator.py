@@ -539,6 +539,10 @@ class WorkflowGenerator:
         """
         Convert React Flow nodes and edges back into an executable WorkflowCreate definition.
         """
+        metadata = payload.get("metadata")
+        if isinstance(metadata, dict) and "requirements_baseline" in metadata:
+            raise ValueError("React Flow baseline must appear only at the top level.")
+        baseline = WorkflowBaselineCarrier.model_validate(payload)
         rf_nodes = payload.get("nodes", [])
         rf_edges = payload.get("edges", [])
 
@@ -603,7 +607,7 @@ class WorkflowGenerator:
             nodes=nodes,
             edges=edges,
             tags=wf_tags,
-            **{key: payload[key] for key in ("requirements_baseline",) if key in payload},
+            **baseline.model_dump(include={"requirements_baseline"}),
         )
 
         from app.services.workflow.validator import workflow_validator
