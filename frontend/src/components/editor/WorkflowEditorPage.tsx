@@ -42,7 +42,7 @@ const WorkflowEditorContent: React.FC = () => {
     onConnect,
     setSelectedNode,
     addNode,
-    saveWorkflow,
+    saveEditorWorkflow,
     reloadLocalWorkflow,
     resetWorkflow,
     runValidation,
@@ -210,7 +210,7 @@ const WorkflowEditorContent: React.FC = () => {
           <ElevatedButton
             variant="secondary"
             size="sm"
-            onClick={saveWorkflow}
+            onClick={() => void saveEditorWorkflow()}
             icon={<Save className="w-3.5 h-3.5 text-[#777777]" />}
           >
             <span className="hidden sm:inline">Save</span>

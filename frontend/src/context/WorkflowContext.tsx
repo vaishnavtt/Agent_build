@@ -1,5 +1,5 @@
 import { apiSessionCache, fetchWithApiSession, hasHostApiSession } from '../utils/apiSession';
-import { canvasSignature, executeSavedRevision, openSavedRevision, parseExecutionInputs, stableJson, ProtectedWorkflowError, type RunIntent, type SavedRevision } from '../utils/authorizedExecution';
+import { canvasSignature, executeSavedRevision, openSavedRevision, saveBoundRevision, parseExecutionInputs, stableJson, ProtectedWorkflowError, type RunIntent, type SavedRevision } from '../utils/authorizedExecution';
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import {
   Node,
@@ -135,6 +135,7 @@ interface WorkflowContextType {
   redo: () => void;
   resetWorkflow: () => void;
   saveWorkflow: () => void;
+  saveEditorWorkflow: () => Promise<void>;
   reloadLocalWorkflow: () => void;
   loadTemplate: (template: AgentTemplate) => void;
   loadAgent: (agent: AgentSummary, revision?: ActiveRevision) => void;
@@ -334,13 +335,14 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [authorizedInputs, setAuthorizedInputs] = useState('{}');
   const savedGraph = useRef<{ revision: SavedRevision; signature: string } | null>(null);
   const savedOpen = useRef<AbortController | null>(null);
+  const savedWrite = useRef<AbortController | null>(null);
   const savedRun = useRef<AbortController | null>(null);
   const lastIntent = useRef<RunIntent | null>(null);
   const currentSignature = canvasSignature(activeAgentName, nodes, edges);
   const canvas = useRef(currentSignature);
   canvas.current = currentSignature;
   const canRunSavedRevision = savedGraph.current?.signature === currentSignature;
-  useEffect(() => () => { savedOpen.current?.abort(); savedRun.current?.abort(); }, []);
+  useEffect(() => () => { savedOpen.current?.abort(); savedRun.current?.abort(); savedWrite.current?.abort(); }, []);
 
   const activeRunSeqRef = useRef<number | null>(null);
   const [executionError, setExecutionError] = useState<string | null>(null);
@@ -998,6 +1000,8 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const changeExecutionView = useCallback((revision: ActiveRevision | null = null) => {
     workflowView.current += 1;
     savedOpen.current?.abort();
+    savedWrite.current?.abort();
+    savedWrite.current = null;
     savedRun.current?.abort();
     savedRun.current = null;
     savedGraph.current = null;
@@ -1079,6 +1083,44 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [nodes, edges, activeAgentName, activePrompt, showToast]);
 
+  const saveEditorWorkflow = useCallback(async () => {
+    const baseline = workflowMetadata.current.requirements_baseline;
+    if (!baseline) {
+      saveWorkflow();
+      return;
+    }
+    if (savedWrite.current) return;
+    const saved = savedGraph.current;
+    if (!saved) {
+      showToast('Authoritative Save Unavailable', 'Open a baseline-bound saved revision before updating it. Your edits are still in the editor.', 'warning');
+      return;
+    }
+    const request = new AbortController();
+    savedWrite.current = request;
+    const signature = canvas.current;
+    const view = workflowView.current;
+    const isCurrent = () => savedWrite.current === request && !request.signal.aborted &&
+      workflowView.current === view && savedGraph.current === saved;
+    try {
+      const revision = await saveBoundRevision(saved.revision, baseline, activeAgentName, nodes, edges, request.signal);
+      if (!isCurrent()) return;
+      const editedDuringSave = canvas.current !== signature;
+      changeExecutionView(revision);
+      savedGraph.current = { revision, signature };
+      if (editedDuringSave) {
+        showToast('Earlier Revision Saved', 'Your newer edits are still unsaved.', 'info');
+      } else {
+        showToast('Workflow Saved', 'The authoritative revision was saved and verified.', 'success');
+      }
+    } catch (error) {
+      if (isCurrent()) {
+        showToast('Authoritative Save Unconfirmed', error instanceof Error ? error.message : 'Your edits are still in the editor.', 'warning');
+      }
+    } finally {
+      if (savedWrite.current === request) savedWrite.current = null;
+    }
+  }, [activeAgentName, nodes, edges, saveWorkflow, showToast, changeExecutionView]);
+
   const reloadLocalWorkflow = useCallback(() => {
     try {
       const raw = apiSessionCache.getItem('agentforge_active_workflow');
@@ -1153,6 +1195,8 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return;
     }
     savedOpen.current?.abort();
+    savedWrite.current?.abort();
+    savedWrite.current = null;
     const request = new AbortController();
     savedOpen.current = request;
     try {
@@ -2201,6 +2245,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         redo,
         resetWorkflow,
         saveWorkflow,
+        saveEditorWorkflow,
         reloadLocalWorkflow,
         loadTemplate,
         loadAgent,
