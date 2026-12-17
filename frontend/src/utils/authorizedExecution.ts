@@ -1,6 +1,6 @@
 import { fetchWithApiSession } from './apiSession';
 import type { Edge, Node } from '@xyflow/react';
-import { decodeGeneratedWorkflow, serializeWorkflowEdge } from './workflowGeneration';
+import { decodeGeneratedWorkflow, decodeRequirementsBaseline, serializeWorkflowEdge } from './workflowGeneration';
 
 export type SavedRevision = { workflow_id: string; workflow_revision_id: string; graph_digest: string };
 export type RunIntent = { revision: SavedRevision; inputs: Record<string, unknown>; key: string };
@@ -49,7 +49,42 @@ export async function openSavedRevision(workflowId: string, signal: AbortSignal)
       typeof revision.graph_digest !== 'string' || !/^[a-f0-9]{64}$/.test(revision.graph_digest)) {
     throw new Error('An active ordinary revision with a registered graph digest is required.');
   }
-  const snapshot = decodeGeneratedWorkflow(revision.snapshot);
+  const raw = revision.snapshot;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
+      'requirements_baseline' in raw ||
+      ('metadata' in raw && (!raw.metadata || typeof raw.metadata !== 'object' || Array.isArray(raw.metadata)))) {
+    throw new Error('The server returned an invalid saved graph.');
+  }
+  const metadata = raw.metadata ?? {};
+  if ((raw.id !== undefined && raw.id !== workflowId) ||
+      (metadata.id !== undefined && metadata.id !== workflowId)) {
+    throw new Error('The saved graph belongs to a different workflow.');
+  }
+
+  const bound = revision.requirements_baseline == null
+    ? undefined
+    : decodeRequirementsBaseline(revision.requirements_baseline);
+  const canonical = 'requirements_baseline' in metadata
+    ? decodeRequirementsBaseline(metadata.requirements_baseline)
+    : undefined;
+  const projected = workflow.requirements_baseline == null
+    ? undefined
+    : decodeRequirementsBaseline(workflow.requirements_baseline);
+  const agreesWithBinding = (reference: typeof bound) =>
+    reference?.baseline_id === bound?.baseline_id &&
+    reference?.baseline_digest === bound?.baseline_digest;
+  if (!agreesWithBinding(canonical) || (projected && !agreesWithBinding(projected))) {
+    throw new Error('The saved requirements baseline does not match the revision binding.');
+  }
+
+  const snapshot = decodeGeneratedWorkflow({
+    ...raw,
+    ...Object.fromEntries(
+      ['id', 'name', 'description', 'version', 'tags'].filter(key => key in metadata)
+        .map(key => [key, metadata[key]]),
+    ),
+    ...(bound && { requirements_baseline: bound }),
+  });
   if (snapshot.metadata.id !== workflowId) throw new Error('The saved graph belongs to a different workflow.');
   return { snapshot, revision: { workflow_id: workflowId, workflow_revision_id: revision.id, graph_digest: revision.graph_digest } };
 }
