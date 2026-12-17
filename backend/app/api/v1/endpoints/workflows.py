@@ -1,4 +1,4 @@
-from typing import List, Optional
+﻿from typing import List, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
@@ -15,6 +15,8 @@ from app.core.security import (
     require_permission,
 )
 from app.database.session import get_db
+from app.models.workflow import WorkflowModel
+from app.schemas.canonical_workflow import RequirementsBaselineReference
 from app.schemas.workflow import (
     ExecutionClaimOutcome,
     ExecutionClaimRequest,
@@ -28,12 +30,27 @@ from app.schemas.workflow import (
     WorkflowValidateRequest,
     WorkflowValidateResponse,
 )
+from app.services.requirement_baseline_service import BaselineAuthorizationError, RequirementBaselineService
 from app.services.workflow_service import (
     IdempotencyConflictError,
+    RevisionConflictError,
+    RevisionEligibilityError,
     WorkflowService,
 )
 
 router = APIRouter()
+
+
+def _workflow_read(workflow: WorkflowModel, baselines: RequirementBaselineService) -> WorkflowRead:
+    response = WorkflowRead.model_validate(workflow)
+    if workflow.active_revision_id is not None:
+        pair = baselines.get_revision_bound_pair(workflow.id, workflow.active_revision_id)
+        if pair is not None:
+            response.requirements_baseline = RequirementsBaselineReference(
+                baseline_id=pair[0],
+                baseline_digest=pair[1],
+            )
+    return response
 
 
 @router.get(
@@ -51,13 +68,15 @@ def list_workflows(
     principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_READ)),
 ) -> List[WorkflowRead]:
     service = WorkflowService(db)
-    return service.list_workflows(
+    workflows = service.list_workflows(
         skip=skip,
         limit=limit,
         status=status,
         owner_id=principal.principal_id,
         include_all_owners=(principal.is_admin or principal.is_service_principal),
     )
+    baselines = RequirementBaselineService(db)
+    return [_workflow_read(workflow, baselines) for workflow in workflows]
 
 
 @router.post(
@@ -73,7 +92,15 @@ def create_workflow(
     principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_WRITE)),
 ) -> WorkflowRead:
     service = WorkflowService(db)
-    return service.create_workflow(workflow_in, creator_id=principal.principal_id)
+    try:
+        workflow = service.create_workflow(
+            workflow_in, creator_id=principal.principal_id, principal=principal
+        )
+        return _workflow_read(workflow, RequirementBaselineService(db))
+    except RevisionEligibilityError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    except BaselineAuthorizationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
 
 
 @router.get(
@@ -89,7 +116,8 @@ def get_workflow(
     principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_READ)),
 ) -> WorkflowRead:
     service = WorkflowService(db)
-    return service.authorize_workflow(workflow_id, principal)
+    workflow = service.authorize_workflow(workflow_id, principal)
+    return _workflow_read(workflow, RequirementBaselineService(db))
 
 
 @router.put(
@@ -107,15 +135,26 @@ def update_workflow(
 ) -> WorkflowRead:
     service = WorkflowService(db)
     service.authorize_workflow(workflow_id, principal)
-    workflow = service.update_workflow(
-        workflow_id, workflow_in, modifier_id=principal.principal_id
-    )
+    try:
+        workflow = service.update_workflow(
+            workflow_id,
+            workflow_in,
+            modifier_id=principal.principal_id,
+            principal=principal,
+            expected_active_revision_id=workflow_in.expected_active_revision_id,
+        )
+    except RevisionConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    except RevisionEligibilityError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    except BaselineAuthorizationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
     if not workflow:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Workflow with ID '{workflow_id}' not found.",
         )
-    return workflow
+    return _workflow_read(workflow, RequirementBaselineService(db))
 
 
 @router.delete(
