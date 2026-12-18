@@ -1,6 +1,6 @@
 import { fetchWithApiSession } from './apiSession';
 import type { Edge, Node } from '@xyflow/react';
-import { decodeGeneratedWorkflow, decodeRequirementsBaseline, serializeWorkflowEdge } from './workflowGeneration';
+import { decodeGeneratedWorkflow, decodeRequirementsBaseline, serializeWorkflowEdge, type RequirementsBaseline } from './workflowGeneration';
 
 export type SavedRevision = { workflow_id: string; workflow_revision_id: string; graph_digest: string };
 export type RunIntent = { revision: SavedRevision; inputs: Record<string, unknown>; key: string };
@@ -86,7 +86,11 @@ export async function openSavedRevision(workflowId: string, signal: AbortSignal)
     ...(bound && { requirements_baseline: bound }),
   });
   if (snapshot.metadata.id !== workflowId) throw new Error('The saved graph belongs to a different workflow.');
-  return { snapshot, revision: { workflow_id: workflowId, workflow_revision_id: revision.id, graph_digest: revision.graph_digest } };
+  return {
+    snapshot,
+    revision: { workflow_id: workflowId, workflow_revision_id: revision.id, graph_digest: revision.graph_digest },
+    projectedBaseline: projected,
+  };
 }
 
 export function parseExecutionInputs(raw: string): Record<string, unknown> {
@@ -111,6 +115,64 @@ export function canvasSignature(name: string, nodes: Node[], edges: Edge[]) {
     })),
     edges: edges.map(serializeWorkflowEdge),
   });
+}
+
+function editorGraph(name: string, nodes: Node[], edges: Edge[]) {
+  return {
+    name,
+    nodes: nodes.map(({ id, position, data }) => ({
+      id, position, type: data.componentType, name: data.label, description: data.description ?? '',
+      config: data.config, inputHandles: data.inputHandles ?? [], outputHandles: data.outputHandles ?? [],
+    })),
+    edges: edges.map(edge => {
+      const { sourceHandle, targetHandle, condition, ...connection } = serializeWorkflowEdge(edge);
+      return { ...connection, sourceHandle: sourceHandle ?? null, targetHandle: targetHandle ?? null, condition: condition ?? null };
+    }),
+  };
+}
+
+export async function saveBoundRevision(
+  revision: SavedRevision,
+  baseline: RequirementsBaseline,
+  name: string,
+  nodes: Node[],
+  edges: Edge[],
+  signal: AbortSignal,
+) {
+  const expectedBaseline = decodeRequirementsBaseline(baseline);
+  const graph = editorGraph(name, nodes, edges);
+  const matchesBaseline = (value: RequirementsBaseline | undefined) =>
+    value?.baseline_id === expectedBaseline.baseline_id && value?.baseline_digest === expectedBaseline.baseline_digest;
+  const current = await openSavedRevision(revision.workflow_id, signal);
+  if (!matchesBaseline(current.projectedBaseline)) {
+    throw new Error('Authoritative baseline persistence is unavailable for this workflow.');
+  }
+  if (current.revision.workflow_revision_id !== revision.workflow_revision_id ||
+      current.revision.graph_digest !== revision.graph_digest) {
+    throw new Error('The saved revision changed. Reopen it before saving.');
+  }
+  signal.throwIfAborted();
+  const updated = await request('/workflows/' + encodeURIComponent(revision.workflow_id), {
+    method: 'PUT',
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...graph, expected_active_revision_id: revision.workflow_revision_id }),
+  });
+  if (updated?.id !== revision.workflow_id || typeof updated.active_revision_id !== 'string' ||
+      !updated.active_revision_id.trim() || updated.active_revision_id === revision.workflow_revision_id) {
+    throw new Error('The server did not confirm a new saved revision. Reopen the workflow to check its state.');
+  }
+  signal.throwIfAborted();
+  const stored = await openSavedRevision(revision.workflow_id, signal);
+  const snapshot = stored.snapshot;
+  if (stored.revision.workflow_revision_id !== updated.active_revision_id ||
+      !matchesBaseline(stored.projectedBaseline) ||
+      stableJson(snapshot.metadata) !== stableJson(current.snapshot.metadata) ||
+      stableJson(editorGraph(snapshot.name, snapshot.nodes, snapshot.edges)) !== stableJson(graph)) {
+    throw new Error('The saved revision could not be verified. Reopen the workflow to check its state.');
+  }
+  signal.throwIfAborted();
+  return stored.revision;
 }
 
 export async function executeSavedRevision(intent: RunIntent, signal: AbortSignal) {
