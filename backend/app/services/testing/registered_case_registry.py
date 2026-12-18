@@ -5,7 +5,7 @@ registered immutable baseline is the sole source of inputs and assertions.
 """
 from dataclasses import dataclass
 
-from app.services.member4_execution_adapter import HostPrincipal, _input_digest
+from app.services.member4_execution_adapter import HostPrincipal, Member4AuthorizedExecutionAdapter, _input_digest
 from app.services.repair.receipt_verification import VerificationEvidenceSource
 from app.services.repair.recovery_contracts import RecoveryScope
 from app.services.testing.definition_digest import compute_test_definition_digest
@@ -34,6 +34,8 @@ class RegisteredTestCaseLookup:
         self, principal: HostPrincipal, scope: RecoveryScope, *, baseline_id: str,
         baseline_digest: str, case_id: str, definition_digest: str, input_digest: str,
     ) -> RegisteredTestCaseContext | None:
+        if not Member4AuthorizedExecutionAdapter._valid_digest(input_digest):
+            return None
         context = self.resolve_registered_case(
             principal, scope, baseline_id=baseline_id, baseline_digest=baseline_digest,
             case_id=case_id, definition_digest=definition_digest,
@@ -51,10 +53,16 @@ class RegisteredTestCaseLookup:
         M4 recomputes ``input_digest`` from the returned defensive input copy
         before execution; no caller-provided input metadata is trusted here.
         """
+        if (not Member4AuthorizedExecutionAdapter._valid_digest(baseline_digest)
+                or not Member4AuthorizedExecutionAdapter._valid_digest(definition_digest)):
+            return None
         registered = self._source.get_baseline(principal, scope)
         if registered is None or registered.subject_id != principal.principal_id:
             return None
-        if registered.requirements_reference != (baseline_id, baseline_digest):
+        reference = registered.requirements_reference
+        if (not isinstance(reference, tuple) or len(reference) != 2
+                or not Member4AuthorizedExecutionAdapter._valid_digest(reference[1])
+                or reference != (baseline_id, baseline_digest)):
             return None
         for definition in registered.definitions:
             case = definition.case
@@ -62,7 +70,8 @@ class RegisteredTestCaseLookup:
                 continue
             actual_definition = compute_test_definition_digest(case)
             actual_input = _input_digest(case.sample_input)
-            if definition.digest != actual_definition or definition_digest != actual_definition:
+            if (not Member4AuthorizedExecutionAdapter._valid_digest(definition.digest)
+                    or definition.digest != actual_definition or definition_digest != actual_definition):
                 return None
             return RegisteredTestCaseContext(
                 case_id=case_id, workflow_id=scope.workflow_id,
