@@ -1,5 +1,5 @@
 import { apiSessionCache, fetchWithApiSession, hasHostApiSession } from '../utils/apiSession';
-import { canvasSignature, executeSavedRevision, openSavedRevision, saveBoundRevision, parseExecutionInputs, stableJson, ProtectedWorkflowError, type RunIntent, type SavedRevision } from '../utils/authorizedExecution';
+import { canvasSignature, executeSavedRevision, openSavedRevision, createBoundWorkflow, saveBoundRevision, parseExecutionInputs, stableJson, ProtectedWorkflowError, type RunIntent, type SavedRevision } from '../utils/authorizedExecution';
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import {
   Node,
@@ -1091,10 +1091,6 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
     if (savedWrite.current) return;
     const saved = savedGraph.current;
-    if (!saved) {
-      showToast('Authoritative Save Unavailable', 'Open a baseline-bound saved revision before updating it. Your edits are still in the editor.', 'warning');
-      return;
-    }
     const request = new AbortController();
     savedWrite.current = request;
     const signature = canvas.current;
@@ -1102,7 +1098,9 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const isCurrent = () => savedWrite.current === request && !request.signal.aborted &&
       workflowView.current === view && savedGraph.current === saved;
     try {
-      const revision = await saveBoundRevision(saved.revision, baseline, activeAgentName, nodes, edges, request.signal);
+      const revision = saved
+        ? await saveBoundRevision(saved.revision, baseline, activeAgentName, nodes, edges, request.signal)
+        : await createBoundWorkflow(workflowMetadata.current, baseline, activeAgentName, nodes, edges, request.signal);
       if (!isCurrent()) return;
       const editedDuringSave = canvas.current !== signature;
       changeExecutionView(revision);
