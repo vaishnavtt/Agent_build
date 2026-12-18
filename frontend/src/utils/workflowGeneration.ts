@@ -41,7 +41,7 @@ function strings(value: unknown): string[] {
   return value;
 }
 
-function baseline(value: unknown): RequirementsBaseline {
+export function decodeRequirementsBaseline(value: unknown): RequirementsBaseline {
   const { baseline_id, baseline_digest, ...extra } = object(value);
   if (Object.keys(extra).length || typeof baseline_id !== 'string' ||
       !/^bl-[0-9a-f]{16}$/.test(baseline_id) || typeof baseline_digest !== 'string' ||
@@ -60,7 +60,7 @@ export function decodeGeneratedWorkflow(value: unknown) {
   if ('version' in workflow) metadata.version = id(workflow.version);
   if ('tags' in workflow) metadata.tags = strings(workflow.tags);
   if ('configuration' in workflow) metadata.configuration = object(workflow.configuration);
-  if ('requirements_baseline' in workflow) metadata.requirements_baseline = baseline(workflow.requirements_baseline);
+  if ('requirements_baseline' in workflow) metadata.requirements_baseline = decodeRequirementsBaseline(workflow.requirements_baseline);
   if (!Array.isArray(workflow.nodes) || !workflow.nodes.length || !Array.isArray(workflow.edges)) {
     throw new Error('The server returned an incomplete workflow graph.');
   }
