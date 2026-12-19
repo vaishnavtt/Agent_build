@@ -200,11 +200,35 @@ def test_real_registry_resolution_success(seeded):
     assert context.definition_revision_id == definition.reference.definition_revision_id
 
 
-def test_real_registry_base_context_without_revision_fails_closed(seeded):
+def test_real_registry_base_context_carries_authoritative_revision(seeded):
     owner, scope, definition, lookup = seeded
-    with pytest.raises(ReceiptIntegrityError, match="incomplete|revision"):
+    context = _resolve(
+        lookup.inner,
+        owner,
+        scope,
+        definition_digest=definition.digest,
+    )
+    assert context.definition_revision_id == definition.reference.definition_revision_id
+
+    malformed = ImmutableTestDefinition(
+        BaselineTest.model_construct(test_id="case-1"),
+        definition.digest,
+        definition.case,
+    )
+    malformed_lookup = RegisteredTestCaseLookup(
+        HostBaselineSource(
+            RegisteredVerificationBaseline(
+                owner.principal_id,
+                scope_baseline(scope, malformed),
+                (BASELINE_ID, BASELINE_DIGEST),
+                (malformed,),
+            ),
+            scope,
+        )
+    )
+    with pytest.raises(PermissionError):
         _resolve(
-            lookup.inner,
+            malformed_lookup,
             owner,
             scope,
             definition_digest=definition.digest,

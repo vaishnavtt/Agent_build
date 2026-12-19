@@ -1208,7 +1208,7 @@ def real_registry_lookup(principal_id: str = "owner", scope: RecoveryScope = SCO
     )
 
 
-def test_contract_base_m5_context_without_revision_fails_closed():
+def test_contract_base_m5_context_carries_authoritative_revision():
     baseline = VerificationBaseline(
         **SCOPE.model_dump(),
         failed_tests=(),
@@ -1218,16 +1218,16 @@ def test_contract_base_m5_context_without_revision_fails_closed():
         "owner", baseline, (BASELINE_ID, BASELINE_DIGEST), (DEFINITION,)
     )
     raw_lookup = RegisteredTestCaseLookup(HostBaselineSource(registered, SCOPE))
-    with pytest.raises(ReceiptIntegrityError, match="incomplete|revision"):
-        resolve_registered_case_for_execution(
-            lookup=raw_lookup,
-            principal=OWNER,
-            scope=SCOPE,
-            baseline_id=BASELINE_ID,
-            baseline_digest=BASELINE_DIGEST,
-            case_id=CASE_ID,
-            definition_digest=DEFINITION_DIGEST,
-        )
+    context = resolve_registered_case_for_execution(
+        lookup=raw_lookup,
+        principal=OWNER,
+        scope=SCOPE,
+        baseline_id=BASELINE_ID,
+        baseline_digest=BASELINE_DIGEST,
+        case_id=CASE_ID,
+        definition_digest=DEFINITION_DIGEST,
+    )
+    assert context.definition_revision_id == DEFINITION.reference.definition_revision_id
 
 
 def test_contract_real_registry_resolution_matches_m4_binding():
