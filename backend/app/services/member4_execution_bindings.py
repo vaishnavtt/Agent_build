@@ -39,6 +39,7 @@ from app.services.member4_execution_adapter import (
     ReceiptIntegrityError,
     RegisteredCaseBinding,
     RegisteredCasePersistenceProvider,
+    RegisteredClaimProvenance,
     WorkflowRevisionUnavailable,
     _input_digest,
     registered_case_claim_key,
@@ -224,7 +225,9 @@ class M1AuthorizedRevisionReader:
 
         try:
             workflow = self._service.authorize_workflow(
-                workflow_id, principal, include_inactive=True
+                workflow_id=workflow_id,
+                principal=principal,
+                include_inactive=True,
             )
         except HTTPException as exc:
             if exc.status_code == 404:
@@ -232,7 +235,10 @@ class M1AuthorizedRevisionReader:
             if exc.status_code == 403:
                 raise PermissionError("Workflow access denied.") from exc
             raise
-        revision = self._service.get_revision(workflow.id, revision_id)
+        revision = self._service.get_revision(
+            workflow_id=workflow.id,
+            revision_id=revision_id,
+        )
         if revision is None or (
             getattr(revision, "is_candidate", False) and not self._allow_candidate
         ):
@@ -285,18 +291,18 @@ class M1PersistedReceipt:
 
 
 class M1ExecutionReceiptStore:
-    """Adapt M1's claim/update/receipt services to the ordinary M4 protocol.
+    """Adapt M1's authoritative services to the ordinary and registered M4 protocols.
 
-    ``claim`` needs the actual inputs, not just their digest, because M1's
-    atomic claim persists ``input_payload`` and computes/stores its own
-    digest. The store is therefore constructed per-request with the inputs
-    already validated by the adapter; ``claim`` verifies they hash to the
-    adapter-supplied digest before delegating.
+    ``claim`` and ``claim_registered_case`` both delegate to the same M1
+    execution ledger and persist the actual inputs, because M1's atomic claim
+    computes and stores its own input digest. The store is constructed
+    per-request with inputs already validated by the adapter; both claim
+    methods verify they hash to the adapter-supplied digest before delegating.
 
-    M1's registered-case claim/provenance provider has not been published yet.
-    This adapter intentionally does not implement the registered-case provider
-    surface, so production registered-case execution remains fail-closed until
-    the authoritative M1 provider is wired through a thin adapter.
+    Registered-case methods require M1's durable binding columns (migration
+    010) and protected provenance readback. A provider that cannot supply or
+    preserve those associations fails closed before dispatch; this adapter
+    never synthesizes case, revision, baseline, or provenance fields.
     """
 
     def __init__(self, service: WorkflowService, *, inputs: Mapping[str, Any]) -> None:
@@ -315,7 +321,10 @@ class M1ExecutionReceiptStore:
         # Owner binding: the adapter's owner must be the workflow owner.
         # (The authorized-revision reader already enforced this for the
         # requesting principal; this guards direct store use.)
-        workflow = self._service.get_workflow(workflow_id, include_inactive=True)
+        workflow = self._service.get_workflow(
+            workflow_id=workflow_id,
+            include_inactive=True,
+        )
         if workflow is None:
             raise WorkflowRevisionUnavailable(
                 "The authorized immutable workflow revision is unavailable."
@@ -330,8 +339,8 @@ class M1ExecutionReceiptStore:
 
         try:
             response = self._service.claim_execution(
-                workflow_id,
-                ExecutionClaimRequest(
+                workflow_id=workflow_id,
+                claim_in=ExecutionClaimRequest(
                     idempotency_key=idempotency_key,
                     revision_id=workflow_revision_id,
                     input_payload=copy.deepcopy(self._inputs),
@@ -375,6 +384,231 @@ class M1ExecutionReceiptStore:
             input_digest=input_digest,
         )
 
+    def claim_registered_case(
+        self,
+        *,
+        owner_id: str,
+        workflow_id: str,
+        workflow_revision_id: str,
+        idempotency_key: str,
+        input_digest: str,
+        case_id: str,
+        definition_revision_id: str,
+        definition_digest: str,
+    ) -> ExecutionClaim:
+        """Atomically claim a registered case through M1's single ledger.
+
+        Baseline identity comes only from the authorized immutable workflow
+        revision. The claim response is verified against the durably persisted
+        M1 execution row before returning, so dispatch can happen only after
+        M1 has stored the exact case/revision/digest/baseline association.
+        """
+        for name, value in (
+            ("owner_id", owner_id),
+            ("workflow_id", workflow_id),
+            ("workflow_revision_id", workflow_revision_id),
+            ("idempotency_key", idempotency_key),
+            ("case_id", case_id),
+        ):
+            if not Member4AuthorizedExecutionAdapter._valid_identifier(value):
+                raise ReceiptIntegrityError(f"A valid {name} is required.")
+        if len(idempotency_key) > 100:
+            raise ReceiptIntegrityError("The idempotency key is too long.")
+        definition_revision_id = _require_definition_revision_id(definition_revision_id)
+        definition_digest = _canonical_digest(
+            definition_digest, "A canonical definition digest is required."
+        )
+        input_digest = _canonical_digest(
+            input_digest, "A canonical input digest is required."
+        )
+        if _input_digest(self._inputs) != input_digest:
+            raise ReceiptIntegrityError(
+                "Claim inputs do not match the adapter input digest."
+            )
+
+        claim_execution = getattr(self._service, "claim_execution", None)
+        get_execution = getattr(self._service, "get_execution", None)
+        get_revision = getattr(self._service, "get_revision", None)
+        if (
+            not callable(claim_execution)
+            or not callable(get_execution)
+            or not callable(get_revision)
+        ):
+            raise ReceiptIntegrityError(
+                "The Member 1 service does not provide authoritative registered-case persistence."
+            )
+
+        workflow = self._service.get_workflow(
+            workflow_id=workflow_id,
+            include_inactive=True,
+        )
+        if workflow is None:
+            raise WorkflowRevisionUnavailable(
+                "The authorized immutable workflow revision is unavailable."
+            )
+        if workflow.owner_id != owner_id:
+            raise PermissionError("Workflow access denied.")
+
+        revision = get_revision(
+            workflow_id=workflow_id,
+            revision_id=workflow_revision_id,
+        )
+        if (
+            revision is None
+            or getattr(revision, "id", None) != workflow_revision_id
+            or getattr(revision, "workflow_id", None) != workflow_id
+        ):
+            raise WorkflowRevisionUnavailable(
+                "The authorized immutable workflow revision is unavailable."
+            )
+        baseline_id, baseline_digest = _canonical_baseline_reference(revision)
+        stored_baseline_id = getattr(revision, "baseline_id", None)
+        stored_baseline_digest = getattr(revision, "baseline_digest", None)
+        if (
+            (stored_baseline_id is not None and stored_baseline_id != baseline_id)
+            or (
+                stored_baseline_digest is not None
+                and stored_baseline_digest != baseline_digest
+            )
+        ):
+            raise ReceiptIntegrityError(
+                "The authorized baseline association is inconsistent."
+            )
+
+        try:
+            response = claim_execution(
+                workflow_id=workflow_id,
+                claim_in=ExecutionClaimRequest(
+                    idempotency_key=idempotency_key,
+                    revision_id=workflow_revision_id,
+                    input_payload=copy.deepcopy(self._inputs),
+                    initial_status="running",
+                ),
+                case_id=case_id,
+                definition_digest=definition_digest,
+                claim_id=idempotency_key,
+                baseline_id=baseline_id,
+                baseline_digest=baseline_digest,
+                definition_revision_id=definition_revision_id,
+            )
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                raise WorkflowRevisionUnavailable(
+                    "The authorized immutable workflow revision is unavailable."
+                ) from exc
+            if exc.status_code == 403:
+                raise PermissionError("Workflow access denied.") from exc
+            if exc.status_code in (400, 409, 422):
+                raise ReceiptIntegrityError(
+                    "The authoritative persistence provider rejected the registered-case claim."
+                ) from exc
+            raise
+        except TypeError as exc:
+            raise ReceiptIntegrityError(
+                "The Member 1 service does not support authoritative registered-case claims."
+            ) from exc
+
+        state = _OUTCOME_TO_CLAIM_STATE.get(getattr(response, "outcome", None))
+        execution_id = getattr(response, "execution_id", None) or ""
+        if state is None:
+            raise ReceiptIntegrityError(
+                "The authoritative persistence provider returned an invalid claim result."
+            )
+        if state is ClaimState.CONFLICT:
+            return ExecutionClaim(
+                state=state,
+                execution_id=execution_id,
+                owner_id=owner_id,
+                workflow_id=workflow_id,
+                workflow_revision_id=workflow_revision_id,
+                idempotency_key=idempotency_key,
+                input_digest=input_digest,
+            )
+
+        execution = getattr(response, "execution", None)
+        stored_digest = getattr(execution, "input_digest", None) or getattr(
+            response, "input_digest", None
+        )
+        if stored_digest != input_digest:
+            raise ReceiptIntegrityError(
+                "Stored input digest does not match the canonical request digest."
+            )
+        if not Member4AuthorizedExecutionAdapter._valid_identifier(execution_id):
+            raise ReceiptIntegrityError(
+                "The durable execution claim has no server-issued run ID."
+            )
+
+        record = get_execution(execution_id=execution_id)
+        if record is None:
+            raise ReceiptIntegrityError("The claimed execution row is unavailable.")
+        expected_fields = {
+            "workflow_id": workflow_id,
+            "revision_id": workflow_revision_id,
+            "idempotency_key": idempotency_key,
+            "input_digest": input_digest,
+            "case_id": case_id,
+            "definition_revision_id": definition_revision_id,
+            "definition_digest": definition_digest,
+            "baseline_id": baseline_id,
+            "baseline_digest": baseline_digest,
+            "claim_id": idempotency_key,
+        }
+        for field_name, expected_value in expected_fields.items():
+            if getattr(record, field_name, None) != expected_value:
+                raise ReceiptIntegrityError(
+                    "The durable execution row does not preserve the authorized "
+                    "registered-case association."
+                )
+
+        return ExecutionClaim(
+            state=state,
+            execution_id=execution_id,
+            owner_id=owner_id,
+            workflow_id=workflow_id,
+            workflow_revision_id=workflow_revision_id,
+            idempotency_key=idempotency_key,
+            input_digest=input_digest,
+            case_id=case_id,
+            definition_revision_id=definition_revision_id,
+            definition_digest=definition_digest,
+        )
+
+    def get_registered_case_provenance(
+        self,
+        principal,
+        execution_id: str,
+    ) -> Optional[RegisteredClaimProvenance]:
+        """Read protected provenance from M1 with M4's argument order."""
+        provenance_reader = getattr(
+            self._service, "get_registered_case_provenance", None
+        )
+        if not callable(provenance_reader):
+            raise ReceiptIntegrityError(
+                "The Member 1 service does not provide protected registered-case provenance."
+            )
+        try:
+            provenance = provenance_reader(
+                execution_id=execution_id,
+                principal=principal,
+            )
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                return None
+            if exc.status_code == 403:
+                raise PermissionError("Execution receipt access denied.") from exc
+            raise
+        if provenance is None:
+            return None
+        if not isinstance(provenance, RegisteredClaimProvenance):
+            raise ReceiptIntegrityError(
+                "The Member 1 service returned malformed protected provenance."
+            )
+        if provenance.execution_id != execution_id:
+            raise ReceiptIntegrityError(
+                "Protected provenance belongs to a different execution."
+            )
+        return provenance
+
     def persist_terminal(self, claim: ExecutionClaim, report) -> None:
         """Trusted in-process terminal write via M1's execution service.
 
@@ -417,13 +651,20 @@ class M1ExecutionReceiptStore:
             metrics=dict(metrics) if isinstance(metrics, Mapping) else None,
             token_usage=token_usage,
         )
-        updated = self._service.update_execution(claim.execution_id, update, trusted_runner=True)
+        updated = self._service.update_execution(
+            execution_id=claim.execution_id,
+            execution_in=update,
+            trusted_runner=True,
+        )
         if updated is None:
             raise ReceiptIntegrityError("The claimed execution row is unavailable.")
 
     def get_authorized_receipt(self, principal, execution_id: str) -> Optional[M1PersistedReceipt]:
         try:
-            record = self._service.get_authorized_execution_receipt(execution_id, principal)
+            record = self._service.get_authorized_execution_receipt(
+                execution_id=execution_id,
+                principal=principal,
+            )
         except HTTPException as exc:
             if exc.status_code == 404:
                 return None
