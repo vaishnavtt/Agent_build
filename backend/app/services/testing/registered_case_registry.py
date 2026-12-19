@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from app.services.member4_execution_adapter import HostPrincipal, Member4AuthorizedExecutionAdapter, _input_digest
 from app.services.repair.receipt_verification import VerificationEvidenceSource
-from app.services.repair.recovery_contracts import RecoveryScope
+from app.services.repair.recovery_contracts import BaselineTest, RecoveryScope
 from app.services.testing.definition_digest import compute_test_definition_digest
 
 
@@ -18,6 +18,7 @@ class RegisteredTestCaseContext:
     workflow_revision_id: str
     baseline_id: str
     baseline_digest: str
+    definition_revision_id: str
     definition_digest: str
     input_digest: str
     input_payload: dict
@@ -64,10 +65,20 @@ class RegisteredTestCaseLookup:
                 or not Member4AuthorizedExecutionAdapter._valid_digest(reference[1])
                 or reference != (baseline_id, baseline_digest)):
             return None
-        for definition in registered.definitions:
+        matches = [definition for definition in registered.definitions
+                   if definition.case.test_case_id == case_id]
+        if len(matches) != 1:
+            return None
+        for definition in matches:
             case = definition.case
-            if case.test_case_id != case_id:
-                continue
+            definition_reference = getattr(definition, "reference", None)
+            if not isinstance(definition_reference, BaselineTest):
+                return None
+            revision_id = getattr(definition_reference, "definition_revision_id", None)
+            if (getattr(definition_reference, "test_id", None) != case.test_case_id
+                    or not isinstance(revision_id, str) or not revision_id
+                    or revision_id != revision_id.strip() or len(revision_id) > 128):
+                return None
             actual_definition = compute_test_definition_digest(case)
             actual_input = _input_digest(case.sample_input)
             if (not Member4AuthorizedExecutionAdapter._valid_digest(definition.digest)
@@ -77,7 +88,7 @@ class RegisteredTestCaseLookup:
                 case_id=case_id, workflow_id=scope.workflow_id,
                 workflow_revision_id=scope.workflow_revision_id,
                 baseline_id=baseline_id, baseline_digest=baseline_digest,
-                definition_digest=actual_definition, input_digest=actual_input,
+                definition_revision_id=revision_id, definition_digest=actual_definition, input_digest=actual_input,
                 input_payload=dict(case.sample_input), typed_assertions=tuple(case.typed_assertions),
             )
         return None
