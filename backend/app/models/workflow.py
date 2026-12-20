@@ -13,6 +13,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     UniqueConstraint,
+    CheckConstraint,
 )
 from sqlalchemy.orm import relationship
 from app.database.base import Base
@@ -165,6 +166,7 @@ class WorkflowRevisionModel(Base):
     __tablename__ = "workflow_revisions"
     __table_args__ = (
         UniqueConstraint("workflow_id", "revision_number", name="uq_workflow_revisions_workflow_num"),
+        UniqueConstraint("id", "workflow_id", name="uq_workflow_revisions_id_workflow"),
     )
 
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
@@ -185,6 +187,8 @@ class WorkflowRevisionModel(Base):
     is_candidate = Column(Boolean, default=False, nullable=False)
     source_revision_id = Column(String(36), nullable=True)
     requirements_baseline = Column(JSON, nullable=True)
+    baseline_id = Column(String(64), nullable=True, index=True)
+    baseline_digest = Column(String(64), nullable=True, index=True)
     last_execution_id = Column(String(36), nullable=True)
 
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False, index=True)
@@ -227,6 +231,12 @@ class WorkflowRecoveryModel(Base):
     )
     attempt_number = Column(Integer, nullable=False, default=1)
     status = Column(String(30), default="reserved", nullable=False, index=True)
+    recovery_budget_state = Column(
+        String(30),
+        default="active",
+        server_default="active",
+        nullable=False,
+    )
     idempotency_key = Column(String(100), unique=True, index=True, nullable=True)
     error_context = Column(JSON, nullable=True)
     proposed_patch = Column(JSON, nullable=True)
@@ -251,6 +261,10 @@ class WorkflowExecutionModel(Base):
             "idempotency_key",
             name="uq_workflow_executions_workflow_idempotency",
         ),
+        CheckConstraint(
+            "(case_id IS NULL) = (definition_digest IS NULL)",
+            name="ck_workflow_executions_case_binding_both_or_neither",
+        ),
     )
 
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
@@ -269,6 +283,13 @@ class WorkflowExecutionModel(Base):
     idempotency_key = Column(String(128), nullable=True, index=True)
     input_digest = Column(String(64), nullable=True, index=True)
     is_trusted = Column(Boolean, default=False, nullable=False)
+    # Registered-case persistence (migration 010)
+    case_id = Column(String(128), nullable=True, index=True)
+    definition_digest = Column(String(64), nullable=True, index=True)
+    claim_id = Column(String(128), nullable=True)
+    baseline_id = Column(String(128), nullable=True)
+    baseline_digest = Column(String(64), nullable=True)
+    definition_revision_id = Column(String(128), nullable=True)
     status = Column(String(30), default="pending", nullable=False, index=True)
     input_data = Column(JSON, nullable=True)
     output_data = Column(JSON, nullable=True)
