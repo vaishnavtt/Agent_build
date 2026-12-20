@@ -313,3 +313,92 @@ test('loadAgent restores selected metadata and legacy connections do not inherit
   await React.act(async () => harness.current().undo());
   assert.deepEqual((await saved(harness)).requirements_baseline, pair);
 });
+
+
+test('new baseline-bound editor Save does not create an unbound workflow or fall back locally', async t => {
+  const harness = await mount(t, () => ok());
+  await React.act(() => harness.current().generateFromOfficialPlan({ ...pair, original_text: 'Generate' }));
+  const previousFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = (...args) => {
+    calls.push(args[0]);
+    return previousFetch(...args);
+  };
+  await React.act(() => harness.current().saveEditorWorkflow());
+  assert.deepEqual(calls, []);
+  assert.equal(localStorage.getItem('agentforge_active_workflow'), null);
+  assert.match(harness.current().toasts.at(-1).title, /Authoritative Save Unavailable/);
+});
+
+for (const action of ['edit', 'switch']) {
+  test('in-flight bound Save preserves a newer editor ' + action, async t => {
+    const harness = await mount(t, () => ok());
+    const previousFetch = globalThis.fetch;
+    const initial = id => {
+      const { requirements_baseline, ...flat } = graph;
+      return {
+        ...flat, id, name: id, metadata: { id, requirements_baseline },
+      };
+    };
+    const records = {
+      'workflow-A': { revision: 'revision-A1', snapshot: initial('workflow-A') },
+      'workflow-B': { revision: 'revision-B1', snapshot: initial('workflow-B') },
+    };
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    let started;
+    const writing = new Promise(resolve => { started = resolve; });
+    globalThis.fetch = async (url, init) => {
+      const match = /^\/api\/v1\/workflows\/(workflow-[AB])(?:\/revisions\/([^/]+))?$/.exec(String(url));
+      if (!match) return previousFetch(url, init);
+      const [, id, revision] = match;
+      const record = records[id];
+      if (init.method === 'PUT') {
+        assert.equal(id, 'workflow-A');
+        const update = JSON.parse(init.body);
+        started();
+        await pending;
+        record.revision = 'revision-A2';
+        record.snapshot = { ...record.snapshot, name: update.name, nodes: update.nodes, edges: update.edges };
+      }
+      if (revision) {
+        return Response.json({
+          id: revision, workflow_id: id, graph_digest: (revision.endsWith('2') ? 'b' : 'a').repeat(64),
+          is_active: revision === record.revision, is_candidate: false, requirements_baseline: pair,
+          snapshot: record.snapshot,
+        });
+      }
+      return Response.json({ id, active_revision_id: record.revision, requirements_baseline: pair });
+    };
+    await React.act(() => harness.current().openAuthorizedWorkflow('workflow-A'));
+    await React.act(async () => harness.current().setActiveAgentName('First edit'));
+    let save;
+    try {
+      await React.act(async () => {
+        save = harness.current().saveEditorWorkflow();
+        await writing;
+      });
+      if (action === 'edit') {
+        await React.act(async () => harness.current().setActiveAgentName('Newer edit'));
+      } else {
+        await React.act(() => harness.current().openAuthorizedWorkflow('workflow-B'));
+      }
+    } finally {
+      await React.act(async () => {
+        release();
+        await save;
+      });
+    }
+    if (action === 'edit') {
+      assert.equal(harness.current().activeAgentName, 'Newer edit');
+      assert.equal(harness.current().canRunSavedRevision, false);
+      assert.equal(harness.current().activeRevision.workflow_revision_id, 'revision-A2');
+      assert.match(harness.current().toasts.at(-1).description, /newer edits are still unsaved/);
+    } else {
+      assert.equal(harness.current().activeAgentName, 'workflow-B');
+      assert.equal(harness.current().activeRevision.workflow_revision_id, 'revision-B1');
+      assert.equal(harness.current().canRunSavedRevision, true);
+    }
+    assert.equal(localStorage.getItem('agentforge_active_workflow'), null);
+  });
+}

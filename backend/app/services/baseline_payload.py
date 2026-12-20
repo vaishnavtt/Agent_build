@@ -464,9 +464,18 @@ def _extract_ac_ids(acceptance_criteria: Optional[List[Any]]) -> List[str]:
     ids: List[str] = []
     for item in acceptance_criteria or []:
         if isinstance(item, Mapping):
-            cid = str(item.get("criterion_id") or item.get("id") or "").strip()
+            raw_cid = str(item.get("criterion_id") or "").strip()
+            raw_id = str(item.get("id") or "").strip()
         else:
-            cid = str(getattr(item, "criterion_id", None) or getattr(item, "id", None) or "").strip()
+            raw_cid = str(getattr(item, "criterion_id", None) or "").strip()
+            raw_id = str(getattr(item, "id", None) or "").strip()
+        # Reject conflicting aliases — both must agree when both are present.
+        if raw_cid and raw_id and raw_cid != raw_id:
+            raise BaselineMutationError(
+                f"Acceptance criterion has conflicting acceptance criterion IDs: "
+                f"'id' ('{raw_id}') and 'criterion_id' ('{raw_cid}') must be identical."
+            )
+        cid = raw_cid or raw_id
         if not cid:
             raise BaselineReferenceError("Every acceptance criterion must preserve an explicit criterion_id/id.")
         ids.append(cid)
@@ -831,6 +840,7 @@ def to_member5_structured_requirements_input(plan_or_payload: Any):
             **dict(ts),
             "test_description": str(ts.get("test_description") or ts.get("description") or ts.get("test_id") or ""),
             "pass_fail_condition": str(ts.get("pass_fail_condition") or ts.get("description") or ""),
+            "expected_outcome": ts.get("expected_outcome"),
         }
         for ts in list(data.get("test_scenarios") or [])
     ]
@@ -838,6 +848,9 @@ def to_member5_structured_requirements_input(plan_or_payload: Any):
         {
             **dict(ec),
             "input_condition": str(ec.get("input_condition") or ec.get("description") or ""),
+            "expected_behavior": ec.get("expected_behavior"),
+            "expected_result": ec.get("expected_result"),
+            "severity": ec.get("severity"),
         }
         for ec in list(data.get("edge_cases") or [])
     ]

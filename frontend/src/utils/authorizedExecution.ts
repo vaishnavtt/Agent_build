@@ -1,5 +1,6 @@
+import { fetchWithApiSession } from './apiSession';
 import type { Edge, Node } from '@xyflow/react';
-import { decodeGeneratedWorkflow, serializeWorkflowEdge } from './workflowGeneration';
+import { decodeGeneratedWorkflow, decodeRequirementsBaseline, serializeWorkflowEdge, type RequirementsBaseline } from './workflowGeneration';
 
 export type SavedRevision = { workflow_id: string; workflow_revision_id: string; graph_digest: string };
 export type RunIntent = { revision: SavedRevision; inputs: Record<string, unknown>; key: string };
@@ -22,7 +23,7 @@ export class ProtectedWorkflowError extends Error {
 }
 
 async function request(path: string, init: RequestInit) {
-  const response = await fetch('/api/v1' + path, { ...init, credentials: 'same-origin' });
+  const response = await fetchWithApiSession('/api/v1' + path, { ...init, credentials: 'same-origin' });
   const body = await response.json().catch(() => null);
   if (!response.ok) {
     const status = response.status;
@@ -48,9 +49,48 @@ export async function openSavedRevision(workflowId: string, signal: AbortSignal)
       typeof revision.graph_digest !== 'string' || !/^[a-f0-9]{64}$/.test(revision.graph_digest)) {
     throw new Error('An active ordinary revision with a registered graph digest is required.');
   }
-  const snapshot = decodeGeneratedWorkflow(revision.snapshot);
+  const raw = revision.snapshot;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
+      'requirements_baseline' in raw ||
+      ('metadata' in raw && (!raw.metadata || typeof raw.metadata !== 'object' || Array.isArray(raw.metadata)))) {
+    throw new Error('The server returned an invalid saved graph.');
+  }
+  const metadata = raw.metadata ?? {};
+  if ((raw.id !== undefined && raw.id !== workflowId) ||
+      (metadata.id !== undefined && metadata.id !== workflowId)) {
+    throw new Error('The saved graph belongs to a different workflow.');
+  }
+
+  const bound = revision.requirements_baseline == null
+    ? undefined
+    : decodeRequirementsBaseline(revision.requirements_baseline);
+  const canonical = 'requirements_baseline' in metadata
+    ? decodeRequirementsBaseline(metadata.requirements_baseline)
+    : undefined;
+  const projected = workflow.requirements_baseline == null
+    ? undefined
+    : decodeRequirementsBaseline(workflow.requirements_baseline);
+  const agreesWithBinding = (reference: typeof bound) =>
+    reference?.baseline_id === bound?.baseline_id &&
+    reference?.baseline_digest === bound?.baseline_digest;
+  if (!agreesWithBinding(canonical) || (projected && !agreesWithBinding(projected))) {
+    throw new Error('The saved requirements baseline does not match the revision binding.');
+  }
+
+  const snapshot = decodeGeneratedWorkflow({
+    ...raw,
+    ...Object.fromEntries(
+      ['id', 'name', 'description', 'version', 'tags'].filter(key => key in metadata)
+        .map(key => [key, metadata[key]]),
+    ),
+    ...(bound && { requirements_baseline: bound }),
+  });
   if (snapshot.metadata.id !== workflowId) throw new Error('The saved graph belongs to a different workflow.');
-  return { snapshot, revision: { workflow_id: workflowId, workflow_revision_id: revision.id, graph_digest: revision.graph_digest } };
+  return {
+    snapshot,
+    revision: { workflow_id: workflowId, workflow_revision_id: revision.id, graph_digest: revision.graph_digest },
+    projectedBaseline: projected,
+  };
 }
 
 export function parseExecutionInputs(raw: string): Record<string, unknown> {
@@ -75,6 +115,64 @@ export function canvasSignature(name: string, nodes: Node[], edges: Edge[]) {
     })),
     edges: edges.map(serializeWorkflowEdge),
   });
+}
+
+function editorGraph(name: string, nodes: Node[], edges: Edge[]) {
+  return {
+    name,
+    nodes: nodes.map(({ id, position, data }) => ({
+      id, position, type: data.componentType, name: data.label, description: data.description ?? '',
+      config: data.config, inputHandles: data.inputHandles ?? [], outputHandles: data.outputHandles ?? [],
+    })),
+    edges: edges.map(edge => {
+      const { sourceHandle, targetHandle, condition, ...connection } = serializeWorkflowEdge(edge);
+      return { ...connection, sourceHandle: sourceHandle ?? null, targetHandle: targetHandle ?? null, condition: condition ?? null };
+    }),
+  };
+}
+
+export async function saveBoundRevision(
+  revision: SavedRevision,
+  baseline: RequirementsBaseline,
+  name: string,
+  nodes: Node[],
+  edges: Edge[],
+  signal: AbortSignal,
+) {
+  const expectedBaseline = decodeRequirementsBaseline(baseline);
+  const graph = editorGraph(name, nodes, edges);
+  const matchesBaseline = (value: RequirementsBaseline | undefined) =>
+    value?.baseline_id === expectedBaseline.baseline_id && value?.baseline_digest === expectedBaseline.baseline_digest;
+  const current = await openSavedRevision(revision.workflow_id, signal);
+  if (!matchesBaseline(current.projectedBaseline)) {
+    throw new Error('Authoritative baseline persistence is unavailable for this workflow.');
+  }
+  if (current.revision.workflow_revision_id !== revision.workflow_revision_id ||
+      current.revision.graph_digest !== revision.graph_digest) {
+    throw new Error('The saved revision changed. Reopen it before saving.');
+  }
+  signal.throwIfAborted();
+  const updated = await request('/workflows/' + encodeURIComponent(revision.workflow_id), {
+    method: 'PUT',
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...graph, expected_active_revision_id: revision.workflow_revision_id }),
+  });
+  if (updated?.id !== revision.workflow_id || typeof updated.active_revision_id !== 'string' ||
+      !updated.active_revision_id.trim() || updated.active_revision_id === revision.workflow_revision_id) {
+    throw new Error('The server did not confirm a new saved revision. Reopen the workflow to check its state.');
+  }
+  signal.throwIfAborted();
+  const stored = await openSavedRevision(revision.workflow_id, signal);
+  const snapshot = stored.snapshot;
+  if (stored.revision.workflow_revision_id !== updated.active_revision_id ||
+      !matchesBaseline(stored.projectedBaseline) ||
+      stableJson(snapshot.metadata) !== stableJson(current.snapshot.metadata) ||
+      stableJson(editorGraph(snapshot.name, snapshot.nodes, snapshot.edges)) !== stableJson(graph)) {
+    throw new Error('The saved revision could not be verified. Reopen the workflow to check its state.');
+  }
+  signal.throwIfAborted();
+  return stored.revision;
 }
 
 export async function executeSavedRevision(intent: RunIntent, signal: AbortSignal) {

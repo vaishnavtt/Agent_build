@@ -86,6 +86,19 @@ class StructuredEdgeCaseInput(BaseModel):
     input_condition: str = Field(...)
     sample_input: Optional[Dict[str, Any]] = None
     expected_outcome: Optional[ExpectedOutcome] = None
+    # Fields from EdgeCaseScenario preserved for M5 deterministic verification
+    expected_behavior: Optional[str] = Field(
+        default=None,
+        description="Expected system handling (e.g. graceful error, fallback, human alert)",
+    )
+    expected_result: Optional[str] = Field(
+        default=None,
+        description="Expected outcome or error response from EdgeCaseScenario",
+    )
+    severity: Optional[Literal["Low", "Medium", "High", "Critical"]] = Field(
+        default=None,
+        description="Severity level of the edge case impact",
+    )
 
 
 class StructuredTestScenarioInput(BaseModel):
@@ -102,6 +115,11 @@ class StructuredTestScenarioInput(BaseModel):
     assert_exact_output: Optional[bool] = Field(
         default=None,
         description="When True, expected_output is treated as a mandatory exact-value assertion rather than illustrative.",
+    )
+    # Field from TestScenario preserved for M5 deterministic verification
+    expected_outcome: Optional[ExpectedOutcome] = Field(
+        default=None,
+        description="Typed expected execution outcome from TestScenario",
     )
 
 
