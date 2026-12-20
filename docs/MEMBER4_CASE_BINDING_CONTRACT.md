@@ -4,8 +4,11 @@
 **fail-closed** until Member 1 lands the authoritative persistence extension and it passes
 acceptance. Nothing here replaces or duplicates the Member 1 execution ledger.
 
-**Base:** `integration/assembly-dec10` @ `f570a9c` (merged; supersedes the original
-`6d2ae1d` base, which PR #27 advanced with the M5 `evaluate_registered` entry point).
+**Base:** approved common `332e9c50b59cc2e3216377ff0268f174e50a3423` (tree
+`cf8730c5c651034b96a582200508b28debcd4379`), the merged PR #34 tip of
+`integration/assembly-dec10`. The accepted PR #29 integration merge
+`e6efcbf2998b71eb4491bfccfc311b20017b1355` is an ancestor. This extension is additive and
+keeps the accepted PR #29 contribution independently reviewable.
 
 ---
 
@@ -21,15 +24,23 @@ A registered-case execution is bound to exactly:
 | `workflow_revision_id` | M1 | Immutable revision fetched through the authorized reader only. |
 | `idempotency_key` | M4 derives | `m4case:` + SHA-256 of `workflow_id`, `revision_id`, `execution_run_id`, `case_id`. |
 | `input_digest` | M4 recomputes | Canonical digest of the registry-supplied `input_payload`. |
-| `case_id` | M5 registry | Immutable test-case identity. |
-| `definition_digest` | M5 registry | Digest of the immutable test definition. |
+| `case_id` | M5 registry context | Immutable test-case identity. |
+| `definition_revision_id` | M5 registry context | Authoritative immutable definition revision identity. Distinct from the digest. |
+| `definition_digest` | M5 registry context | Digest of the immutable test definition. |
 
-An ordinary execution has `case_id = definition_digest = NULL`. A registered-case
-execution has both set. **Both-or-neither is enforced at claim, receipt and readback.**
+`definition_revision_id` and `definition_digest` are separate identities: neither may
+substitute for the other. M4 forwards the exact `definition_revision_id` supplied by the
+authoritative M5 context (`RegisteredTestCaseContext.definition_revision_id`, published on
+`origin/integration/member5-definition-revision` @ `63c9cda`) and never synthesizes,
+normalizes or derives it from the case ID or digest.
 
-The idempotency key deliberately excludes `definition_digest` and `input_digest`, so a
-changed definition or input under the same case/run surfaces as a durable claim conflict
-instead of silently creating a second execution.
+An ordinary execution has `case_id = definition_revision_id = definition_digest = NULL`.
+A registered-case execution has all three set. **All-or-neither is enforced at claim,
+receipt and readback.**
+
+The idempotency key deliberately excludes `definition_revision_id`, `definition_digest` and
+`input_digest`, so a changed definition revision, digest or input under the same case/run
+surfaces as a durable claim conflict instead of silently creating a second execution.
 
 ## 2. Provider boundary (Member 1 implementation required)
 
@@ -47,21 +58,24 @@ def claim_registered_case(
     idempotency_key: str,
     input_digest: str,
     case_id: str,
+    definition_revision_id: str,
     definition_digest: str,
 ) -> ExecutionClaim: ...
 ```
 
 Required transaction semantics:
 
-1. Single atomic insert of the execution row with both binding columns set.
+1. Single atomic insert of the execution row with all three binding columns set.
 2. Uniqueness stays `(workflow_id, idempotency_key)`; the binding is written once and never
    updated afterwards (the terminal `update_execution` write must not touch it).
 3. Existing key → compare `owner_id`, `workflow_id`, `workflow_revision_id`, `input_digest`,
-   `case_id`, `definition_digest`:
+   `case_id`, `definition_revision_id`, `definition_digest`:
    - all equal and row terminal → `COMPLETED`
    - all equal and row in progress → `IN_PROGRESS`
-   - any difference → `CONFLICT` (never overwrite, never redispatch)
-4. Binding columns are nullable, `(case_id IS NULL) = (definition_digest IS NULL)`.
+   - any difference (including a different definition revision) → `CONFLICT`
+     (never overwrite, never redispatch)
+4. Binding columns are nullable and all-or-neither: no partial `case_id`,
+   `definition_revision_id`, `definition_digest` binding is valid.
 5. No historical NULL backfill for existing rows.
 
 M4 never writes the binding and never simulates atomicity in application code. If the store
@@ -98,15 +112,19 @@ provenance. Ordinary receipt reading is unchanged.
    hexadecimal characters, no trimming and no normalization. Matching malformed caller and
    provider values are still rejected. This covers baseline, definition and input digests.
 2. Resolve the case through the M5 `RegisteredTestCaseLookup` and validate scope, baseline,
-   case and definition identity (`resolve_registered_case_for_execution`).
+   case, definition revision and definition digest identity
+   (`resolve_registered_case_for_execution`). The M5 context must contain a valid
+   authoritative `definition_revision_id`; missing, empty or malformed values fail closed
+   before any claim or dispatch.
 3. Require a store implementing `claim_registered_case` and an authorized immutable
    revision reader, else raise `ReceiptIntegrityError` (durable binding unavailable).
 4. Authorize and pin the exact original immutable revision: require an independently
    registered M1 `graph_digest` (never a digest derived from the snapshot or its metadata),
    recompute the canonical graph digest and require equality, and require the stored baseline
    column to match the snapshot baseline metadata. A candidate revision is rejected here.
-5. Build `RegisteredCaseBinding(case_id, definition_digest)`; both fields required and
-   canonical. Missing/partial/invalid → `CaseBindingError`.
+5. Build `RegisteredCaseBinding(case_id, definition_revision_id, definition_digest)` with
+   the exact context revision ID; all fields required and valid. Missing/partial/invalid
+   → `CaseBindingError`.
 6. Recompute `_input_digest(input_payload)` independently and compare with the registry
    digest before any claim.
 7. Claim through the provider with the derived idempotency key. The adapter is pinned to the
@@ -130,9 +148,10 @@ dispatch is refused.
 ## 4. Receipt validation and readback
 
 `read_terminal_receipt` (used by M5 assertion evaluation and M6 evidence preparation) now
-enforces that a case binding is complete and well-formed. A receipt with only `case_id` or
-only `definition_digest`, or with malformed values, is never terminal evidence. An ordinary
-execution receipt that carries either binding field is rejected by the M4 adapter.
+enforces that a case binding is complete and well-formed. A receipt must carry all three of
+`case_id`, `definition_revision_id` and `definition_digest` or none of them; a partial or
+malformed binding is never terminal evidence. An ordinary execution receipt that carries any
+binding field is rejected by the M4 adapter.
 
 During assertion evaluation the binding policy is explicit:
 
@@ -144,11 +163,13 @@ During assertion evaluation the binding policy is explicit:
 - Registered recovery in M6 uses `match_if_present`: a historical unbound receipt is still
   accepted, but a receipt bound to another case or definition is rejected.
 
-`read_registered_case_receipt(...)` requires both the exact receipt binding and protected
-claim provenance from the authoritative store. A trusted flag, matching `case_id` and
-`definition_digest` fields, or an idempotency-key prefix are not proof. A store that cannot
-return provenance fails closed. The durable receipt and provenance are re-read after restart,
-so a restart cannot lose or change the binding.
+`read_registered_case_receipt(...)` requires the exact receipt binding (including
+`definition_revision_id`), protected claim provenance from the authoritative store, and a
+matching requested revision. A trusted flag, matching `case_id`/digest fields, or an
+idempotency-key prefix are not proof. A store that cannot return provenance fails closed.
+`VerifiedReceiptEvidence` exposes the verified `definition_revision_id` through a read-only
+property and checks the protected provenance against the receipt binding. The durable receipt
+and provenance are re-read after restart, so a restart cannot lose or change the binding.
 
 ### 4.1 Original-context preflight and downstream evidence mutation
 
@@ -183,10 +204,11 @@ changes.
   `ReliabilityOrchestrator.evaluate_case(...)`. It now reads through
   `Member4AuthorizedExecutionAdapter.read_registered_case_receipt(...)`, so the exact
   binding is enforced by Member 4 regardless of which authorized reader the host passed.
-  `RegisteredCaseReceiptReader(store, case_id=..., definition_digest=...)` remains available
-  as an explicit per-case reader for hosts that prefer to pre-bind the reader; it is no
-  longer the only way to enforce the binding. An ordinary/unbound, partial or differently
-  bound receipt yields no evidence.
+  `RegisteredCaseReceiptReader(store, case_id=..., definition_revision_id=...,
+  definition_digest=...)` remains available as an explicit per-case reader for hosts that
+  prefer to pre-bind the reader; it is no longer the only way to enforce the binding. An
+  ordinary/unbound, partial or differently bound receipt yields no evidence. M5 evaluation
+  compares the definition revision identity as well as the case and digest.
 - **M6:** every M6 path reads through `read_terminal_receipt`, so partial case receipts
   cannot become M6 evidence; registered recovery additionally rejects a present-but-mismatched
   binding while keeping historical unbound receipts compatible. M6's own candidate/case-run
@@ -234,13 +256,15 @@ that should not be present.
 
 | Owner | Item |
 |---|---|
-| Alan (M1) | Migration 010: nullable `case_id`/`definition_digest` + both-or-neither constraint; `claim_registered_case` with the semantics above; `get_registered_case_provenance` on the same authoritative store; binding shipped in authorized receipt reads. Not yet present on any remote ref (highest migration is 009), so production dispatch stays fail-closed. M4 did not guess provider signatures; the additive provenance interface is pending Alan's confirmation. |
-| Amekh (M5/M6) | Compatibility target is PR #28 head `28b8b82bad7b1fce65de44729e81caa484214dbd` (reported checkpoint `b4e541d`; awaiting independent reacceptance; not merged into PR #29). PR #27 provides `evaluate_registered`; M4 routes that entry point through `read_registered_case_receipt` and preserves M6's isolated durable multi-input verification. Unanswered contract questions: exact PR #28 boundary fields for complete original-context preflight, and whether M5 expects M4 readback/evidence to be a fresh snapshot or provider-immutable value. |
+| Alan (M1) | Published branch `origin/feat/member1-registered-case-persistence-010` @ `35b7a1f` (based on `6d2ae1d`, not the approved common `332e9c5`) adds migration `010_registered_case_persistence` with nullable `case_id`, `definition_digest`, `claim_id`, `baseline_id`, `baseline_digest`, `definition_revision_id` and the both-or-neither check. Its actual callable is `WorkflowService.claim_execution(workflow_id, claim_in, *, case_id=..., definition_digest=..., claim_id=..., baseline_id=..., baseline_digest=..., definition_revision_id=...)`, not `claim_registered_case`; provenance is `WorkflowService.get_registered_case_provenance(execution_id, principal)`, not the M4 `RegisteredCaseProvenanceReader` shape. `M1ExecutionReceiptStore` reads `definition_revision_id` only when the row carries it and never fabricates it; it does not implement the M4 registered provider surface, so production registered dispatch stays fail-closed until a thin adapter is agreed. |
+| Amekh (M5/M6) | Base common `332e9c5` `RegisteredTestCaseContext` lacks `definition_revision_id`; published branch `origin/integration/member5-definition-revision` @ `63c9cda` adds the exact `definition_revision_id` context field from the authoritative `BaselineTest` reference and fails closed on missing/malformed/ambiguous case references. M4 consumes that field and rejects the base context until it carries the authoritative revision. Compatibility target for M6 remains PR #28 head `28b8b82bad7b1fce65de44729e81caa484214dbd`; M4 routes the registered entry point through `read_registered_case_receipt` and preserves M6's isolated durable multi-input verification. |
 
 ## 9. Test evidence
 
-`backend/tests/test_member4_registered_case_execution.py` — 130 contract tests covering valid
-claim, strict canonical digest rejection (uppercase, wrong length, whitespace, non-hex and
+`backend/tests/test_member4_registered_case_execution.py` — contract tests covering valid
+claim, exact definition revision propagation from context to binding, claim, receipt,
+provenance and verified evidence, missing/malformed revision rejection before dispatch,
+conflicting revision replay rejection, exact same-revision replay, strict canonical digest rejection (uppercase, wrong length, whitespace, non-hex and
 matching malformed caller/provider values) with zero claims, zero dispatches and zero
 terminal persistence, missing/partial binding, ordinary-with-binding rejection (claim and
 receipt), exact replay without redispatch, conflicting case/definition/input/workflow/revision,
@@ -260,7 +284,9 @@ evaluation and exact persistence acknowledgment for a valid receipt, a structura
 and execution-scope refusal with zero side effects, complete original-context mismatch
 refusal with zero evaluations/persistence, isolated receipt readback, downstream receipt,
 evidence and scope mutation rejection before persistence, ordinary evaluation compatibility,
-and real M5 registry alignment (registry real, evidence source double). Durable candidate tests
+real M5 registry alignment (registry real, evidence source double, with a revision-aware
+context wrapper mirroring the published M5 branch and a test that the base context without
+the field fails closed), and ordinary execution without registered-case identity. Durable candidate tests
 reject stale graph digest, wrong/missing/candidate source revision, baseline mismatch,
 verified candidate, tampered snapshot and workflow mismatch before claim/dispatch/persistence.
 All provider doubles are fixtures; they do **not** constitute production acceptance.

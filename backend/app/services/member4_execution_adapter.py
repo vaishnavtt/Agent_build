@@ -78,8 +78,9 @@ class ClaimState(str, Enum):
 class ExecutionClaim:
     """Result of the durable, atomic idempotency operation.
 
-    ``case_id``/``definition_digest`` are set only by an atomic registered-case
-    claim (Member 1 persistence). Ordinary claims must leave both unset.
+    ``case_id``/``definition_revision_id``/``definition_digest`` are set only
+    by an atomic registered-case claim (Member 1 persistence). Ordinary claims
+    must leave all three unset.
     """
 
     state: ClaimState
@@ -90,19 +91,30 @@ class ExecutionClaim:
     idempotency_key: str
     input_digest: str
     case_id: str | None = None
+    definition_revision_id: str | None = None
     definition_digest: str | None = None
 
 
 @dataclass(frozen=True)
 class RegisteredCaseBinding:
-    """The immutable case identity a registered-case execution is bound to."""
+    """The immutable registered-case identity an execution is bound to.
+
+    ``definition_revision_id`` names the authoritative immutable definition
+    revision. It is distinct from ``definition_digest``, which identifies the
+    canonical definition content. Neither field may substitute for the other.
+    """
 
     case_id: str
+    definition_revision_id: str
     definition_digest: str
 
     def __post_init__(self) -> None:
         if not _is_valid_identifier(self.case_id):
             raise CaseBindingError("A valid registered case ID is required.")
+        if not _is_valid_definition_revision_id(self.definition_revision_id):
+            raise CaseBindingError(
+                "A valid registered definition revision ID is required."
+            )
         if not _is_valid_digest(self.definition_digest):
             raise CaseBindingError("A valid registered definition digest is required.")
 
@@ -128,6 +140,15 @@ def _is_valid_identifier(value: Any) -> bool:
         and len(value) <= 128
         and value == value.strip()
     )
+
+
+def _is_valid_definition_revision_id(value: Any) -> bool:
+    """Validate an authoritative definition revision identity.
+
+    Uses the existing identifier contract. No value is inferred, derived or
+    normalized: whitespace-padded, empty or overlong values are rejected.
+    """
+    return _is_valid_identifier(value)
 
 
 def _is_valid_digest(value: Any) -> bool:
@@ -175,6 +196,9 @@ class PersistedExecutionReceipt(Protocol):
     failed_node_id: str | None
     node_logs: Any
     metrics: Any
+    case_id: str | None
+    definition_revision_id: str | None
+    definition_digest: str | None
 
 
 class AuthorizedReceiptReader(Protocol):
@@ -216,10 +240,11 @@ class RegisteredCaseClaimProvider(Protocol):
 
     The *same* execution ledger/store must implement this: a second ledger or
     receipt store is not permitted. ``claim_registered_case`` must be atomic
-    across workers, write ``case_id``/``definition_digest`` once at insert
-    time, and classify an existing ``(workflow_id, idempotency_key)`` row as
-    IN_PROGRESS/COMPLETED only when case, definition, input, workflow and
-    revision identity all match — otherwise CONFLICT. Terminal persistence and
+    across workers, write ``case_id``/``definition_revision_id``/
+    ``definition_digest`` once at insert time, and classify an existing
+    ``(workflow_id, idempotency_key)`` row as IN_PROGRESS/COMPLETED only when
+    case, definition revision, definition digest, input, workflow and revision
+    identity all match — otherwise CONFLICT. Terminal persistence and
     authorized readback reuse ``ExecutionReceiptStore``/``AuthorizedReceiptReader``.
     """
 
@@ -232,6 +257,7 @@ class RegisteredCaseClaimProvider(Protocol):
         idempotency_key: str,
         input_digest: str,
         case_id: str,
+        definition_revision_id: str,
         definition_digest: str,
     ) -> ExecutionClaim: ...
 
@@ -242,9 +268,10 @@ class RegisteredClaimProvenance:
 
     Only the authoritative execution provider (the same ledger that performed
     the atomic registered-case claim) may supply this. A receipt's own
-    ``case_id``/``definition_digest`` fields are *not* provenance: an ordinary
-    execution row could be written with those labels. The claim identity ties
-    the receipt to the protected claim that created it.
+    ``case_id``/``definition_revision_id``/``definition_digest`` fields are
+    *not* provenance: an ordinary execution row could be written with those
+    labels. The claim identity ties the receipt to the protected claim that
+    created it.
     """
 
     claim_id: str
@@ -286,9 +313,10 @@ class RegisteredCasePersistenceProvider(
     actual implementation later without changing M4 receipt validation.
 
     The provider must use the same execution ledger and receipt store as
-    ordinary execution, atomically bind ``case_id`` and ``definition_digest``
-    at claim time, preserve that binding durably, and enforce principal and
-    workflow scope on authorized readback and protected provenance reads.
+    ordinary execution, atomically bind ``case_id``, ``definition_revision_id``
+    and ``definition_digest`` at claim time, preserve that binding durably, and
+    enforce principal and workflow scope on authorized readback and protected
+    provenance reads.
     """
 
     def claim_registered_case(
@@ -300,6 +328,7 @@ class RegisteredCasePersistenceProvider(
         idempotency_key: str,
         input_digest: str,
         case_id: str,
+        definition_revision_id: str,
         definition_digest: str,
     ) -> ExecutionClaim: ...
 
@@ -310,6 +339,7 @@ class AuthorizedExecution:
     status: str
     receipt: PersistedExecutionReceipt | None
     case_id: str | None = None
+    definition_revision_id: str | None = None
     definition_digest: str | None = None
 
 
@@ -327,11 +357,16 @@ class RegisteredCaseReceiptReader:
         receipts: AuthorizedReceiptReader,
         *,
         case_id: str,
+        definition_revision_id: str,
         definition_digest: str,
     ) -> None:
         if not callable(getattr(receipts, "get_authorized_receipt", None)):
             raise TypeError("An authorized receipt reader is required.")
-        self._binding = RegisteredCaseBinding(case_id=case_id, definition_digest=definition_digest)
+        self._binding = RegisteredCaseBinding(
+            case_id=case_id,
+            definition_revision_id=definition_revision_id,
+            definition_digest=definition_digest,
+        )
         self._receipts = receipts
 
     @property
@@ -342,7 +377,11 @@ class RegisteredCaseReceiptReader:
         receipt = self._receipts.get_authorized_receipt(principal, execution_id)
         if receipt is None:
             return None
-        if _receipt_case_binding(receipt) != (self._binding.case_id, self._binding.definition_digest):
+        if _receipt_case_binding(receipt) != (
+            self._binding.case_id,
+            self._binding.definition_revision_id,
+            self._binding.definition_digest,
+        ):
             raise CaseBindingError(
                 "The authorized receipt is not bound to the requested registered case."
             )
@@ -366,13 +405,23 @@ class RegisteredCaseReceiptReader:
         definition_revision_id: str | None = None,
     ) -> "VerifiedReceiptEvidence":
         """Return one immutable verified receipt snapshot for this reader's binding."""
+        if definition_revision_id is not None:
+            if not _is_valid_definition_revision_id(definition_revision_id):
+                raise CaseBindingError(
+                    "A valid registered definition revision ID is required."
+                )
+            if definition_revision_id != self._binding.definition_revision_id:
+                raise CaseBindingError(
+                    "Protected definition revision does not match the reader's "
+                    "registered definition."
+                )
         return Member4AuthorizedExecutionAdapter.read_registered_case_evidence(
             self,
             principal=principal,
             execution_id=execution_id,
             case_id=self._binding.case_id,
+            definition_revision_id=self._binding.definition_revision_id,
             definition_digest=self._binding.definition_digest,
-            definition_revision_id=definition_revision_id,
         )
 
 
@@ -439,25 +488,33 @@ def _evidence_value(value: Any) -> Any:
     return value
 
 
-def _receipt_case_binding(receipt: Any) -> tuple[str | None, str | None]:
-    """Return the receipt's registered-case binding, enforcing both-or-neither.
+def _receipt_case_binding(
+    receipt: Any,
+) -> tuple[str | None, str | None, str | None]:
+    """Return the receipt's registered-case binding, enforcing all-or-neither.
 
     A receipt that is unbound is valid for ordinary execution. A receipt with
-    only one field, or with malformed values, can never be terminal evidence.
+    only some fields, or with malformed values, can never be terminal evidence.
     """
     case_id = getattr(receipt, "case_id", None)
+    definition_revision_id = getattr(receipt, "definition_revision_id", None)
     definition_digest = getattr(receipt, "definition_digest", None)
-    if (case_id is None) != (definition_digest is None):
+    values = (case_id, definition_revision_id, definition_digest)
+    if any(value is None for value in values) and not all(
+        value is None for value in values
+    ):
         raise CaseBindingError(
             "The authorized receipt has an incomplete registered-case binding."
         )
     if case_id is not None and (
-        not _is_valid_identifier(case_id) or not _is_valid_digest(definition_digest)
+        not _is_valid_identifier(case_id)
+        or not _is_valid_definition_revision_id(definition_revision_id)
+        or not _is_valid_digest(definition_digest)
     ):
         raise CaseBindingError(
             "The authorized receipt has an invalid registered-case binding."
         )
-    return case_id, definition_digest
+    return values
 
 
 _RECEIPT_EVIDENCE_FIELDS = (
@@ -530,6 +587,7 @@ def _verified_receipt_evidence_payload(
         if binding is None
         else {
             "case_id": binding.case_id,
+            "definition_revision_id": binding.definition_revision_id,
             "definition_digest": binding.definition_digest,
         },
         "provenance": provenance_payload,
@@ -629,9 +687,13 @@ class VerifiedReceiptEvidence:
             )
         receipt_binding = _receipt_case_binding(receipt)
         actual_binding = (
-            (None, None)
+            (None, None, None)
             if self.binding is None
-            else (self.binding.case_id, self.binding.definition_digest)
+            else (
+                self.binding.case_id,
+                self.binding.definition_revision_id,
+                self.binding.definition_digest,
+            )
         )
         if actual_binding != receipt_binding:
             raise CaseBindingError(
@@ -652,8 +714,13 @@ class VerifiedReceiptEvidence:
                 or getattr(provenance, "idempotency_key", None)
                 != receipt.idempotency_key
                 or getattr(provenance, "case_id", None) != self.binding.case_id
+                or getattr(provenance, "definition_revision_id", None)
+                != self.binding.definition_revision_id
                 or getattr(provenance, "definition_digest", None)
                 != self.binding.definition_digest
+                or not _is_valid_definition_revision_id(
+                    getattr(provenance, "definition_revision_id", None)
+                )
             ):
                 raise CaseBindingError(
                     "Protected claim provenance does not match the verified receipt."
@@ -673,6 +740,15 @@ class VerifiedReceiptEvidence:
     @property
     def case_id(self) -> str | None:
         return None if self.binding is None else self.binding.case_id
+
+    @property
+    def definition_revision_id(self) -> str | None:
+        """The verified registered definition revision, never a caller value."""
+        return (
+            None
+            if self.binding is None
+            else self.binding.definition_revision_id
+        )
 
     @property
     def definition_digest(self) -> str | None:
@@ -707,9 +783,13 @@ class VerifiedReceiptEvidence:
             ):
                 return False
             actual_binding = (
-                (None, None)
+                (None, None, None)
                 if self.binding is None
-                else (self.binding.case_id, self.binding.definition_digest)
+                else (
+                    self.binding.case_id,
+                    self.binding.definition_revision_id,
+                    self.binding.definition_digest,
+                )
             )
             if actual_binding != _receipt_case_binding(receipt):
                 return False
@@ -959,6 +1039,7 @@ class Member4AuthorizedExecutionAdapter:
             idempotency_key=idempotency_key,
             input_digest=input_digest,
             case_id=registered_case.case_id,
+            definition_revision_id=registered_case.definition_revision_id,
             definition_digest=registered_case.definition_digest,
         )
 
@@ -969,12 +1050,15 @@ class Member4AuthorizedExecutionAdapter:
         receipt: PersistedExecutionReceipt | None,
         registered_case: RegisteredCaseBinding | None,
     ) -> AuthorizedExecution:
+        if registered_case is None:
+            return AuthorizedExecution(claim.execution_id, status, receipt)
         return AuthorizedExecution(
             claim.execution_id,
             status,
             receipt,
-            registered_case.case_id if registered_case is not None else None,
-            registered_case.definition_digest if registered_case is not None else None,
+            case_id=registered_case.case_id,
+            definition_revision_id=registered_case.definition_revision_id,
+            definition_digest=registered_case.definition_digest,
         )
 
     def _read_receipt(
@@ -1000,19 +1084,20 @@ class Member4AuthorizedExecutionAdapter:
             # lost or altered its binding cannot complete a case execution.
             if _receipt_case_binding(receipt) != (
                 registered_case.case_id,
+                registered_case.definition_revision_id,
                 registered_case.definition_digest,
             ):
                 raise CaseBindingError(
                     "The persisted receipt is not bound to the authorized registered case."
                 )
-        elif _receipt_case_binding(receipt) != (None, None):
-            # Ordinary execution must leave both binding fields absent.
+        elif _receipt_case_binding(receipt) != (None, None, None):
+            # Ordinary execution must leave all binding fields absent.
             raise CaseBindingError(
                 "An ordinary execution receipt cannot carry registered-case binding."
             )
         if registered_case is not None:
             self._require_protected_provenance(
-                self._receipts, principal, receipt, registered_case, None
+                self._receipts, principal, receipt, registered_case
             )
         if expected_report is not None:
             expected_evidence = {
@@ -1107,7 +1192,9 @@ class Member4AuthorizedExecutionAdapter:
         receipt = cls.read_terminal_receipt(
             reader, principal=principal, execution_id=execution_id
         )
-        case_id, definition_digest = _receipt_case_binding(receipt)
+        case_id, definition_revision_id, definition_digest = _receipt_case_binding(
+            receipt
+        )
         if case_id is None:
             return _build_verified_receipt_evidence(
                 principal_id=principal.principal_id,
@@ -1116,10 +1203,12 @@ class Member4AuthorizedExecutionAdapter:
                 provenance=None,
             )
         binding = RegisteredCaseBinding(
-            case_id=case_id, definition_digest=definition_digest
+            case_id=case_id,
+            definition_revision_id=definition_revision_id,
+            definition_digest=definition_digest,
         )
         provenance = cls._require_protected_provenance(
-            reader, principal, receipt, binding, None
+            reader, principal, receipt, binding
         )
         return _build_verified_receipt_evidence(
             principal_id=principal.principal_id,
@@ -1136,12 +1225,14 @@ class Member4AuthorizedExecutionAdapter:
         principal: HostPrincipal,
         execution_id: str,
         case_id: str,
+        definition_revision_id: str,
         definition_digest: str,
-        definition_revision_id: str | None = None,
     ) -> VerifiedReceiptEvidence:
         """Read one verified registered-case receipt evidence snapshot."""
         expected = RegisteredCaseBinding(
-            case_id=case_id, definition_digest=definition_digest
+            case_id=case_id,
+            definition_revision_id=definition_revision_id,
+            definition_digest=definition_digest,
         )
         evidence = cls.read_terminal_evidence(
             reader, principal=principal, execution_id=execution_id
@@ -1155,10 +1246,7 @@ class Member4AuthorizedExecutionAdapter:
             raise CaseBindingError(
                 "Protected registered-case claim provenance is unavailable."
             )
-        if (
-            definition_revision_id is not None
-            and provenance.definition_revision_id != definition_revision_id
-        ):
+        if provenance.definition_revision_id != definition_revision_id:
             raise CaseBindingError(
                 "Protected definition revision does not match the requested definition."
             )
@@ -1172,8 +1260,8 @@ class Member4AuthorizedExecutionAdapter:
         principal: HostPrincipal,
         execution_id: str,
         case_id: str,
+        definition_revision_id: str,
         definition_digest: str,
-        definition_revision_id: str | None = None,
     ) -> PersistedExecutionReceipt:
         """Authorized readback that requires protected registered-case provenance.
 
@@ -1189,8 +1277,8 @@ class Member4AuthorizedExecutionAdapter:
             principal=principal,
             execution_id=execution_id,
             case_id=case_id,
-            definition_digest=definition_digest,
             definition_revision_id=definition_revision_id,
+            definition_digest=definition_digest,
         )
         return evidence.receipt_snapshot()
 
@@ -1200,7 +1288,6 @@ class Member4AuthorizedExecutionAdapter:
         principal: HostPrincipal,
         receipt: PersistedExecutionReceipt,
         expected: RegisteredCaseBinding,
-        definition_revision_id: str | None,
     ) -> RegisteredClaimProvenance:
         provenance_reader = getattr(reader, "get_registered_case_provenance", None)
         if not callable(provenance_reader):
@@ -1230,6 +1317,7 @@ class Member4AuthorizedExecutionAdapter:
             or field("input_digest") != receipt.input_digest
             or field("idempotency_key") != receipt.idempotency_key
             or field("case_id") != expected.case_id
+            or field("definition_revision_id") != expected.definition_revision_id
             or field("definition_digest") != expected.definition_digest
         ):
             raise CaseBindingError(
@@ -1239,17 +1327,10 @@ class Member4AuthorizedExecutionAdapter:
             raise CaseBindingError("Protected claim identity is invalid.")
         if not _is_valid_identifier(field("baseline_id")):
             raise CaseBindingError("Protected baseline identity is invalid.")
-        if not _is_valid_identifier(field("definition_revision_id")):
+        if not _is_valid_definition_revision_id(field("definition_revision_id")):
             raise CaseBindingError("Protected definition revision is invalid.")
         if not _is_valid_digest(field("baseline_digest")):
             raise CaseBindingError("Protected canonical baseline digest is invalid.")
-        if (
-            definition_revision_id is not None
-            and field("definition_revision_id") != definition_revision_id
-        ):
-            raise CaseBindingError(
-                "Protected definition revision does not match the requested definition."
-            )
         return provenance
 
     @staticmethod
@@ -1282,14 +1363,20 @@ class Member4AuthorizedExecutionAdapter:
         # A case binding must never appear on an ordinary claim, and a
         # registered-case claim must carry exactly the authorized binding.
         claim_case = getattr(claim, "case_id", None)
+        claim_revision = getattr(claim, "definition_revision_id", None)
         claim_definition = getattr(claim, "definition_digest", None)
         if registered_case is None:
-            if claim_case is not None or claim_definition is not None:
+            if (
+                claim_case is not None
+                or claim_revision is not None
+                or claim_definition is not None
+            ):
                 raise CaseBindingError(
                     "An ordinary execution claim cannot carry registered-case binding."
                 )
-        elif (claim_case, claim_definition) != (
+        elif (claim_case, claim_revision, claim_definition) != (
             registered_case.case_id,
+            registered_case.definition_revision_id,
             registered_case.definition_digest,
         ):
             raise CaseBindingError(
@@ -1337,6 +1424,10 @@ class Member4AuthorizedExecutionAdapter:
     @staticmethod
     def _valid_identifier(value: Any) -> bool:
         return _is_valid_identifier(value)
+
+    @staticmethod
+    def _valid_definition_revision_id(value: Any) -> bool:
+        return _is_valid_definition_revision_id(value)
 
     @staticmethod
     def _valid_digest(value: Any) -> bool:

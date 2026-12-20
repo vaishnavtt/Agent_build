@@ -169,6 +169,7 @@ class TerminalReceiptAssertions:
         reader = RegisteredCaseReceiptReader(
             self._receipts,
             case_id=definition.case.test_case_id,
+            definition_revision_id=definition.reference.definition_revision_id,
             definition_digest=definition.digest,
         )
         evidence = reader.read_verified_receipt(
@@ -252,6 +253,7 @@ class TerminalReceiptAssertions:
                 return None
             expected = RegisteredCaseBinding(
                 case_id=definition.case.test_case_id,
+                definition_revision_id=definition.reference.definition_revision_id,
                 definition_digest=definition.digest,
             )
             if evidence.binding != expected:
@@ -289,6 +291,7 @@ class TerminalReceiptAssertions:
                 return None
             expected = RegisteredCaseBinding(
                 case_id=definition.case.test_case_id,
+                definition_revision_id=definition.reference.definition_revision_id,
                 definition_digest=definition.digest,
             )
             if evidence.binding is not None:
@@ -333,12 +336,20 @@ class TerminalReceiptAssertions:
         # requires the exact binding outright.
         binding = (
             getattr(receipt, "case_id", None),
+            getattr(receipt, "definition_revision_id", None),
             getattr(receipt, "definition_digest", None),
         )
-        expected_binding = (case.test_case_id, digest)
+        expected_binding = (
+            case.test_case_id,
+            definition.reference.definition_revision_id,
+            digest,
+        )
         if case_binding == "required" and binding != expected_binding:
             return None
-        if case_binding == "match_if_present" and binding not in ((None, None), expected_binding):
+        if case_binding == "match_if_present" and binding not in (
+            (None, None, None),
+            expected_binding,
+        ):
             return None
         if (case.test_case_id != definition.reference.test_id or digest != definition.digest
                 or not case.deterministic_verifiable or not case.typed_assertions

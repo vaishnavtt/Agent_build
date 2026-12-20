@@ -45,6 +45,7 @@ class ControlledReceipt:
     node_logs: tuple = ()
     is_trusted: bool = True
     case_id: str | None = None
+    definition_revision_id: str | None = None
     definition_digest: str | None = None
 
     @property
@@ -77,7 +78,7 @@ class ControlledReaders:
             baseline_id=baseline_id,
             baseline_digest=baseline_digest,
             case_id=receipt.case_id,
-            definition_revision_id=f"definition-{receipt.case_id}",
+            definition_revision_id=receipt.definition_revision_id,
             definition_digest=receipt.definition_digest,
             input_digest=receipt.input_digest,
             idempotency_key=receipt.idempotency_key,
@@ -134,18 +135,26 @@ def setup():
     digest = _input_digest(failed.case.sample_input)
     receipts = (
         ControlledReceipt("original-run", "original", digest, {"text": "wrong", "format": "plain"},
-                          case_id=failed.case.test_case_id, definition_digest=failed.digest),
+                          case_id=failed.case.test_case_id,
+                          definition_revision_id=failed.reference.definition_revision_id,
+                          definition_digest=failed.digest),
         ControlledReceipt("candidate-run", "candidate", digest, {"text": "echo", "format": "plain"},
-                          case_id=failed.case.test_case_id, definition_digest=failed.digest),
+                          case_id=failed.case.test_case_id,
+                          definition_revision_id=failed.reference.definition_revision_id,
+                          definition_digest=failed.digest),
     )
     readers = ControlledReaders(registered, record, receipts)
     principal = SimpleNamespace(principal_id="owner", is_authenticated=True)
     assertions = TerminalReceiptAssertions(readers, evidence_source="injected_fixture")
     # Two cases require independently associated, case-bound original and rerun receipts.
     original_second = replace(receipts[0], execution_id="original-regression",
-        case_id=regression.case.test_case_id, definition_digest=regression.digest)
+        case_id=regression.case.test_case_id,
+        definition_revision_id=regression.reference.definition_revision_id,
+        definition_digest=regression.digest)
     candidate_second = replace(receipts[1], execution_id="candidate-regression",
-        case_id=regression.case.test_case_id, definition_digest=regression.digest)
+        case_id=regression.case.test_case_id,
+        definition_revision_id=regression.reference.definition_revision_id,
+        definition_digest=regression.digest)
     readers.receipts.update({r.execution_id: r for r in (original_second, candidate_second)})
     second_scope = scope.model_copy(update={"execution_run_id": original_second.execution_id})
     second_run = replace(record, original_scope=second_scope,
@@ -392,12 +401,16 @@ def test_distinct_inputs_require_case_specific_receipts(setup, defect):
     scope = setup.scope.model_copy(update={"execution_run_id": "original-second"})
     second = replace(record, original_scope=scope, execution=CandidateExecution(run_id="candidate-second", status="passed"))
     readers.receipts["original-second"] = ControlledReceipt("original-second", "original", digest, {"format": "plain"},
-        case_id=regression.case.test_case_id, definition_digest=regression.digest)
+        case_id=regression.case.test_case_id,
+        definition_revision_id=regression.reference.definition_revision_id,
+        definition_digest=regression.digest)
     readers.receipts["candidate-second"] = ControlledReceipt(
         "candidate-second", "candidate",
         readers.receipts["candidate-run"].input_digest if defect == "wrong-input" else digest,
         {"format": "incorrect" if defect == "failed-output" else "plain"},
-        case_id=regression.case.test_case_id, definition_digest=regression.digest,
+        case_id=regression.case.test_case_id,
+        definition_revision_id=regression.reference.definition_revision_id,
+        definition_digest=regression.digest,
     )
     original_digest = fingerprint(read_graph(record.original))
     cases = {
@@ -557,7 +570,7 @@ def test_export_registered_scenarios_for_frontend(setup, client, monkeypatch):
         Path(output).write_bytes(response.content)
 
 
-@pytest.mark.parametrize("defect", ["ordinary_unbound", "historical_unbound", "missing_case", "missing_definition", "wrong_case", "wrong_definition"])
+@pytest.mark.parametrize("defect", ["ordinary_unbound", "historical_unbound", "missing_case", "missing_definition", "wrong_case", "wrong_definition", "wrong_definition_revision", "missing_definition_revision"])
 def test_registered_orchestration_rejects_unbound_or_wrong_receipt_before_store(setup, defect):
     from unittest.mock import Mock
     evaluator = Mock(wraps=setup.assertions._evaluator.evaluate)
@@ -568,10 +581,12 @@ def test_registered_orchestration_rejects_unbound_or_wrong_receipt_before_store(
             calls.append(args)
             return True
     receipt = setup.readers.receipts["original-run"]
-    changes = {"ordinary_unbound": {"case_id": None, "definition_digest": None},
-               "historical_unbound": {"case_id": None, "definition_digest": None},
+    changes = {"ordinary_unbound": {"case_id": None, "definition_revision_id": None, "definition_digest": None},
+               "historical_unbound": {"case_id": None, "definition_revision_id": None, "definition_digest": None},
                "missing_case": {"case_id": None}, "missing_definition": {"definition_digest": None},
-               "wrong_case": {"case_id": "other"}, "wrong_definition": {"definition_digest": "0" * 64}}
+               "wrong_case": {"case_id": "other"}, "wrong_definition": {"definition_digest": "0" * 64},
+               "wrong_definition_revision": {"definition_revision_id": "revision-other"},
+               "missing_definition_revision": {"definition_revision_id": None}}
     setup.readers.receipts["original-run"] = replace(receipt, **changes[defect])
     baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
     service = ReliabilityOrchestrator(setup.readers, assertions=setup.assertions, store=Store())
