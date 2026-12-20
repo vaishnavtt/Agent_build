@@ -36,6 +36,7 @@ ISSUER = "https://test-project.supabase.co/auth/v1"
 BASELINE_ID = "bl-0123456789abcdef"
 BASELINE_DIGEST = "a" * 64
 CASE_ID = "case-1"
+DEFINITION_REVISION_ID = "revision-preflight-01"
 DEFINITION_DIGEST = "b" * 64
 SCOPE = RecoveryScope(
     workflow_id="wf-1", workflow_revision_id="rev-1", execution_run_id="orig-run"
@@ -64,6 +65,7 @@ def make_principal(subject="alice", authenticated=True):
 def make_context(**overrides):
     fields = {
         "case_id": CASE_ID,
+        "definition_revision_id": DEFINITION_REVISION_ID,
         "workflow_id": SCOPE.workflow_id,
         "workflow_revision_id": SCOPE.workflow_revision_id,
         "baseline_id": BASELINE_ID,
@@ -107,8 +109,32 @@ def test_successful_resolution_returns_validated_context():
     lookup = StubLookup(make_context())
     context = resolve(lookup)
     assert context.case_id == CASE_ID
+    assert context.definition_revision_id == DEFINITION_REVISION_ID
     assert context.input_digest == _input_digest(PAYLOAD)
     assert lookup.calls == 1
+
+
+@pytest.mark.parametrize(
+    "revision",
+    [None, "", " ", " padded ", "x" * 129, 7],
+)
+def test_missing_or_malformed_definition_revision_rejected_before_lookup(revision):
+    context = make_context()
+    if revision is None:
+        context.definition_revision_id = None
+    else:
+        context.definition_revision_id = revision
+    lookup = StubLookup(context)
+    with pytest.raises(ReceiptIntegrityError):
+        resolve(lookup)
+    assert lookup.calls == 1
+
+
+def test_context_without_definition_revision_field_rejected():
+    context = make_context()
+    del context.definition_revision_id
+    with pytest.raises(ReceiptIntegrityError, match="incomplete|revision"):
+        resolve(StubLookup(context))
 
 
 def test_case_bound_execution_fails_closed_without_durable_binding():
