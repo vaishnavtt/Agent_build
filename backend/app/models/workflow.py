@@ -1,4 +1,4 @@
-import uuid
+﻿import uuid
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
 from sqlalchemy import (
@@ -165,6 +165,7 @@ class WorkflowRevisionModel(Base):
     __tablename__ = "workflow_revisions"
     __table_args__ = (
         UniqueConstraint("workflow_id", "revision_number", name="uq_workflow_revisions_workflow_num"),
+        UniqueConstraint("id", "workflow_id", name="uq_workflow_revisions_id_workflow"),
     )
 
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
@@ -185,6 +186,8 @@ class WorkflowRevisionModel(Base):
     is_candidate = Column(Boolean, default=False, nullable=False)
     source_revision_id = Column(String(36), nullable=True)
     requirements_baseline = Column(JSON, nullable=True)
+    baseline_id = Column(String(64), nullable=True, index=True)
+    baseline_digest = Column(String(64), nullable=True, index=True)
     last_execution_id = Column(String(36), nullable=True)
 
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False, index=True)
@@ -227,6 +230,12 @@ class WorkflowRecoveryModel(Base):
     )
     attempt_number = Column(Integer, nullable=False, default=1)
     status = Column(String(30), default="reserved", nullable=False, index=True)
+    recovery_budget_state = Column(
+        String(30),
+        default="active",
+        server_default="active",
+        nullable=False,
+    )
     idempotency_key = Column(String(100), unique=True, index=True, nullable=True)
     error_context = Column(JSON, nullable=True)
     proposed_patch = Column(JSON, nullable=True)

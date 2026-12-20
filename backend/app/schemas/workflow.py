@@ -1,9 +1,10 @@
 from datetime import datetime
 from enum import Enum
 from typing import List, Dict, Any, Optional, Literal
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_serializer, model_validator
 
 from app.models.workflow import normalize_workflow_snapshot
+from app.schemas.canonical_workflow import RequirementsBaselineReference
 
 NodeType = Literal[
     "Input",
@@ -59,8 +60,39 @@ class WorkflowBase(BaseModel):
     tags: List[str] = Field(default_factory=list)
 
 
+def _has_nested_baseline_reference(value: Any) -> bool:
+    """Return True when a baseline reference appears anywhere inside a nested payload."""
+    if isinstance(value, dict):
+        if "requirements_baseline" in value:
+            return True
+        return any(_has_nested_baseline_reference(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_nested_baseline_reference(item) for item in value)
+    return False
+
+
 class WorkflowCreate(WorkflowBase):
-    pass
+    """Canonical create payload; optionally carries a typed authoritative baseline reference."""
+
+    requirements_baseline: Optional[RequirementsBaselineReference] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_nested_baseline_reference(cls, values):
+        if not isinstance(values, dict):
+            return values
+        # Baseline references may only arrive through the top-level field.
+        # Reject any attempt to override or smuggle them through nested payloads,
+        # including arbitrarily deep nesting under metadata, configuration, nodes,
+        # or edges.
+        for container_name in ("metadata", "configuration", "nodes", "edges"):
+            container = values.get(container_name)
+            if container is not None and _has_nested_baseline_reference(container):
+                raise ValueError(
+                    "requirements_baseline must appear only at the top level, "
+                    f"not in nested {container_name}."
+                )
+        return values
 
 
 class WorkflowUpdate(BaseModel):
@@ -71,9 +103,33 @@ class WorkflowUpdate(BaseModel):
     nodes: Optional[List[Dict[str, Any]]] = None
     edges: Optional[List[Dict[str, Any]]] = None
     tags: Optional[List[str]] = None
+    # Optional strict concurrency guard for the expected active revision.
+    expected_active_revision_id: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_nested_baseline_reference(cls, values):
+        if not isinstance(values, dict):
+            return values
+        for container_name in ("metadata", "configuration", "nodes", "edges"):
+            container = values.get(container_name)
+            if container is not None and _has_nested_baseline_reference(container):
+                raise ValueError(
+                    "requirements_baseline must appear only at the top level, "
+                    f"not in nested {container_name}."
+                )
+        # Baseline identity is inherited from the active revision on update;
+        # reject any client attempt to set it directly.
+        if "requirements_baseline" in values:
+            raise ValueError(
+                "requirements_baseline cannot be set on workflow update; "
+                "it is inherited from the active revision."
+            )
+        return values
 
 
 class WorkflowRead(WorkflowBase):
+    requirements_baseline: Optional[RequirementsBaselineReference] = None
     id: str
     status: str = "active"
     owner_id: str = "default-owner"
@@ -82,6 +138,13 @@ class WorkflowRead(WorkflowBase):
     is_active: bool
     created_at: datetime
     updated_at: datetime
+
+    @model_serializer(mode="wrap")
+    def serialize_baseline(self, handler):
+        payload = handler(self)
+        if self.requirements_baseline is None:
+            payload.pop("requirements_baseline", None)
+        return payload
 
     class Config:
         from_attributes = True
@@ -129,7 +192,7 @@ class WorkflowCandidateRevisionCreate(BaseModel):
     snapshot: Dict[str, Any]
     source_revision_id: str = Field(min_length=1)
     expected_graph_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    requirements_baseline: Optional[Dict[str, Any]] = None
+    requirements_baseline: Optional[RequirementsBaselineReference] = None
     change_summary: Optional[str] = "Candidate revision registered"
     version: Optional[str] = None
 
