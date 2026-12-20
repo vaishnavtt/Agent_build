@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from typing import Protocol
 
-from app.services.member4_execution_adapter import HostPrincipal
+from app.services.member4_execution_adapter import ExecutionIntegrationError, HostPrincipal
 from app.services.repair.receipt_verification import VerificationEvidenceSource
 from app.services.repair.receipt_verification import TerminalReceiptAssertions
 from app.services.repair.recovery_contracts import RecoveryScope
@@ -91,8 +91,23 @@ class ReliabilityOrchestrator:
             baseline_digest=baseline_digest, case_id=case_id, definition_digest=definition_digest)
         if definition is None or context is None:
             return None
-        evidence = self._assertions.evaluate_registered(principal, scope, definition)
+        reference = getattr(definition, "reference", None)
+        if (getattr(reference, "test_id", None) != context.case_id
+                or getattr(reference, "definition_revision_id", None) != context.definition_revision_id):
+            return None
+        try:
+            verified = self._assertions.read_registered_evidence(principal, scope, definition)
+            provenance = verified.provenance
+            if (verified.input_digest != context.input_digest or provenance is None
+                    or provenance.baseline_id != context.baseline_id
+                    or provenance.baseline_digest != context.baseline_digest):
+                return None
+            evidence = self._assertions.evaluate_registered_evidence(principal, scope, definition, verified)
+        except (ExecutionIntegrationError, ValueError, TypeError, AttributeError):
+            return None
         if evidence is None or evidence.definition_digest != context.definition_digest:
+            return None
+        if evidence.test != definition.reference:
             return None
         if evidence.execution_id != scope.execution_run_id or execution_id != evidence.execution_id:
             return None
