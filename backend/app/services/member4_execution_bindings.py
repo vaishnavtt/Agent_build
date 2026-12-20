@@ -260,9 +260,9 @@ class M1AuthorizedRevisionReader:
 class M1PersistedReceipt:
     """Receipt shape required by the M4 adapter, mapped from an M1 row.
 
-    ``case_id``/``definition_digest`` are read from the M1 row only when the
-    durable columns exist (they are optional interface fields pending the
-    Member 1 migration). They are never fabricated here.
+    ``case_id``/``definition_revision_id``/``definition_digest`` are read from
+    the M1 row only when the durable columns exist (they are optional interface
+    fields pending the Member 1 migration). They are never fabricated here.
     """
 
     execution_id: str
@@ -280,6 +280,7 @@ class M1PersistedReceipt:
     metrics: Any
     is_trusted: bool
     case_id: Optional[str] = None
+    definition_revision_id: Optional[str] = None
     definition_digest: Optional[str] = None
 
 
@@ -460,6 +461,7 @@ class M1ExecutionReceiptStore:
             # Present only once Member 1 lands the durable case binding
             # columns; absent columns therefore read as unbound (fail closed).
             case_id=getattr(record, "case_id", None),
+            definition_revision_id=getattr(record, "definition_revision_id", None),
             definition_digest=getattr(record, "definition_digest", None),
         )
 
@@ -691,6 +693,7 @@ class RegisteredCaseLookup(Protocol):
     (``app.services.testing.registered_case_registry``, Member 5). M4 does
     not import or duplicate it; any object with this method satisfies the
     protocol. The returned context is duck-typed with fields: ``case_id``,
+    ``definition_revision_id`` (authoritative immutable revision identity),
     ``workflow_id``, ``workflow_revision_id``, ``baseline_id``,
     ``baseline_digest``, ``definition_digest``, ``input_digest``,
     ``input_payload``, ``typed_assertions``.
@@ -715,6 +718,19 @@ def _context_field(context: Any, name: str) -> Any:
     value = getattr(context, name, _MISSING_CONTEXT_FIELD)
     if value is _MISSING_CONTEXT_FIELD or value is None:
         raise ReceiptIntegrityError("Registered case context is incomplete.")
+    return value
+
+
+def _require_definition_revision_id(value: Any) -> str:
+    """Require the exact authoritative definition revision identity.
+
+    The value comes from the authoritative Member 5 context and is never
+    derived from the case ID or definition digest.
+    """
+    if not Member4AuthorizedExecutionAdapter._valid_definition_revision_id(value):
+        raise ReceiptIntegrityError(
+            "A valid registered definition revision ID is required."
+        )
     return value
 
 
@@ -778,6 +794,13 @@ def resolve_registered_case_for_execution(
             _canonical_digest(
                 actual, "A canonical SHA-256 registered-case digest is required."
             )
+    context_definition_revision_id = _require_definition_revision_id(
+        _context_field(context, "definition_revision_id")
+    )
+    if context_definition_revision_id != context.definition_revision_id:
+        raise ReceiptIntegrityError(
+            "Registered case definition revision identity is inconsistent."
+        )
     payload = _context_field(context, "input_payload")
     if not isinstance(payload, Mapping):
         raise ReceiptIntegrityError("Registered case payload is not a JSON object.")
@@ -888,7 +911,8 @@ async def execute_registered_case(
     if receipts is None or not callable(getattr(receipts, "claim_registered_case", None)):
         raise ReceiptIntegrityError(
             "Case-bound execution requires approved durable receipt binding "
-            "(case_id/definition_digest persistence); refusing to dispatch."
+            "(case_id/definition_revision_id/definition_digest persistence); "
+            "refusing to dispatch."
         )
     if not callable(getattr(receipts, "get_registered_case_provenance", None)):
         raise ReceiptIntegrityError(
@@ -917,6 +941,9 @@ async def execute_registered_case(
 
     binding = RegisteredCaseBinding(
         case_id=_context_field(context, "case_id"),
+        definition_revision_id=_require_definition_revision_id(
+            _context_field(context, "definition_revision_id")
+        ),
         definition_digest=_context_field(context, "definition_digest"),
     )
     if (context.workflow_id, context.workflow_revision_id) != (
