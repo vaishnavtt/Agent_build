@@ -1676,22 +1676,27 @@ def test_contract_valid_registered_receipt_evaluates_once_and_acknowledges_exact
     ) == (WORKFLOW_ID, REVISION_ID)
 
 
-def test_contract_m5_entry_point_uses_registered_assertion_path():
-    """Pin the composition: registered cases must never use ordinary ``evaluate``."""
+def test_contract_m5_entry_point_uses_public_registered_evidence_path():
+    """Pin the composition: registered cases must use the public evidence path."""
 
     class SpyAssertions(TerminalReceiptAssertions):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self.ordinary_calls = 0
-            self.registered_calls = 0
+            self.read_calls = 0
+            self.verified_evaluate_calls = 0
 
         def evaluate(self, *args, **kwargs):
             self.ordinary_calls += 1
             return super().evaluate(*args, **kwargs)
 
-        def evaluate_registered(self, *args, **kwargs):
-            self.registered_calls += 1
-            return super().evaluate_registered(*args, **kwargs)
+        def read_registered_evidence(self, *args, **kwargs):
+            self.read_calls += 1
+            return super().read_registered_evidence(*args, **kwargs)
+
+        def evaluate_registered_evidence(self, *args, **kwargs):
+            self.verified_evaluate_calls += 1
+            return super().evaluate_registered_evidence(*args, **kwargs)
 
     assertions = SpyAssertions(
         ProtectedReceiptStore(_receipt(execution_id=ORIGINAL_RUN)),
@@ -1700,7 +1705,8 @@ def test_contract_m5_entry_point_uses_registered_assertion_path():
     orchestrator = ReliabilityOrchestrator(registered_case_source(), assertions=assertions)
 
     assert execute_instrumented(orchestrator) == (("assertion-1", True),)
-    assert assertions.registered_calls == 1
+    assert assertions.read_calls == 1
+    assert assertions.verified_evaluate_calls == 1
     assert assertions.ordinary_calls == 0
 
 
