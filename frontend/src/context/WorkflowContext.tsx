@@ -838,7 +838,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             scenarios.validation_evidence !== null || !groups || typeof groups !== 'object' ||
             Object.keys(groups).sort().join(',') !== 'edge,normal,robustness' ||
             !Object.values(groups).every((group: any) => Array.isArray(group) && group.every((item: any) =>
-              item && validText(item.scenario_id) && item.case_id === item.scenario_id &&
+              item && validText(item.scenario_id) && item.case_id === item.scenario_id && validText(item.definition_revision_id) &&
               validDigest(item.definition_digest) && validDigest(item.input_digest) &&
               item.status === 'NOT_RUN' && item.sample_input && typeof item.sample_input === 'object' &&
               !Array.isArray(item.sample_input) && Array.isArray(item.typed_assertions)))) {
@@ -849,10 +849,10 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       const total = Number(scenarios.total_scenarios || 0);
       const generatedScenarioIds = Object.values(scenarios.scenarios_by_category || {}).flat().map((scenario: any) => scenario?.scenario_id).filter((id: unknown): id is string => typeof id === 'string');
-      if (!Number.isInteger(total) || total < 1 || generatedScenarioIds.length !== total || new Set(generatedScenarioIds).size !== total) {
+      if (!Number.isInteger(total) || total < 0 || (total === 0 && scenarios.kind !== 'registered_scenarios') || generatedScenarioIds.length !== total || new Set(generatedScenarioIds).size !== total) {
         throw new Error('Scenario generation did not return a complete, uniquely identified definition set.');
       }
-      setReliabilityLab({ totalScenarios: total, generatedScenarios: total, executedScenarios: 0, blockedScenarios: 0, notRunScenarios: total, passedScenarios: 0, failedScenarios: 0, score: null, scoreWithheldReason: 'Scenarios are generated with NOT_RUN status. Execution requires a separate explicit request.', executionMode: 'unavailable', summary: 'Definitions generated; no execution observations are available.', lifecycle: 'NOT_RUN', snapshotKey: scope.snapshotKey, workflowId: scope.workflowId, workflowRevisionId: scope.workflowRevisionId, generatedScenarioIds });
+      setReliabilityLab({ totalScenarios: total, generatedScenarios: total, executedScenarios: 0, blockedScenarios: 0, notRunScenarios: total, passedScenarios: 0, failedScenarios: 0, score: null, scoreWithheldReason: total === 0 ? 'No registered scenarios are available; verification is withheld.' : 'Scenarios are generated with NOT_RUN status. Execution requires a separate explicit request.', executionMode: 'unavailable', summary: 'Definitions generated; no execution observations are available.', lifecycle: 'NOT_RUN', snapshotKey: scope.snapshotKey, workflowId: scope.workflowId, workflowRevisionId: scope.workflowRevisionId, generatedScenarioIds });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Reliability scenario generation is unavailable.';
       if (isCurrentReliabilityScope(scope) && error instanceof Error && error.name !== 'AbortError') setReliabilityLab(unavailableReliability(scope.snapshotKey, message));
@@ -867,7 +867,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setReliabilityLab(unavailableReliability(reliabilitySnapshotKey(), reliabilityUnavailableReason));
       return;
     }
-    if (!reliabilityLab || reliabilityLab.snapshotKey !== scope.snapshotKey ||
+    if (!reliabilityLab || reliabilityLab.totalScenarios === 0 || reliabilityLab.snapshotKey !== scope.snapshotKey ||
         reliabilityLab.workflowId !== scope.workflowId || reliabilityLab.workflowRevisionId !== scope.workflowRevisionId) return;
     setIsReliabilityRunning(true);
     setReliabilityLab((previous) => previous ? { ...previous, lifecycle: 'RUNNING', score: null, scoreWithheldReason: 'RUNNING — awaiting controlled server-side execution evidence.' } : previous);
