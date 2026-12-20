@@ -47,6 +47,21 @@ def test_registered_graph_and_candidate_survive_restart(tmp_path):
         assert candidate.source_revision_id == original_id
         assert candidate.is_candidate and not candidate.is_active and not candidate.is_verified
         assert service.get_workflow(workflow_id).active_revision_id == original_id
+
+        # A candidate may never be used as the source of another candidate.
+        derived = deepcopy(graph)
+        derived["metadata"]["review_note"] = "derived"
+        with pytest.raises(HTTPException) as candidate_source:
+            service.register_candidate_revision(
+                workflow_id,
+                WorkflowCandidateRevisionCreate(
+                    source_revision_id=candidate_id,
+                    snapshot=derived,
+                    expected_graph_digest=fingerprint(derived),
+                ),
+                principal=owner,
+            )
+        assert candidate_source.value.status_code == 409
     engine.dispose()
 
     engine = create_engine(url)

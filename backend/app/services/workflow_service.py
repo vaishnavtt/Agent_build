@@ -1,4 +1,4 @@
-"""Service layer for workflow persistence, ownership, immutable revisions, and executions."""
+﻿"""Service layer for workflow persistence, ownership, immutable revisions, and executions."""
 
 from __future__ import annotations
 
@@ -16,9 +16,14 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.security import VerifiedPrincipal, authorize_workflow_owner
+from app.models.requirement_baseline import (
+    RequirementBaselineModel,
+    WorkflowBaselineBindingModel,
+)
 from app.models.workflow import (
     WorkflowExecutionModel,
     WorkflowModel,
+    WorkflowRecoveryModel,
     WorkflowRevisionModel,
     normalize_workflow_snapshot,
 )
@@ -33,7 +38,13 @@ from app.schemas.workflow import (
     WorkflowExecutionUpdate,
     WorkflowUpdate,
 )
-
+from app.services.requirement_baseline_service import (
+    BaselineAuthorizationError,
+    BaselineMutationError,
+    BaselineNotFoundError,
+    BaselineReferenceError,
+    RequirementBaselineService,
+)
 from app.services.member4_execution_adapter import _input_digest
 
 logger = logging.getLogger(__name__)
@@ -70,7 +81,11 @@ def normalize_execution_status(raw_status: Optional[str]) -> str:
 
 
 def compute_input_digest(input_payload: Optional[Dict[str, Any]]) -> str:
-    """Use the shared execution digest for stored inputs and legacy null payloads."""
+    """Compute a deterministic SHA-256 hex digest for canonical JSON execution input.
+
+    Delegates to the shared M4 implementation so both sides produce identical
+    digests across M1 and M4 boundaries.
+    """
     return _input_digest(input_payload if input_payload is not None else {})
 
 
@@ -185,12 +200,27 @@ class WorkflowService:
         )
 
     def create_workflow(
-        self, workflow_in: WorkflowCreate, creator_id: str = "default-owner"
+        self,
+        workflow_in: WorkflowCreate,
+        creator_id: str = "default-owner",
+        *,
+        principal: Optional[VerifiedPrincipal] = None,
     ) -> WorkflowModel:
         """Create a workflow with an authoritative ID and atomic initial immutable Revision 1."""
         authoritative_id = str(uuid.uuid4())
         rev_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc)
+
+        baseline_pair = self._pair_from_payload(workflow_in)
+        # An unregistered pair stays optional advisory metadata only.  A pair
+        # that exists in the authoritative store still undergoes digest and
+        # owner verification and fails closed on mismatch or denial.
+        baseline_record = (
+            self._authoritative_baseline(baseline_pair, principal, optional=True)
+            if baseline_pair is not None
+            else None
+        )
+        metadata_pair = baseline_pair
 
         config_dict = (
             workflow_in.configuration.model_dump()
@@ -216,6 +246,8 @@ class WorkflowService:
             updated_at=now,
         )
         db_obj.workflow_json = db_obj.to_canonical_dict()
+        if metadata_pair is not None:
+            self._embed_baseline_metadata(db_obj.workflow_json, metadata_pair)
 
         rev_obj = WorkflowRevisionModel(
             id=rev_id,
@@ -228,6 +260,13 @@ class WorkflowService:
             created_by=creator_id,
             is_active=True,
             is_verified=False,
+            requirements_baseline=(
+                {"baseline_id": metadata_pair[0], "baseline_digest": metadata_pair[1]}
+                if metadata_pair is not None
+                else None
+            ),
+            baseline_id=baseline_record.baseline_id if baseline_record is not None else None,
+            baseline_digest=baseline_record.baseline_digest if baseline_record is not None else None,
             created_at=now,
         )
 
@@ -235,6 +274,16 @@ class WorkflowService:
             self.db.add(db_obj)
             self.db.flush()
             self.db.add(rev_obj)
+            if baseline_record is not None:
+                RequirementBaselineService(self.db).bind_revision_baseline_tx(
+                    baseline_id=baseline_record.baseline_id,
+                    baseline_digest=baseline_record.baseline_digest,
+                    workflow_id=authoritative_id,
+                    revision_id=rev_id,
+                    owner_principal_id=(
+                        principal.principal_id if principal is not None else creator_id
+                    ),
+                )
             self.db.commit()
             self.db.refresh(db_obj)
             return db_obj
@@ -249,14 +298,70 @@ class WorkflowService:
         workflow_in: WorkflowUpdate,
         modifier_id: str = "default-owner",
         change_summary: Optional[str] = None,
+        *,
+        principal: Optional[VerifiedPrincipal] = None,
+        expected_active_revision_id: Optional[str] = None,
     ) -> Optional[WorkflowModel]:
-        """Update workflow fields and append a new immutable revision atomically."""
+        """Update workflow fields and append a new immutable revision atomically.
+
+        Baseline identity is inherited from the currently active revision; an
+        ordinary update can never silently replace it. The active-revision
+        pointer flip is a conditional update guarded on the revision observed
+        at transaction start, so concurrent updates fail with a typed conflict.
+        """
         db_obj = self.get_workflow(workflow_id)
         if not db_obj:
             return None
 
+        observed_active_revision_id = db_obj.active_revision_id
+        if expected_active_revision_id:
+            expected = str(expected_active_revision_id).strip()
+            if observed_active_revision_id != expected:
+                raise RevisionConflictError(
+                    f"Active revision mismatch: expected '{expected}', found "
+                    f"'{observed_active_revision_id}'."
+                )
+
+        inherited_pair = self._revision_baseline_pair(workflow_id, observed_active_revision_id)
+        active_rev = self.get_revision(workflow_id, observed_active_revision_id)
+        advisory_blob = (
+            copy.deepcopy(active_rev.requirements_baseline)
+            if inherited_pair is None
+            and active_rev is not None
+            and isinstance(active_rev.requirements_baseline, dict)
+            else None
+        )
+        supplied_pair = self._pair_from_payload(workflow_in)
+        if supplied_pair and inherited_pair and supplied_pair != inherited_pair:
+            raise RevisionEligibilityError(
+                "Baseline identity cannot be silently replaced during an ordinary "
+                "workflow update; register a new workflow or candidate revision instead."
+            )
+        effective_pair = inherited_pair or supplied_pair
+        baseline_record = (
+            self._authoritative_baseline(effective_pair, principal) if effective_pair else None
+        )
+        if baseline_record is not None:
+            revision_blob = {
+                "baseline_id": baseline_record.baseline_id,
+                "baseline_digest": baseline_record.baseline_digest,
+            }
+            metadata_pair = (baseline_record.baseline_id, baseline_record.baseline_digest)
+        elif effective_pair is None and advisory_blob is not None:
+            revision_blob = advisory_blob
+            advisory_pair = self._pair_from_mapping(advisory_blob)
+            metadata_pair = advisory_pair
+        else:
+            revision_blob = None
+            metadata_pair = None
+
         update_data = workflow_in.model_dump(exclude_unset=True)
+        ignored_fields = {
+            "expected_active_revision_id",
+        }
         for field, value in update_data.items():
+            if field in ignored_fields:
+                continue
             if field == "configuration" and value is not None:
                 db_obj.configuration = (
                     value.model_dump() if hasattr(value, "model_dump") else dict(value)
@@ -268,10 +373,10 @@ class WorkflowService:
         next_rev_num = (db_obj.current_revision_number or 0) + 1
         new_rev_id = str(uuid.uuid4())
 
-        db_obj.current_revision_number = next_rev_num
-        db_obj.active_revision_id = new_rev_id
         db_obj.updated_at = now
         db_obj.workflow_json = db_obj.to_canonical_dict()
+        if metadata_pair is not None:
+            self._embed_baseline_metadata(db_obj.workflow_json, metadata_pair)
 
         # Mark prior revisions inactive without mutating their immutable snapshots
         self.db.query(WorkflowRevisionModel).filter(
@@ -290,14 +395,52 @@ class WorkflowService:
             created_by=modifier_id,
             is_active=True,
             is_verified=False,
+            requirements_baseline=revision_blob,
+            baseline_id=baseline_record.baseline_id if baseline_record is not None else None,
+            baseline_digest=baseline_record.baseline_digest if baseline_record is not None else None,
             created_at=now,
         )
 
         try:
             self.db.add(new_rev)
+            if baseline_record is not None:
+                RequirementBaselineService(self.db).bind_revision_baseline_tx(
+                    baseline_id=baseline_record.baseline_id,
+                    baseline_digest=baseline_record.baseline_digest,
+                    workflow_id=workflow_id,
+                    revision_id=new_rev_id,
+                    owner_principal_id=(
+                        principal.principal_id if principal is not None else modifier_id
+                    ),
+                )
+            rows_updated = (
+                self.db.query(WorkflowModel)
+                .filter(
+                    WorkflowModel.id == workflow_id,
+                    WorkflowModel.active_revision_id == observed_active_revision_id,
+                )
+                .update(
+                    {
+                        "active_revision_id": new_rev_id,
+                        "current_revision_number": next_rev_num,
+                        "updated_at": now,
+                    },
+                    synchronize_session=False,
+                )
+            )
+            if rows_updated == 0:
+                self.db.rollback()
+                raise RevisionConflictError(
+                    "Concurrent modification prevented the workflow revision update."
+                )
             self.db.commit()
             self.db.refresh(db_obj)
             return db_obj
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise RevisionConflictError(
+                "Concurrent modification prevented the workflow revision update."
+            ) from exc
         except SQLAlchemyError as exc:
             self.db.rollback()
             logger.error("Failed to update workflow id=%s: %s", workflow_id, type(exc).__name__)
@@ -379,13 +522,21 @@ class WorkflowService:
         workflow_id: str,
         candidate_in: WorkflowCandidateRevisionCreate,
         *,
-        principal: VerifiedPrincipal,
+        principal: Optional[VerifiedPrincipal] = None,
+        creator_id: Optional[str] = None,
     ) -> WorkflowRevisionModel:
         """Persistently register an isolated candidate revision without changing active_revision_id."""
-        if principal.is_authenticated is not True:
-            raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Verified principal required.")
-        wf = self.authorize_workflow(workflow_id, principal, include_inactive=False)
-        actor_id = principal.principal_id
+        if principal is not None:
+            wf = self.authorize_workflow(workflow_id, principal, include_inactive=False)
+            actor_id = principal.principal_id
+        else:
+            wf = self.get_workflow(workflow_id, include_inactive=False)
+            if not wf:
+                raise HTTPException(
+                    status_code=http_status.HTTP_404_NOT_FOUND,
+                    detail=f"Workflow with ID '{workflow_id}' not found.",
+                )
+            actor_id = creator_id or wf.owner_id or "default-owner"
 
         if not isinstance(candidate_in.snapshot, dict) or not candidate_in.snapshot:
             raise HTTPException(
@@ -401,30 +552,148 @@ class WorkflowService:
                 detail="Candidate snapshot is not valid canonical JSON.",
             ) from exc
 
-        if computed_digest != candidate_in.expected_graph_digest:
+        if (
+            not isinstance(candidate_in.expected_graph_digest, str)
+            or not _is_valid_sha256_hex(candidate_in.expected_graph_digest)
+            or computed_digest != candidate_in.expected_graph_digest
+        ):
             raise HTTPException(
                 status_code=http_status.HTTP_409_CONFLICT,
                 detail="Candidate graph digest does not match expected_graph_digest.",
             )
 
         source_rev_id = candidate_in.source_revision_id
-        source_rev = self.get_authorized_revision(
-            workflow_id, source_rev_id, principal, require_graph_digest=True,
-        )
+        if not isinstance(source_rev_id, str) or not source_rev_id.strip():
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="source_revision_id is required to register a candidate revision.",
+            )
+        source_rev_id = source_rev_id.strip()
+        source_rev = self.get_revision(workflow_id, source_rev_id)
+        if source_rev is None:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Source revision '{source_rev_id}' not found for workflow '{workflow_id}'.",
+            )
+        # Candidate derivation must be anchored on an independently verified
+        # original revision.  Historical NULL-digest rows are deliberately
+        # withheld from this strict registration path, and a candidate may never
+        # be used as the source of another candidate (the M6 reader also
+        # requires an original, non-candidate source).
+        try:
+            self.verify_revision_graph_digest(source_rev, require_registered=True)
+        except DigestMismatchError as exc:
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
         if source_rev.is_candidate:
-            raise HTTPException(status_code=http_status.HTTP_409_CONFLICT, detail="Candidate source must be an original revision.")
-
-        def baseline_references(snapshot: dict) -> tuple:
-            metadata = snapshot.get("metadata")
-            return (
-                snapshot.get("requirements_baseline"),
-                metadata.get("requirements_baseline") if isinstance(metadata, dict) else None,
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail="Candidate source must be an original revision.",
             )
 
-        baseline = source_rev.requirements_baseline
-        if ((candidate_in.requirements_baseline is not None and candidate_in.requirements_baseline != baseline)
-                or baseline_references(candidate_in.snapshot) != baseline_references(source_rev.snapshot)):
-            raise HTTPException(status_code=http_status.HTTP_409_CONFLICT, detail="Candidate changes the original requirements baseline.")
+        inherited_pair = self._revision_baseline_pair(workflow_id, source_rev_id)
+        source_advisory = (
+            copy.deepcopy(source_rev.requirements_baseline)
+            if source_rev is not None and isinstance(source_rev.requirements_baseline, dict)
+            else None
+        )
+        source_advisory_pair = self._pair_from_mapping(source_advisory)
+        if source_advisory_pair is None and source_rev is not None:
+            # Legacy/source revisions may only carry the baseline reference in
+            # the canonical snapshot metadata.  Preserve that identity as
+            # advisory metadata on the candidate so the M6 registration reader
+            # can still observe it, but never treat it as an authoritative
+            # database binding (no binding row or revision columns are written).
+            metadata = source_rev.snapshot.get("metadata") if isinstance(source_rev.snapshot, dict) else None
+            snapshot_reference = (
+                metadata.get("requirements_baseline") if isinstance(metadata, dict) else None
+            )
+            fallback_pair = self._pair_from_mapping(snapshot_reference)
+            if fallback_pair is not None:
+                source_advisory = {
+                    "baseline_id": fallback_pair[0],
+                    "baseline_digest": fallback_pair[1],
+                }
+                source_advisory_pair = fallback_pair
+        supplied_pair = self._pair_from_payload(candidate_in)
+        if supplied_pair and inherited_pair and supplied_pair != inherited_pair:
+            raise RevisionEligibilityError(
+                "Candidate registration cannot silently replace the source revision's baseline identity."
+            )
+        if (
+            supplied_pair
+            and inherited_pair is None
+            and source_advisory_pair is not None
+            and supplied_pair != source_advisory_pair
+        ):
+            raise RevisionEligibilityError(
+                "Candidate registration cannot silently replace the source revision's baseline identity."
+            )
+        supplied_matches_advisory = bool(
+            supplied_pair
+            and inherited_pair is None
+            and source_advisory_pair == supplied_pair
+        )
+        effective_pair = supplied_pair or inherited_pair
+        baseline_record = (
+            self._authoritative_baseline(effective_pair, principal)
+            if effective_pair is not None and not supplied_matches_advisory
+            else None
+        )
+
+        # Guard: reject any snapshot that embeds a requirements_baseline in its
+        # metadata or top-level that differs from the source revision's baseline.
+        # This prevents clients from injecting unauthorised baseline references
+        # through the snapshot payload.
+        def _snapshot_baseline_refs(snapshot: dict) -> tuple:
+            if not isinstance(snapshot, dict):
+                return (None, None)
+            metadata = snapshot.get("metadata")
+            top = snapshot.get("requirements_baseline")
+            meta = metadata.get("requirements_baseline") if isinstance(metadata, dict) else None
+            return (top, meta)
+
+        def _source_baseline_refs(rev) -> tuple:
+            if rev is None:
+                return (None, None)
+            snap = rev.snapshot if isinstance(rev.snapshot, dict) else {}
+            metadata = snap.get("metadata")
+            top = snap.get("requirements_baseline")
+            meta = metadata.get("requirements_baseline") if isinstance(metadata, dict) else None
+            return (top, meta)
+
+        if _snapshot_baseline_refs(candidate_in.snapshot) != _source_baseline_refs(source_rev):
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail="Candidate changes the original requirements baseline.",
+            )
+
+        # Resolve the JSON blob for the revision snapshot from the authoritative
+        # record only.  Fallback to source revision blob or snapshot metadata is
+        # intentionally prohibited for authoritative DB binding, but the blob is
+        # propagated for backward-compatibility with M6 reader identity checks
+        # (registered_candidate_reader.py:61 compares candidate.requirements_baseline).
+        if baseline_record is not None:
+            baseline_dict: Optional[Dict[str, Any]] = {
+                "baseline_id": baseline_record.baseline_id,
+                "baseline_digest": baseline_record.baseline_digest,
+            }
+        elif candidate_in.requirements_baseline is not None and not supplied_matches_advisory:
+            # Typed reference supplied directly — verify it against the store
+            # before allowing it to influence the new revision.
+            raise RevisionEligibilityError(
+                "Candidate revision carries a requirements_baseline reference that is not "
+                "registered in the authoritative store for this workflow and principal. "
+                "Register the baseline first via RequirementBaselineService.register_baseline."
+            )
+        elif source_advisory is not None:
+            # Carry forward the source revision's existing blob for backward-compat
+            # with M6 reader identity checks.  This is NOT an authoritative binding.
+            baseline_dict = copy.deepcopy(source_advisory)
+        else:
+            baseline_dict = None
 
         max_rev_num = (
             self.db.query(func.max(WorkflowRevisionModel.revision_number))
@@ -450,12 +719,24 @@ class WorkflowService:
             is_verified=False,
             is_candidate=True,
             source_revision_id=source_rev_id,
-            requirements_baseline=copy.deepcopy(baseline) if baseline is not None else None,
+            requirements_baseline=copy.deepcopy(baseline_dict) if baseline_dict is not None else None,
+            baseline_id=baseline_record.baseline_id if baseline_record is not None else None,
+            baseline_digest=baseline_record.baseline_digest if baseline_record is not None else None,
             created_at=now,
         )
 
         try:
             self.db.add(candidate_rev)
+            if baseline_record is not None:
+                RequirementBaselineService(self.db).bind_revision_baseline_tx(
+                    baseline_id=baseline_record.baseline_id,
+                    baseline_digest=baseline_record.baseline_digest,
+                    workflow_id=workflow_id,
+                    revision_id=candidate_rev_id,
+                    owner_principal_id=(
+                        principal.principal_id if principal is not None else actor_id
+                    ),
+                )
             self.db.commit()
             self.db.refresh(candidate_rev)
             return candidate_rev
@@ -486,7 +767,10 @@ class WorkflowService:
         try:
             self.verify_revision_graph_digest(rev, require_registered=require_graph_digest)
         except DigestMismatchError as exc:
-            raise HTTPException(status_code=http_status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=http_status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
         normalized = normalize_workflow_snapshot(
             rev.snapshot, workflow_id=rev.workflow_id
         )
@@ -509,6 +793,282 @@ class WorkflowService:
             .first()
         )
 
+    # ------------------------------------------------------------------
+    # Authoritative baseline helpers (Member 2 store integration)
+    # ------------------------------------------------------------------
+
+    def _pair_from_payload(self, payload: Any) -> Optional[tuple]:
+        """Extract the (baseline_id, baseline_digest) pair from a typed requirements_baseline field."""
+        ref = getattr(payload, "requirements_baseline", None)
+        if ref is None:
+            return None
+        baseline_id = getattr(ref, "baseline_id", None)
+        baseline_digest = getattr(ref, "baseline_digest", None)
+        if not baseline_id or not baseline_digest:
+            raise RevisionEligibilityError(
+                "Baseline references must carry both baseline_id and baseline_digest."
+            )
+        return str(baseline_id).strip(), str(baseline_digest).strip()
+
+    def _revision_baseline_pair(self, workflow_id: str, revision_id: Optional[str]) -> Optional[tuple]:
+        """Return the authoritative (baseline_id, baseline_digest) pair for an exact revision.
+
+        Only the authoritative database records are consulted, in priority order:
+        1. ``workflow_baseline_bindings`` table (most authoritative).
+        2. Dedicated ORM columns ``baseline_id`` / ``baseline_digest`` on the
+           ``workflow_revisions`` row (written only by authoritative registration).
+
+        The legacy ``requirements_baseline`` JSON blob column and graph
+        snapshot ``metadata.requirements_baseline`` are intentionally NOT
+        consulted here ΓÇö they are editable metadata fields and must never
+        independently establish an authoritative baseline association.
+        If neither authoritative source carries the pair, ``None`` is returned
+        and callers must treat the revision as having no baseline binding.
+        """
+        if not revision_id:
+            return None
+        bound = RequirementBaselineService(self.db).get_revision_bound_pair(workflow_id, revision_id)
+        if bound is not None:
+            return bound
+        rev = self.get_revision(workflow_id, revision_id)
+        if rev is None:
+            return None
+        if rev.baseline_id and rev.baseline_digest:
+            return rev.baseline_id, rev.baseline_digest
+        return None
+
+    @staticmethod
+    def _pair_from_mapping(value: Any) -> Optional[tuple]:
+        """Extract an advisory (baseline_id, baseline_digest) pair from metadata JSON."""
+        if not isinstance(value, dict):
+            return None
+        baseline_id = value.get("baseline_id")
+        baseline_digest = value.get("baseline_digest")
+        if not baseline_id or not baseline_digest:
+            return None
+        return str(baseline_id).strip(), str(baseline_digest).strip()
+
+    def _authoritative_baseline(
+        self,
+        pair: Optional[tuple],
+        principal: Optional[VerifiedPrincipal],
+        *,
+        optional: bool = False,
+    ) -> Optional[RequirementBaselineModel]:
+        """Verify an authoritative stored baseline for the exact pair and owner scope.
+
+        When ``optional`` is true, an unregistered baseline returns ``None`` so the
+        caller can keep it as advisory metadata only.  Digest mismatches and owner
+        denials still fail closed.
+        """
+        if pair is None:
+            return None
+        baseline_id, baseline_digest = pair
+        svc = RequirementBaselineService(self.db)
+        try:
+            record = svc.assert_immutable_identity(baseline_id, baseline_digest)
+        except BaselineNotFoundError as exc:
+            if optional:
+                return None
+            raise RevisionEligibilityError(
+                f"Baseline '{baseline_id}' is not registered in the authoritative store."
+            ) from exc
+        except (BaselineMutationError, BaselineReferenceError) as exc:
+            raise RevisionEligibilityError(str(exc)) from exc
+        if principal is not None:
+            allowed = bool(
+                principal.is_admin
+                or principal.is_service_principal
+                or record.owner_principal_id == principal.principal_id
+            )
+            if not allowed:
+                raise HTTPException(
+                    status_code=http_status.HTTP_403_FORBIDDEN,
+                    detail="The authenticated principal does not own the referenced baseline.",
+                )
+        return record
+
+    @staticmethod
+    def _embed_baseline_metadata(workflow_json: Dict[str, Any], pair: Optional[tuple]) -> None:
+        if not pair:
+            return
+        metadata = workflow_json.setdefault("metadata", {})
+        metadata["requirements_baseline"] = {
+            "baseline_id": pair[0],
+            "baseline_digest": pair[1],
+        }
+
+    def record_recovery_verification(
+        self,
+        recovery_id: str,
+        *,
+        workflow_id: str,
+        original_revision_id: str,
+        candidate_revision_id: str,
+        candidate_execution_id: str,
+        verification_status: str,
+        expected_graph_digest: Optional[str] = None,
+        requirements_baseline_ref: Optional[Any] = None,
+        verification_payload: Optional[Dict[str, Any]] = None,
+        principal: Optional[VerifiedPrincipal] = None,
+        trusted_service: Optional[bool] = None,
+    ) -> WorkflowRecoveryModel:
+        """Validate and persistently bind an authoritative M6 recovery verification result."""
+        if principal is not None:
+            # An authenticated principal must itself be an authorized service/admin
+            # actor; client-controlled trust flags cannot upgrade an ordinary user.
+            is_trusted_actor = bool(principal.is_service_principal or principal.is_admin)
+        else:
+            # Only an explicit internal service context (never reachable from an
+            # API request) may persist verification evidence without a principal.
+            is_trusted_actor = trusted_service is True
+        if not is_trusted_actor:
+            raise HTTPException(
+                status_code=http_status.HTTP_403_FORBIDDEN,
+                detail="Only trusted recovery services may persist verification results.",
+            )
+
+        wf = self.get_workflow(workflow_id, include_inactive=True)
+        if not wf:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Workflow '{workflow_id}' not found.",
+            )
+
+        recovery = (
+            self.db.query(WorkflowRecoveryModel)
+            .filter(WorkflowRecoveryModel.id == recovery_id)
+            .first()
+        )
+        if not recovery:
+            raise HTTPException(
+                status_code=http_status.HTTP_404_NOT_FOUND,
+                detail=f"Recovery record '{recovery_id}' not found.",
+            )
+        if recovery.workflow_id != workflow_id or recovery.revision_id != original_revision_id:
+            raise RevisionEligibilityError(
+                "Recovery scope does not match the target workflow and original revision."
+            )
+        if candidate_revision_id == original_revision_id:
+            raise RevisionEligibilityError(
+                "Candidate revision ID must differ from the original revision ID."
+            )
+
+        candidate_rev = self.get_revision(workflow_id, candidate_revision_id)
+        if not candidate_rev:
+            raise RevisionEligibilityError(
+                f"Candidate revision '{candidate_revision_id}' does not belong to workflow '{workflow_id}'."
+            )
+
+        try:
+            verified_digest = self.verify_revision_graph_digest(
+                candidate_rev, require_registered=True
+            )
+        except DigestMismatchError as exc:
+            raise RevisionEligibilityError(str(exc)) from exc
+
+        if expected_graph_digest is not None and verified_digest != expected_graph_digest:
+            raise RevisionEligibilityError(
+                "Candidate graph_digest does not match expected_graph_digest."
+            )
+
+        cand_exec = self.get_execution(candidate_execution_id)
+        if not cand_exec or cand_exec.workflow_id != workflow_id or cand_exec.revision_id != candidate_revision_id:
+            raise RevisionEligibilityError(
+                "Candidate execution does not belong to the exact workflow and candidate revision."
+            )
+        if not cand_exec.is_trusted:
+            raise RevisionEligibilityError(
+                "Candidate execution receipt is not trusted terminal evidence."
+            )
+
+        norm_ver_status = (verification_status or "").strip().lower()
+        if norm_ver_status not in ("passed", "failed", "not_run"):
+            raise RevisionEligibilityError(
+                f"Unsupported verification_status '{verification_status}'."
+            )
+
+        exec_norm_status = normalize_execution_status(cand_exec.status)
+        if norm_ver_status == "passed" and exec_norm_status not in ("completed", "succeeded", "success"):
+            raise RevisionEligibilityError(
+                "Passing verification requires a passing terminal candidate execution."
+            )
+
+        preserved_baseline = requirements_baseline_ref
+        if preserved_baseline is None and candidate_rev.requirements_baseline is not None:
+            preserved_baseline = copy.deepcopy(candidate_rev.requirements_baseline)
+        elif (
+            isinstance(preserved_baseline, dict)
+            and isinstance(candidate_rev.requirements_baseline, dict)
+            and preserved_baseline != candidate_rev.requirements_baseline
+        ):
+            raise RevisionEligibilityError(
+                "Requirements baseline reference does not match registered candidate baseline."
+            )
+        if norm_ver_status == "passed" and not preserved_baseline:
+            # A successful verification must carry a preserved requirements
+            # baseline reference tied to the registered candidate baseline.
+            raise RevisionEligibilityError(
+                "Passing verification requires a requirements baseline reference "
+                "matching the registered candidate baseline."
+            )
+        if candidate_rev.baseline_id:
+            bound_pair = RequirementBaselineService(self.db).get_revision_bound_pair(
+                workflow_id, candidate_rev.id
+            )
+            if bound_pair != (candidate_rev.baseline_id, candidate_rev.baseline_digest):
+                raise RevisionEligibilityError(
+                    "The candidate revision's authoritative baseline binding is missing or stale."
+                )
+        if norm_ver_status == "passed":
+            # Advisory metadata alone can never authorize a passing recovery
+            # verification in the authoritative store.
+            if not candidate_rev.baseline_id or not candidate_rev.baseline_digest:
+                raise RevisionEligibilityError(
+                    "Passing verification requires an authoritative registered baseline binding "
+                    "on the candidate revision."
+                )
+            authoritative_ref = {
+                "baseline_id": candidate_rev.baseline_id,
+                "baseline_digest": candidate_rev.baseline_digest,
+            }
+            if preserved_baseline != authoritative_ref:
+                raise RevisionEligibilityError(
+                    "Requirements baseline reference does not match the candidate revision's "
+                    "authoritative baseline binding."
+                )
+
+        now = datetime.now(timezone.utc)
+        recovery.candidate_revision_id = candidate_revision_id
+        recovery.candidate_graph_digest = verified_digest
+        recovery.candidate_execution_id = candidate_execution_id
+        recovery.verification_status = norm_ver_status
+        recovery.verification_payload = (
+            copy.deepcopy(verification_payload) if verification_payload is not None else None
+        )
+        recovery.requirements_baseline_ref = (
+            copy.deepcopy(preserved_baseline) if preserved_baseline is not None else None
+        )
+        recovery.verified_at = now
+        recovery.completed_at = recovery.completed_at or now
+        if recovery.attempt_number and recovery.attempt_number >= 1:
+            recovery.attempt_status = (
+                "verified" if norm_ver_status == "passed" else "verification_failed"
+            )
+        if norm_ver_status == "passed":
+            recovery.status = "verified_pending_promotion"
+        else:
+            recovery.status = "verification_failed"
+
+        try:
+            self.db.commit()
+            self.db.refresh(recovery)
+            return recovery
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            logger.error("Failed to record recovery verification: %s", type(exc).__name__)
+            raise
+
     def promote_revision(
         self,
         workflow_id: str,
@@ -517,6 +1077,7 @@ class WorkflowService:
         expected_active_revision_id: Optional[str] = None,
         expected_revision_id: Optional[str] = None,
         execution_id: Optional[str] = None,
+        require_recovery_verification: Optional[bool] = None,
     ) -> WorkflowRevisionModel:
         """Promote a revision atomically after verifying trusted exact-revision execution evidence."""
         expected_id = (
@@ -550,6 +1111,11 @@ class WorkflowService:
                 f"Active revision mismatch: expected '{expected_id}', found '{wf.active_revision_id}'."
             )
 
+        try:
+            self.verify_revision_graph_digest(target_rev)
+        except DigestMismatchError as exc:
+            raise RevisionEligibilityError(str(exc)) from exc
+
         # Require trusted passing terminal execution evidence bound to this exact workflow & revision
         exec_query = self.db.query(WorkflowExecutionModel).filter(
             WorkflowExecutionModel.workflow_id == workflow_id,
@@ -566,6 +1132,31 @@ class WorkflowService:
             raise RevisionEligibilityError(
                 f"Revision '{revision_id}' cannot be promoted without trusted passing 'completed' execution evidence for that exact revision."
             )
+
+        enforce_recovery_gate = (
+            bool(target_rev.is_candidate)
+            if require_recovery_verification is None
+            else bool(require_recovery_verification)
+        )
+        verified_recovery: Optional[WorkflowRecoveryModel] = None
+        if enforce_recovery_gate:
+            verified_recovery = (
+                self.db.query(WorkflowRecoveryModel)
+                .filter(
+                    WorkflowRecoveryModel.workflow_id == workflow_id,
+                    WorkflowRecoveryModel.candidate_revision_id == target_rev.id,
+                    WorkflowRecoveryModel.candidate_graph_digest == target_rev.graph_digest,
+                    WorkflowRecoveryModel.candidate_execution_id == passing_exec.id,
+                    WorkflowRecoveryModel.verification_status == "passed",
+                    WorkflowRecoveryModel.status.in_(("verified_pending_promotion", "promoted")),
+                )
+                .order_by(WorkflowRecoveryModel.verified_at.desc())
+                .first()
+            )
+            if not verified_recovery:
+                raise RevisionEligibilityError(
+                    f"Candidate revision '{revision_id}' requires authoritative passed recovery verification bound to exact graph_digest and execution receipt."
+                )
 
         # Transactionally update active pointer with atomic expected_active_revision_id guard
         wf_update_query = self.db.query(WorkflowModel).filter(
@@ -603,6 +1194,14 @@ class WorkflowService:
         self.db.query(WorkflowRevisionModel).filter(
             WorkflowRevisionModel.id == target_rev.id
         ).update(rev_updates, synchronize_session=False)
+
+        if verified_recovery is not None:
+            self.db.query(WorkflowRecoveryModel).filter(
+                WorkflowRecoveryModel.id == verified_recovery.id
+            ).update(
+                {"status": "promoted", "promoted_at": now},
+                synchronize_session=False,
+            )
 
         self.db.commit()
         self.db.refresh(target_rev)
@@ -655,6 +1254,23 @@ class WorkflowService:
                 f"Active revision mismatch: expected '{expected_id}', found '{wf.active_revision_id}'."
             )
 
+        try:
+            self.verify_revision_graph_digest(target_rev)
+        except DigestMismatchError as exc:
+            raise RevisionEligibilityError(str(exc)) from exc
+
+        # A restored revision is a new immutable revision derived from the
+        # target, so it must inherit the target's authoritative baseline
+        # binding (not just the advisory JSON blob).  A stale or missing
+        # authoritative record fails closed instead of silently downgrading
+        # baseline identity to advisory metadata.
+        inherited_pair = self._revision_baseline_pair(workflow_id, target_rev.id)
+        baseline_record = (
+            self._authoritative_baseline(inherited_pair, None)
+            if inherited_pair is not None
+            else None
+        )
+
         now = datetime.now(timezone.utc)
         next_rev_num = (wf.current_revision_number or 0) + 1
         restored_rev_id = str(uuid.uuid4())
@@ -692,14 +1308,35 @@ class WorkflowService:
             revision_number=next_rev_num,
             version=target_rev.version,
             snapshot=snapshot,
+            graph_digest=canonical_graph_digest(snapshot),
             change_summary=summary or f"Restored from revision {target_rev.revision_number}",
             created_by=modifier_id,
             is_active=True,
             is_verified=True,
+            is_candidate=False,
+            source_revision_id=target_rev.id,
+            requirements_baseline=(
+                {
+                    "baseline_id": baseline_record.baseline_id,
+                    "baseline_digest": baseline_record.baseline_digest,
+                }
+                if baseline_record is not None
+                else copy.deepcopy(target_rev.requirements_baseline)
+            ),
+            baseline_id=baseline_record.baseline_id if baseline_record is not None else None,
+            baseline_digest=baseline_record.baseline_digest if baseline_record is not None else None,
             last_execution_id=target_rev.last_execution_id,
             created_at=now,
         )
         self.db.add(restored_rev)
+        if baseline_record is not None:
+            RequirementBaselineService(self.db).bind_revision_baseline_tx(
+                baseline_id=baseline_record.baseline_id,
+                baseline_digest=baseline_record.baseline_digest,
+                workflow_id=workflow_id,
+                revision_id=restored_rev_id,
+                owner_principal_id=None,
+            )
         self.db.commit()
         self.db.refresh(restored_rev)
         return restored_rev
@@ -722,7 +1359,8 @@ class WorkflowService:
                 f"revision '{existing.revision_id}', cannot reuse with revision '{revision_id}'."
             )
         existing_digest = existing.input_digest or compute_input_digest(existing.input_data)
-        if existing_digest != input_digest:
+        canonical_stored = compute_input_digest(existing.input_data)
+        if input_digest != canonical_stored or existing_digest != canonical_stored:
             return (
                 f"Idempotency key '{existing.idempotency_key}' was already used with "
                 f"a different input payload (digest mismatch)."
@@ -797,6 +1435,13 @@ class WorkflowService:
                     status_code=http_status.HTTP_404_NOT_FOUND,
                     detail=f"Revision '{rev_id}' not found for workflow '{workflow_id}'.",
                 )
+            try:
+                self.verify_revision_graph_digest(rev)
+            except DigestMismatchError as exc:
+                raise HTTPException(
+                    status_code=http_status.HTTP_409_CONFLICT,
+                    detail=str(exc),
+                ) from exc
 
         input_digest = compute_input_digest(claim_in.input_payload)
 
@@ -884,7 +1529,7 @@ class WorkflowService:
             )
         if expected_input_payload is not None:
             expected_digest = compute_input_digest(expected_input_payload)
-            if (record.input_digest or stored_input_digest) != expected_digest:
+            if stored_input_digest != expected_digest:
                 raise DigestMismatchError(
                     f"Execution '{execution_id}' input_digest does not match expected input payload."
                 )

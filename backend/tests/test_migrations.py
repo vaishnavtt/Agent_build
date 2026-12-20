@@ -1,4 +1,4 @@
-import os
+﻿import os
 import sqlite3
 import pytest
 from pathlib import Path
@@ -375,7 +375,7 @@ def test_alembic_cli_relative_ini_url_runs_real_env_py_with_spaced_paths(tmp_pat
     )
     with eng.connect() as conn:
         ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert ver == "007_revision_graph_digest_and_candidate_registration"
+        assert ver == "009_baseline_authoritative_binding"
     eng.dispose()
 
     # Verify no unexpected database files were created in other_cwd or temp_backend
@@ -696,3 +696,413 @@ def test_migration_003_synthetic_revision_provenance_and_duplicate_abort(tmp_pat
 
     assert not [t for t in inspect(dup_eng).get_table_names() if t.startswith("_alembic_tmp_")]
     dup_eng.dispose()
+
+def test_migration_008_duplicate_scope_guard(tmp_path):
+    """Migration 008 must abort before any schema change when duplicate
+    (workflow_id, revision_id, execution_id, attempt_number) rows exist."""
+    from alembic import command as ac
+    from alembic.config import Config as AC
+    from sqlalchemy import inspect as si
+    db_file = tmp_path / "dup_recovery.db"
+    db_url = f"sqlite:///{db_file.resolve().as_posix()}"
+    cfg = AC(); cfg.set_main_option("script_location","alembic"); cfg.set_main_option("sqlalchemy.url",db_url)
+    ac.upgrade(cfg, "007_revision_graph_digest_and_candidate_registration")
+    eng = create_engine(db_url)
+    with eng.begin() as conn:
+        conn.execute(text("INSERT INTO workflows (id,name,status,version,is_active,owner_id,nodes,edges,configuration,tags,created_at,updated_at) VALUES ('wf-dr','DR','active','1.0.0',1,'o1','[]','[]','{}','[]','2026-12-01','2026-12-01')"))
+        for rid in ("r1","r2"):
+            conn.execute(text("INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,reserved_at) VALUES (:id,'wf-dr',NULL,NULL,1,'reserved','2026-12-01')"),{"id":rid})
+    eng.dispose()
+    with pytest.raises(Exception, match="[Mm]igration 008 aborted|duplicate"):
+        ac.upgrade(cfg, "008_recovery_verification_bindings")
+    eng2 = create_engine(db_url)
+    cols = {c["name"] for c in si(eng2).get_columns("workflow_recoveries")}
+    assert "candidate_revision_id" not in cols
+    assert not any(t.startswith("_alembic_tmp_") for t in si(eng2).get_table_names())
+    with eng2.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM workflow_recoveries WHERE workflow_id='wf-dr'")).scalar() == 2
+    eng2.dispose()
+
+
+def test_migration_008_succeeds_without_duplicates(tmp_path):
+    """Migration 008 applies cleanly when no duplicate scopes exist."""
+    from alembic import command as ac
+    from alembic.config import Config as AC
+    from sqlalchemy import inspect as si
+    db_file = tmp_path / "clean_recovery.db"
+    db_url = f"sqlite:///{db_file.resolve().as_posix()}"
+    cfg = AC(); cfg.set_main_option("script_location","alembic"); cfg.set_main_option("sqlalchemy.url",db_url)
+    ac.upgrade(cfg, "007_revision_graph_digest_and_candidate_registration")
+    eng = create_engine(db_url)
+    with eng.begin() as conn:
+        conn.execute(text("INSERT INTO workflows (id,name,status,version,is_active,owner_id,nodes,edges,configuration,tags,created_at,updated_at) VALUES ('wf-cr','CR','active','1.0.0',1,'o1','[]','[]','{}','[]','2026-12-01','2026-12-01')"))
+        for attempt, rid in ((1,"rc1"),(2,"rc2")):
+            conn.execute(text("INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,reserved_at) VALUES (:id,'wf-cr',NULL,NULL,:a,'reserved','2026-12-01')"),{"id":rid,"a":attempt})
+    eng.dispose()
+    ac.upgrade(cfg, "008_recovery_verification_bindings")
+    eng2 = create_engine(db_url)
+    cols = {c["name"] for c in si(eng2).get_columns("workflow_recoveries")}
+    assert "candidate_revision_id" in cols and "verification_status" in cols
+    with eng2.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM workflow_recoveries WHERE workflow_id='wf-cr'")).scalar() == 2
+    eng2.dispose()
+
+
+def test_migration_008_retry_after_duplicate_resolved(tmp_path):
+    """Retrying migration 008 after operator resolves duplicates must succeed."""
+    from alembic import command as ac
+    from alembic.config import Config as AC
+    from sqlalchemy import inspect as si
+    db_file = tmp_path / "retry_recovery.db"
+    db_url = f"sqlite:///{db_file.resolve().as_posix()}"
+    cfg = AC(); cfg.set_main_option("script_location","alembic"); cfg.set_main_option("sqlalchemy.url",db_url)
+    ac.upgrade(cfg, "007_revision_graph_digest_and_candidate_registration")
+    eng = create_engine(db_url)
+    with eng.begin() as conn:
+        conn.execute(text("INSERT INTO workflows (id,name,status,version,is_active,owner_id,nodes,edges,configuration,tags,created_at,updated_at) VALUES ('wf-rr','RR','active','1.0.0',1,'o1','[]','[]','{}','[]','2026-12-01','2026-12-01')"))
+        for rid in ("rr1","rr2"):
+            conn.execute(text("INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,reserved_at) VALUES (:id,'wf-rr',NULL,NULL,1,'reserved','2026-12-01')"),{"id":rid})
+    eng.dispose()
+    with pytest.raises(Exception, match="[Mm]igration 008 aborted|duplicate"):
+        ac.upgrade(cfg, "008_recovery_verification_bindings")
+    eng3 = create_engine(db_url)
+    with eng3.begin() as conn:
+        conn.execute(text("UPDATE workflow_recoveries SET attempt_number=2 WHERE id='rr2'"))
+    eng3.dispose()
+    ac.upgrade(cfg, "008_recovery_verification_bindings")
+    eng4 = create_engine(db_url)
+    cols = {c["name"] for c in si(eng4).get_columns("workflow_recoveries")}
+    assert "candidate_revision_id" in cols
+    with eng4.connect() as conn:
+        rows = conn.execute(text("SELECT id, attempt_number FROM workflow_recoveries WHERE workflow_id='wf-rr' ORDER BY id")).fetchall()
+        assert [(r.id, r.attempt_number) for r in rows] == [("rr1", 1), ("rr2", 2)]
+    eng4.dispose()
+
+
+def _recovery_schema_snapshot(engine):
+    insp = inspect(engine)
+    return {
+        "columns": sorted(c["name"] for c in insp.get_columns("workflow_recoveries")),
+        "indexes": sorted(ix["name"] for ix in insp.get_indexes("workflow_recoveries")),
+        "uniques": sorted(uq["name"] for uq in insp.get_unique_constraints("workflow_recoveries") if uq.get("name")),
+        "fks": sorted(fk["name"] for fk in insp.get_foreign_keys("workflow_recoveries") if fk.get("name")),
+    }
+
+
+def _fk_signature(engine):
+    insp = inspect(engine)
+    sig = []
+    for table in sorted(insp.get_table_names()):
+        if table.startswith("_alembic_tmp_") or table == "alembic_version":
+            continue
+        for fk in insp.get_foreign_keys(table):
+            sig.append((
+                table,
+                tuple(fk.get("constrained_columns") or ()),
+                fk.get("referred_table"),
+                tuple(fk.get("referred_columns") or ()),
+                fk.get("name"),
+                (fk.get("options") or {}).get("ondelete"),
+            ))
+    return sorted(sig, key=repr)
+
+
+def test_migration_008_duplicate_scopes_reject_preserve_history_and_retry(tmp_path):
+    """Historical 007 DB with duplicate recovery-attempt scopes fails fast,
+    preserves every row, leaves no temp tables, and retries cleanly after the
+    operator resolves the duplicate without deleting history."""
+    from alembic import command as ac
+    from alembic.config import Config as AC
+    from sqlalchemy.exc import IntegrityError
+
+    db_file = tmp_path / "dup_history.db"
+    db_url = f"sqlite:///{db_file.resolve().as_posix()}"
+    cfg = AC(); cfg.set_main_option("script_location", "alembic"); cfg.set_main_option("sqlalchemy.url", db_url)
+    ac.upgrade(cfg, "007_revision_graph_digest_and_candidate_registration")
+
+    eng = create_engine(db_url)
+    with eng.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO workflows (id,name,status,version,is_active,owner_id,nodes,edges,configuration,tags,created_at,updated_at) "
+            "VALUES ('wf-hist','Historical','active','1.0.0',1,'owner-1','[]','[]','{}','[]','2026-12-01','2026-12-01')"
+        ))
+        conn.execute(text(
+            "INSERT INTO workflow_revisions (id,workflow_id,revision_number,version,snapshot,change_summary,created_by,is_active,is_verified,created_at) "
+            "VALUES ('rev-hist','wf-hist',1,'1.0.0','{}','initial','tester',1,1,'2026-12-01')"
+        ))
+        conn.execute(text(
+            "INSERT INTO workflow_executions (id,workflow_id,revision_id,status,repair_attempts,started_at) "
+            "VALUES ('exec-hist','wf-hist','rev-hist','FAILED',0,'2026-12-01')"
+        ))
+        for rid, key in (("rec-dup-1", "key-1"), ("rec-dup-2", "key-2")):
+            conn.execute(text(
+                "INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,idempotency_key,reserved_at) "
+                "VALUES (:id,'wf-hist','rev-hist','exec-hist',1,'FAILED',:key,'2026-12-01')"
+            ), {"id": rid, "key": key})
+    eng.dispose()
+
+    eng_before = create_engine(db_url)
+    schema_before = _recovery_schema_snapshot(eng_before)
+    with eng_before.connect() as conn:
+        rows_before = [tuple(r) for r in conn.execute(text("SELECT * FROM workflow_recoveries ORDER BY id")).fetchall()]
+    eng_before.dispose()
+
+    with pytest.raises(Exception, match="Migration 008 aborted"):
+        ac.upgrade(cfg, "008_recovery_verification_bindings")
+
+    eng_after_fail = create_engine(db_url)
+    assert not [t for t in inspect(eng_after_fail).get_table_names() if t.startswith("_alembic_tmp_")]
+    assert _recovery_schema_snapshot(eng_after_fail) == schema_before
+    with eng_after_fail.connect() as conn:
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "007_revision_graph_digest_and_candidate_registration"
+        rows_after_fail = [tuple(r) for r in conn.execute(text("SELECT * FROM workflow_recoveries ORDER BY id")).fetchall()]
+        assert rows_after_fail == rows_before
+        assert conn.execute(text("SELECT COUNT(*) FROM workflow_recoveries")).scalar() == 2
+    eng_after_fail.dispose()
+
+    # Operator resolves the duplicate scope by assigning the next attempt number.
+    eng_fix = create_engine(db_url)
+    with eng_fix.begin() as conn:
+        conn.execute(text("UPDATE workflow_recoveries SET attempt_number=2 WHERE id='rec-dup-2'"))
+    eng_fix.dispose()
+
+    ac.upgrade(cfg, "008_recovery_verification_bindings")
+
+    eng_final = create_engine(db_url)
+    assert not [t for t in inspect(eng_final).get_table_names() if t.startswith("_alembic_tmp_")]
+    with eng_final.connect() as conn:
+        rows = conn.execute(text(
+            "SELECT id, workflow_id, revision_id, execution_id, attempt_number, status, idempotency_key "
+            "FROM workflow_recoveries ORDER BY id"
+        )).fetchall()
+        assert len(rows) == 2
+        assert rows[0].id == "rec-dup-1" and rows[0].attempt_number == 1
+        assert rows[1].id == "rec-dup-2" and rows[1].attempt_number == 2
+        assert rows[0].idempotency_key == "key-1" and rows[1].idempotency_key == "key-2"
+        with pytest.raises(IntegrityError):
+            conn.execute(text(
+                "INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,reserved_at) "
+                "VALUES ('rec-dup-3','wf-hist','rev-hist','exec-hist',1,'reserved','2026-12-01')"
+            ))
+            conn.commit()
+    eng_final.dispose()
+
+
+def _create_existing_m2_baseline_schema(engine):
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE requirement_baselines ("
+            "baseline_id VARCHAR(64) PRIMARY KEY, baseline_digest VARCHAR(64) NOT NULL UNIQUE, "
+            "source_text_digest VARCHAR(64) NOT NULL, clarification_fingerprint VARCHAR(64) NOT NULL, "
+            "parent_baseline_id VARCHAR(64), original_text TEXT NOT NULL, project_objective TEXT NOT NULL, "
+            "clarification_answers JSON NOT NULL, requirements_json JSON NOT NULL, "
+            "acceptance_criteria_json JSON NOT NULL, edge_cases_json JSON NOT NULL, "
+            "test_scenarios_json JSON NOT NULL, plan_snapshot_json JSON NOT NULL, "
+            "created_at DATETIME NOT NULL)"
+        ))
+        conn.execute(text("CREATE INDEX ix_requirement_baselines_baseline_id ON requirement_baselines (baseline_id)"))
+        conn.execute(text("CREATE INDEX ix_m2_custom_baseline_text ON requirement_baselines (source_text_digest)"))
+        conn.execute(text(
+            "CREATE TABLE workflow_baseline_bindings ("
+            "id VARCHAR(36) PRIMARY KEY, workflow_id VARCHAR(64) NOT NULL, "
+            "revision_id VARCHAR(64) NOT NULL, baseline_id VARCHAR(64) NOT NULL, "
+            "baseline_digest VARCHAR(64) NOT NULL, bound_at DATETIME NOT NULL)"
+        ))
+        conn.execute(text("CREATE UNIQUE INDEX ix_wf_baseline_binding_unique ON workflow_baseline_bindings (workflow_id, revision_id)"))
+        conn.execute(text(
+            "INSERT INTO requirement_baselines VALUES ('bl-m2-1', :d, :d, :d, NULL, "
+            "'Existing M2 text', 'Existing M2 objective', '{}', '{}', '[]', '[]', '[]', '{}', '2026-12-01')"
+        ), {"d": "a" * 64})
+        conn.execute(text(
+            "INSERT INTO workflow_baseline_bindings VALUES ('bind-m2-1', 'wf-hist', 'rev-hist', 'bl-m2-1', :d, '2026-12-01')"
+        ), {"d": "a" * 64})
+
+
+def test_migration_009_populated_roundtrip_preserves_m2_data_indexes_and_fks(tmp_path):
+    """Populated SQLite 009 downgrade must not fail with 'no such column:
+    owner_principal_id'; M2 data, pre-existing indexes, revision data, and FKs
+    survive upgrade + downgrade + re-upgrade with no temp tables."""
+    from alembic import command as ac
+    from alembic.config import Config as AC
+
+    db_file = tmp_path / "populated_roundtrip.db"
+    db_url = f"sqlite:///{db_file.resolve().as_posix()}"
+    cfg = AC(); cfg.set_main_option("script_location", "alembic"); cfg.set_main_option("sqlalchemy.url", db_url)
+    ac.upgrade(cfg, "007_revision_graph_digest_and_candidate_registration")
+
+    eng = create_engine(db_url)
+    with eng.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO workflows (id,name,status,version,is_active,owner_id,nodes,edges,configuration,tags,created_at,updated_at) "
+            "VALUES ('wf-hist','Historical','active','1.0.0',1,'owner-1','[]','[]','{}','[]','2026-12-01','2026-12-01')"
+        ))
+        conn.execute(text(
+            "INSERT INTO workflow_revisions (id,workflow_id,revision_number,version,snapshot,change_summary,created_by,is_active,is_verified,created_at) "
+            "VALUES ('rev-hist','wf-hist',1,'1.0.0','{\"rev\":\"hist\"}','initial','tester',1,1,'2026-12-01')"
+        ))
+        conn.execute(text(
+            "INSERT INTO workflow_executions (id,workflow_id,revision_id,status,repair_attempts,started_at) "
+            "VALUES ('exec-hist','wf-hist','rev-hist','FAILED',0,'2026-12-01')"
+        ))
+        conn.execute(text(
+            "INSERT INTO workflow_recoveries (id,workflow_id,revision_id,execution_id,attempt_number,status,idempotency_key,reserved_at) "
+            "VALUES ('rec-hist','wf-hist','rev-hist','exec-hist',1,'FAILED','key-hist','2026-12-01')"
+        ))
+    _create_existing_m2_baseline_schema(eng)
+    eng.dispose()
+
+    ac.upgrade(cfg, "008_recovery_verification_bindings")
+
+    eng_pre = create_engine(db_url)
+    insp_pre = inspect(eng_pre)
+    pre_baseline_cols = {c["name"] for c in insp_pre.get_columns("requirement_baselines")}
+    pre_binding_cols = {c["name"] for c in insp_pre.get_columns("workflow_baseline_bindings")}
+    pre_baseline_indexes = {ix["name"] for ix in insp_pre.get_indexes("requirement_baselines")}
+    pre_binding_indexes = {ix["name"] for ix in insp_pre.get_indexes("workflow_baseline_bindings")}
+    pre_fks = _fk_signature(eng_pre)
+    pre_baseline_select = "SELECT " + ", ".join(sorted(pre_baseline_cols)) + " FROM requirement_baselines ORDER BY baseline_id"
+    pre_binding_select = "SELECT " + ", ".join(sorted(pre_binding_cols)) + " FROM workflow_baseline_bindings ORDER BY id"
+    with eng_pre.connect() as conn:
+        pre_baseline_rows = [tuple(r) for r in conn.execute(text(pre_baseline_select)).fetchall()]
+        pre_binding_rows = [tuple(r) for r in conn.execute(text(pre_binding_select)).fetchall()]
+        pre_revision_row = tuple(conn.execute(text(
+            "SELECT id, workflow_id, revision_number, version, snapshot, change_summary, created_by, is_active, is_verified, created_at "
+            "FROM workflow_revisions WHERE id='rev-hist'"
+        )).fetchone())
+    eng_pre.dispose()
+
+    ac.upgrade(cfg, "head")
+
+    eng_up = create_engine(db_url)
+    insp_up = inspect(eng_up)
+    assert "owner_principal_id" in {c["name"] for c in insp_up.get_columns("requirement_baselines")}
+    assert "owner_principal_id" in {c["name"] for c in insp_up.get_columns("workflow_baseline_bindings")}
+    rev_cols_up = {c["name"] for c in insp_up.get_columns("workflow_revisions")}
+    assert {"baseline_id", "baseline_digest"}.issubset(rev_cols_up)
+    assert {"ix_workflow_revisions_baseline_id", "ix_workflow_revisions_baseline_digest"}.issubset(
+        {ix["name"] for ix in insp_up.get_indexes("workflow_revisions")}
+    )
+    assert not [t for t in insp_up.get_table_names() if t.startswith("_alembic_tmp_")]
+    assert _fk_signature(eng_up) == pre_fks
+    with eng_up.connect() as conn:
+        assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
+        assert [tuple(r) for r in conn.execute(text(pre_baseline_select)).fetchall()] == pre_baseline_rows
+        assert [tuple(r) for r in conn.execute(text(pre_binding_select)).fetchall()] == pre_binding_rows
+        conn.execute(text("UPDATE workflow_revisions SET baseline_id='bl-m2-1', baseline_digest=:d WHERE id='rev-hist'"), {"d": "b" * 64})
+        conn.execute(text("UPDATE requirement_baselines SET owner_principal_id='owner-1' WHERE baseline_id='bl-m2-1'"))
+        conn.execute(text("UPDATE workflow_baseline_bindings SET owner_principal_id='owner-1' WHERE id='bind-m2-1'"))
+        conn.commit()
+    eng_up.dispose()
+
+    ac.downgrade(cfg, "008_recovery_verification_bindings")
+
+    eng_down = create_engine(db_url)
+    insp_down = inspect(eng_down)
+    tables_down = set(insp_down.get_table_names())
+    assert {"requirement_baselines", "workflow_baseline_bindings", "workflow_revisions", "alembic_version"}.issubset(tables_down)
+    assert "alembic_baseline_009_created" not in tables_down
+    assert not [t for t in tables_down if t.startswith("_alembic_tmp_")]
+    assert {c["name"] for c in insp_down.get_columns("requirement_baselines")} == pre_baseline_cols
+    assert {c["name"] for c in insp_down.get_columns("workflow_baseline_bindings")} == pre_binding_cols
+    assert {ix["name"] for ix in insp_down.get_indexes("requirement_baselines")} == pre_baseline_indexes
+    assert {ix["name"] for ix in insp_down.get_indexes("workflow_baseline_bindings")} == pre_binding_indexes
+    rev_cols_down = {c["name"] for c in insp_down.get_columns("workflow_revisions")}
+    assert "baseline_id" not in rev_cols_down and "baseline_digest" not in rev_cols_down
+    assert not ({"ix_workflow_revisions_baseline_id", "ix_workflow_revisions_baseline_digest"} & {ix["name"] for ix in insp_down.get_indexes("workflow_revisions")})
+    assert _fk_signature(eng_down) == pre_fks
+    with eng_down.connect() as conn:
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "008_recovery_verification_bindings"
+        assert [tuple(r) for r in conn.execute(text(pre_baseline_select)).fetchall()] == pre_baseline_rows
+        assert [tuple(r) for r in conn.execute(text(pre_binding_select)).fetchall()] == pre_binding_rows
+        assert tuple(conn.execute(text(
+            "SELECT id, workflow_id, revision_number, version, snapshot, change_summary, created_by, is_active, is_verified, created_at "
+            "FROM workflow_revisions WHERE id='rev-hist'"
+        )).fetchone()) == pre_revision_row
+        assert conn.execute(text("SELECT COUNT(*) FROM workflow_recoveries WHERE id='rec-hist'")).scalar() == 1
+        assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
+    eng_down.dispose()
+
+    ac.upgrade(cfg, "009_baseline_authoritative_binding")
+
+    eng_re = create_engine(db_url)
+    insp_re = inspect(eng_re)
+    assert "owner_principal_id" in {c["name"] for c in insp_re.get_columns("requirement_baselines")}
+    assert "owner_principal_id" in {c["name"] for c in insp_re.get_columns("workflow_baseline_bindings")}
+    assert {"baseline_id", "baseline_digest"}.issubset({c["name"] for c in insp_re.get_columns("workflow_revisions")})
+    assert not [t for t in insp_re.get_table_names() if t.startswith("_alembic_tmp_")]
+    assert _fk_signature(eng_re) == pre_fks
+    with eng_re.connect() as conn:
+        assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
+        assert conn.execute(text("SELECT COUNT(*) FROM requirement_baselines")).scalar() == 1
+        assert conn.execute(text("SELECT COUNT(*) FROM workflow_baseline_bindings")).scalar() == 1
+        assert conn.execute(text("SELECT COUNT(*) FROM workflow_recoveries WHERE id='rec-hist'")).scalar() == 1
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "009_baseline_authoritative_binding"
+    eng_re.dispose()
+
+
+def test_migration_009_preserves_existing_m2_baseline_schema_and_data(tmp_path):
+    """Migration 009 must add to an existing M2 baseline schema without duplicates."""
+    from alembic import command as ac
+    from alembic.config import Config as AC
+
+    db_file = tmp_path / "m2_existing.db"
+    db_url = f"sqlite:///{db_file.resolve().as_posix()}"
+    cfg = AC()
+    cfg.set_main_option("script_location", "alembic")
+    cfg.set_main_option("sqlalchemy.url", db_url)
+    ac.upgrade(cfg, "008_recovery_verification_bindings")
+
+    eng = create_engine(db_url)
+    with eng.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE requirement_baselines ("
+            "baseline_id VARCHAR(64) PRIMARY KEY, baseline_digest VARCHAR(64) NOT NULL UNIQUE, "
+            "source_text_digest VARCHAR(64) NOT NULL, clarification_fingerprint VARCHAR(64) NOT NULL, "
+            "parent_baseline_id VARCHAR(64), original_text TEXT NOT NULL, project_objective TEXT NOT NULL, "
+            "clarification_answers JSON NOT NULL, requirements_json JSON NOT NULL, "
+            "acceptance_criteria_json JSON NOT NULL, edge_cases_json JSON NOT NULL, "
+            "test_scenarios_json JSON NOT NULL, plan_snapshot_json JSON NOT NULL, "
+            "created_at DATETIME NOT NULL)"
+        ))
+        conn.execute(text(
+            "CREATE INDEX ix_requirement_baselines_baseline_id ON requirement_baselines (baseline_id)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE workflow_baseline_bindings ("
+            "id VARCHAR(36) PRIMARY KEY, workflow_id VARCHAR(64) NOT NULL, "
+            "revision_id VARCHAR(64) NOT NULL, baseline_id VARCHAR(64) NOT NULL, "
+            "baseline_digest VARCHAR(64) NOT NULL, bound_at DATETIME NOT NULL)"
+        ))
+        conn.execute(text(
+            "CREATE UNIQUE INDEX ix_wf_baseline_binding_unique ON workflow_baseline_bindings (workflow_id, revision_id)"
+        ))
+        conn.execute(text(
+            "INSERT INTO requirement_baselines VALUES ('bl-1111111111111111', :d, :d, :d, NULL, "
+            "'Existing text', 'Existing objective', '{}', '{}', '[]', '[]', '[]', '{}', '2026-12-01')"
+        ), {"d": "a" * 64})
+        conn.execute(text(
+            "INSERT INTO workflow_baseline_bindings VALUES "
+            "('bind-1', 'wf-existing', 'rev-existing', 'bl-1111111111111111', :d, '2026-12-01')"
+        ), {"d": "a" * 64})
+    eng.dispose()
+
+    ac.upgrade(cfg, "head")
+    eng2 = create_engine(db_url)
+    cols = {c["name"] for c in inspect(eng2).get_columns("requirement_baselines")}
+    assert "owner_principal_id" in cols
+    with eng2.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM requirement_baselines")).scalar() == 1
+        assert conn.execute(text("SELECT COUNT(*) FROM workflow_baseline_bindings")).scalar() == 1
+    eng2.dispose()
+
+    ac.downgrade(cfg, "008_recovery_verification_bindings")
+    eng3 = create_engine(db_url)
+    tables = set(inspect(eng3).get_table_names())
+    assert {"requirement_baselines", "workflow_baseline_bindings"}.issubset(tables)
+    assert "owner_principal_id" not in {
+        c["name"] for c in inspect(eng3).get_columns("requirement_baselines")
+    }
+    with eng3.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM requirement_baselines")).scalar() == 1
+        assert conn.execute(text("SELECT COUNT(*) FROM workflow_baseline_bindings")).scalar() == 1
+    eng3.dispose()

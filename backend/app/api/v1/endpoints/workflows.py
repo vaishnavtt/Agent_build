@@ -1,4 +1,4 @@
-from typing import List, Optional
+﻿from typing import List, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
@@ -6,7 +6,9 @@ from sqlalchemy.orm import Session
 from app.core.security import (
     PERM_EXECUTION_READ,
     PERM_EXECUTION_WRITE,
+    PERM_REVISION_PROMOTE,
     PERM_REVISION_READ,
+    PERM_REVISION_RESTORE,
     PERM_WORKFLOW_DELETE,
     PERM_WORKFLOW_READ,
     PERM_WORKFLOW_VALIDATE,
@@ -19,17 +21,23 @@ from app.schemas.workflow import (
     ExecutionClaimOutcome,
     ExecutionClaimRequest,
     ExecutionClaimResponse,
+    WorkflowCandidateRevisionCreate,
     WorkflowCreate,
     WorkflowExecutionCreate,
     WorkflowExecutionRead,
     WorkflowRead,
+    WorkflowRevisionPromoteRequest,
     WorkflowRevisionRead,
+    WorkflowRevisionRestoreRequest,
     WorkflowUpdate,
     WorkflowValidateRequest,
     WorkflowValidateResponse,
 )
+from app.services.requirement_baseline_service import BaselineAuthorizationError
 from app.services.workflow_service import (
     IdempotencyConflictError,
+    RevisionConflictError,
+    RevisionEligibilityError,
     WorkflowService,
 )
 
@@ -73,7 +81,14 @@ def create_workflow(
     principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_WRITE)),
 ) -> WorkflowRead:
     service = WorkflowService(db)
-    return service.create_workflow(workflow_in, creator_id=principal.principal_id)
+    try:
+        return service.create_workflow(
+            workflow_in, creator_id=principal.principal_id, principal=principal
+        )
+    except RevisionEligibilityError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    except BaselineAuthorizationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
 
 
 @router.get(
@@ -107,9 +122,20 @@ def update_workflow(
 ) -> WorkflowRead:
     service = WorkflowService(db)
     service.authorize_workflow(workflow_id, principal)
-    workflow = service.update_workflow(
-        workflow_id, workflow_in, modifier_id=principal.principal_id
-    )
+    try:
+        workflow = service.update_workflow(
+            workflow_id,
+            workflow_in,
+            modifier_id=principal.principal_id,
+            principal=principal,
+            expected_active_revision_id=workflow_in.expected_active_revision_id,
+        )
+    except RevisionConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    except RevisionEligibilityError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    except BaselineAuthorizationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
     if not workflow:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -155,6 +181,52 @@ def list_workflow_revisions(
     service = WorkflowService(db)
     service.authorize_workflow(workflow_id, principal, include_inactive=True)
     return service.list_revisions(workflow_id)
+
+
+@router.post(
+    "/{workflow_id}/revisions/candidate",
+    response_model=WorkflowRevisionRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Register Candidate Revision",
+    description="Persistently register an isolated candidate revision without altering the active workflow revision.",
+)
+def register_candidate_revision(
+    workflow_id: str,
+    candidate_in: WorkflowCandidateRevisionCreate,
+    db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_WRITE)),
+) -> WorkflowRevisionRead:
+    service = WorkflowService(db)
+    try:
+        return service.register_candidate_revision(
+            workflow_id, candidate_in, principal=principal
+        )
+    except RevisionEligibilityError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    except BaselineAuthorizationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
+
+
+@router.get(
+    "/{workflow_id}/revisions/last-working",
+    response_model=WorkflowRevisionRead,
+    status_code=status.HTTP_200_OK,
+    summary="Get Last Working Revision",
+)
+def get_last_working_revision(
+    workflow_id: str,
+    db: Session = Depends(get_db),
+    principal: VerifiedPrincipal = Depends(require_permission(PERM_REVISION_READ)),
+) -> WorkflowRevisionRead:
+    service = WorkflowService(db)
+    service.authorize_workflow(workflow_id, principal, include_inactive=True)
+    rev = service.get_last_working_revision(workflow_id)
+    if not rev:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No verified working revision found for workflow '{workflow_id}'.",
+        )
+    return rev
 
 
 @router.get(

@@ -898,6 +898,7 @@ def test_historical_null_graph_digest_withheld_from_strict_paths(db_env):
     session = SessionLocal()
     try:
         rev = session.query(WorkflowRevisionModel).filter_by(id=prod_rev).one()
+        source_snapshot = copy.deepcopy(rev.snapshot)
         rev.graph_digest = None
         session.commit()
     finally:
@@ -908,12 +909,15 @@ def test_historical_null_graph_digest_withheld_from_strict_paths(db_env):
     result = run_production(SessionLocal, alice, workflow_id, prod_rev, "legacy-k", {"in1": "legacy"})
     assert result.status == "SUCCESS"
 
-    # Candidate registration sourced from it is withheld (strict digest).
+    # Candidate registration sourced from it is withheld (strict digest), even
+    # when the candidate snapshot is otherwise an exact copy of the source and
+    # therefore has no baseline-metadata mismatch to reject it for.
     from fastapi import HTTPException
 
     with pytest.raises(HTTPException) as excinfo:
-        register_candidate(SessionLocal, alice, workflow_id, prod_rev, graph_snapshot(workflow_id))
+        register_candidate(SessionLocal, alice, workflow_id, prod_rev, source_snapshot)
     assert excinfo.value.status_code == 409
+    assert "graph_digest" in str(excinfo.value.detail)
 
 
 def test_unsafe_llm_proposal_rejected_deterministically():
