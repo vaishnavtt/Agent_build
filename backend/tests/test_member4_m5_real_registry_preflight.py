@@ -39,6 +39,41 @@ from app.services.testing.registered_case_registry import RegisteredTestCaseLook
 from app.services.workflow_service import WorkflowService
 from tests.conftest import make_test_principal
 
+
+class RevisionAwareRegistryLookup:
+    """Mirror the published M5 branch definition-revision context field.
+
+    The base M5 registry context does not yet carry ``definition_revision_id``.
+    This wrapper copies the authoritative ``BaselineTest`` revision from the
+    registered baseline, matching
+    ``origin/integration/member5-definition-revision`` (63c9cda). The real M5
+    registry still performs every resolution check.
+    """
+
+    def __init__(self, inner, registered):
+        self.inner = inner
+        self._registered = registered
+
+    def resolve_registered_case(self, principal, scope, **kwargs):
+        from types import SimpleNamespace
+
+        context = self.inner.resolve_registered_case(principal, scope, **kwargs)
+        if context is None:
+            return None
+        matches = [
+            definition
+            for definition in self._registered.definitions
+            if definition.case.test_case_id == context.case_id
+            and definition.digest == context.definition_digest
+        ]
+        data = dict(vars(context))
+        if len(matches) == 1:
+            data["definition_revision_id"] = matches[0].reference.definition_revision_id
+        return SimpleNamespace(**data)
+
+    def get_registered_case(self, *args, **kwargs):
+        return self.resolve_registered_case(*args, **kwargs)
+
 BASELINE_ID = "bl-0123456789abcdef"
 BASELINE_DIGEST = "a" * 64
 PAYLOAD = {"in1": "മലയാളം-🚀"}
@@ -131,7 +166,8 @@ def seeded(db_env):
     registered = RegisteredVerificationBaseline(
         owner.principal_id, baseline, (BASELINE_ID, BASELINE_DIGEST), (definition,)
     )
-    lookup = RegisteredTestCaseLookup(HostBaselineSource(registered, scope))
+    raw_lookup = RegisteredTestCaseLookup(HostBaselineSource(registered, scope))
+    lookup = RevisionAwareRegistryLookup(raw_lookup, registered)
     return owner, scope, definition, lookup
 
 
@@ -161,6 +197,18 @@ def test_real_registry_resolution_success(seeded):
     assert context.input_payload == PAYLOAD
     assert context.input_digest == _input_digest(PAYLOAD)
     assert context.typed_assertions == tuple(definition.case.typed_assertions)
+    assert context.definition_revision_id == definition.reference.definition_revision_id
+
+
+def test_real_registry_base_context_without_revision_fails_closed(seeded):
+    owner, scope, definition, lookup = seeded
+    with pytest.raises(ReceiptIntegrityError, match="incomplete|revision"):
+        _resolve(
+            lookup.inner,
+            owner,
+            scope,
+            definition_digest=definition.digest,
+        )
 
 
 def test_real_registry_missing_case_fails_closed(seeded):
