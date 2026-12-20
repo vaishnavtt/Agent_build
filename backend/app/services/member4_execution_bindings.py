@@ -475,6 +475,11 @@ class M1ExecutionReceiptStore:
                 "The authorized baseline association is inconsistent."
             )
 
+        # M1 35b7a1f does not reject explicitly contradictory baseline_id /
+        # baseline_digest values. M4 passes only the authorized revision pair
+        # and verifies the persisted row before returning; a minimal M1
+        # transactional rejection was requested for direct callers.
+
         try:
             response = claim_execution(
                 workflow_id=workflow_id,

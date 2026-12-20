@@ -2,10 +2,10 @@
 
 The strict service double below mirrors the exact Member 1 checkpoint
 ``35b7a1fa4c9585dc4b9aa65ebbf90ef467d57c52`` callable names, keyword-only
-arguments and persisted row fields. The published M4 branch is based on common
-``332e9c50b59cc2e3216377ff0268f174e50a3423`` and does not contain M1's draft
-migration 010; database-backed acceptance against the real M1 service and M5
-Stage 8 registry is run in an isolated combined integration worktree.
+arguments and persisted row fields. The Phase 3 integration branch is based on
+published M4 checkpoint ``a9c72042161a6b279c47c05cd0d5f72f43b1b756`` with M1
+``35b7a1f`` merged. Actual database-backed M1 persistence tests live in
+``test_member4_m1_registered_case_provider.py``.
 """
 
 import asyncio
