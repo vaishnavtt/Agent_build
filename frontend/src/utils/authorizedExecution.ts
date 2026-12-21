@@ -1,6 +1,6 @@
 import { fetchWithApiSession } from './apiSession';
 import type { Edge, Node } from '@xyflow/react';
-import { decodeGeneratedWorkflow, decodeRequirementsBaseline, serializeWorkflowEdge, type RequirementsBaseline } from './workflowGeneration';
+import { decodeGeneratedWorkflow, decodeRequirementsBaseline, serializeWorkflowEdge, type RequirementsBaseline, type WorkflowMetadata } from './workflowGeneration';
 
 export type SavedRevision = { workflow_id: string; workflow_revision_id: string; graph_digest: string };
 export type RunIntent = { revision: SavedRevision; inputs: Record<string, unknown>; key: string };
@@ -131,6 +131,52 @@ function editorGraph(name: string, nodes: Node[], edges: Edge[]) {
   };
 }
 
+export async function createBoundWorkflow(
+  metadata: WorkflowMetadata,
+  baseline: RequirementsBaseline,
+  name: string,
+  nodes: Node[],
+  edges: Edge[],
+  signal: AbortSignal,
+) {
+  const expected = decodeRequirementsBaseline(baseline);
+  // Older deployments ignore an unknown baseline field on POST. Check the
+  // served create DTO before sending any request that could write a workflow.
+  const specResponse = await fetch('/openapi.json', { signal, credentials: 'same-origin', cache: 'no-store' });
+  const spec = specResponse.ok ? await specResponse.json() : undefined;
+  const create = spec?.paths?.['/api/v1/workflows']?.post;
+  const ref = create?.requestBody?.content?.['application/json']?.schema?.$ref;
+  const schemaName = typeof ref === 'string' && /^#\/components\/schemas\/[^/]+$/.test(ref) ? ref.split('/').at(-1) : undefined;
+  if (!schemaName || !Object.hasOwn(spec?.components?.schemas?.[schemaName]?.properties ?? {}, 'requirements_baseline')) {
+    throw new Error('Authoritative baseline creation is unavailable on this server.');
+  }
+  const graph = editorGraph(name, nodes, edges);
+  const { description, version, tags, configuration } = metadata;
+  const fields = { description, version, tags, configuration };
+  const matchesBaseline = (value: RequirementsBaseline | undefined) =>
+    value?.baseline_id === expected.baseline_id && value?.baseline_digest === expected.baseline_digest;
+  signal.throwIfAborted();
+  const created = await request('/workflows', {
+    method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...graph, ...fields, requirements_baseline: expected }),
+  });
+  if (typeof created?.id !== 'string' || !created.id.trim() ||
+      typeof created.active_revision_id !== 'string' || !created.active_revision_id.trim() || !matchesBaseline(created.requirements_baseline == null ? undefined : decodeRequirementsBaseline(created.requirements_baseline))) {
+    throw new Error('The server did not confirm a new workflow. Check saved workflows before retrying.');
+  }
+  signal.throwIfAborted();
+  const stored = await openSavedRevision(created.id, signal);
+  const snapshot = stored.snapshot;
+  if (stored.revision.workflow_revision_id !== created.active_revision_id ||
+      !matchesBaseline(stored.projectedBaseline) ||
+      stableJson(editorGraph(snapshot.name, snapshot.nodes, snapshot.edges)) !== stableJson(graph) ||
+      Object.entries(fields).some(([key, value]) => value !== undefined &&
+        stableJson(snapshot.metadata[key as keyof WorkflowMetadata]) !== stableJson(value))) {
+    throw new Error('The created revision could not be verified. Check saved workflows before retrying.');
+  }
+  signal.throwIfAborted();
+  return stored.revision;
+}
 export async function saveBoundRevision(
   revision: SavedRevision,
   baseline: RequirementsBaseline,

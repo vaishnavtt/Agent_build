@@ -20,11 +20,12 @@ const graph = {
 let server;
 let openSavedRevision;
 let saveBoundRevision;
+let createBoundWorkflow;
 test.before(async () => {
   server = await createServer({
     server: { middlewareMode: true }, appType: 'custom', optimizeDeps: { noDiscovery: true },
   });
-  ({ openSavedRevision, saveBoundRevision } = await server.ssrLoadModule('/src/utils/authorizedExecution.ts'));
+  ({ openSavedRevision, saveBoundRevision, createBoundWorkflow } = await server.ssrLoadModule('/src/utils/authorizedExecution.ts'));
 });
 test.after(async () => server?.close());
 
@@ -162,5 +163,50 @@ for (const [label, options, message, writes] of [
     const harness = boundSaveHarness(t, options);
     await assert.rejects(harness.save(), message);
     assert.equal(harness.writes.length, writes);
+  });
+}
+
+for (const scenario of ['success', 'unsupported', 'denied', 'wrong baseline', 'wrong revision', 'graph drift']) {
+  test('bound Create verifies authoritative readback: ' + scenario, async t => {
+    const calls = [];
+    const headers = { id: 'workflow-1', active_revision_id: 'revision-1', requirements_baseline: baseline };
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      calls.push(url);
+      if (url === '/openapi.json') {
+        return Response.json({
+          paths: { '/api/v1/workflows': { post: { requestBody: { content: {
+            'application/json': { schema: { $ref: '#/components/schemas/WorkflowCreate' } },
+          } } } } },
+          components: { schemas: { WorkflowCreate: { properties: scenario === 'unsupported' ? {} : { requirements_baseline: {} } } } },
+        });
+      }
+      if (init.method === 'POST') {
+        const payload = JSON.parse(init.body);
+        assert.deepEqual(payload.requirements_baseline, baseline);
+        assert.equal('id' in payload, false);
+        assert.deepEqual(payload.edges, graph.edges);
+        if (scenario === 'denied') return Response.json({}, { status: 403 });
+        return Response.json(scenario === 'wrong revision' ? { ...headers, active_revision_id: 'other' } : headers);
+      }
+      if (url.endsWith('/revisions/revision-1')) {
+        return Response.json({
+          id: 'revision-1', workflow_id: 'workflow-1', is_active: true, is_candidate: false,
+          graph_digest: 'b'.repeat(64),
+          requirements_baseline: scenario === 'wrong baseline' ? other : baseline,
+          snapshot: scenario === 'graph drift' ? { ...graph, edges: [] } : graph,
+        });
+      }
+      return Response.json(headers);
+    });
+    const nodes = graph.nodes.map(n => ({ id: n.id, position: n.position, data: { ...n, label: n.name, componentType: n.type } }));
+    const edges = graph.edges.map(e => ({ ...e, data: { condition: e.condition } }));
+    const run = createBoundWorkflow({ version: '1.2.3' }, baseline, 'Echo', nodes, edges, new AbortController().signal);
+    if (scenario === 'success') {
+      assert.equal((await run).workflow_revision_id, 'revision-1');
+      assert.equal(calls.length, 4);
+    } else {
+      await assert.rejects(run, /unavailable|denied|baseline|verified/i);
+      assert.equal(calls.length, scenario === 'unsupported' ? 1 : scenario === 'denied' ? 2 : 4);
+    }
   });
 }

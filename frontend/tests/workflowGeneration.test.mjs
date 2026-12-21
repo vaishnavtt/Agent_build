@@ -322,12 +322,13 @@ test('new baseline-bound editor Save does not create an unbound workflow or fall
   const calls = [];
   globalThis.fetch = (...args) => {
     calls.push(args[0]);
+    if (args[0] === '/openapi.json') return Promise.resolve(Response.json({ paths: {} }));
     return previousFetch(...args);
   };
   await React.act(() => harness.current().saveEditorWorkflow());
-  assert.deepEqual(calls, []);
+  assert.deepEqual(calls, ['/openapi.json']);
   assert.equal(localStorage.getItem('agentforge_active_workflow'), null);
-  assert.match(harness.current().toasts.at(-1).title, /Authoritative Save Unavailable/);
+  assert.match(harness.current().toasts.at(-1).title, /Authoritative Save Unconfirmed/);
 });
 
 for (const action of ['edit', 'switch']) {
