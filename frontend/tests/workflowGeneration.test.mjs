@@ -404,7 +404,7 @@ for (const action of ['edit', 'switch']) {
   });
 }
 
-for (const failure of ['readback', 'lost response', 'validation', 'unauthorized', 'unsupported configuration']) {
+for (const failure of ['readback', 'lost response', 'POST unavailable', 'validation', 'unauthorized', 'unsupported configuration', 'double click', 'workflow switch']) {
   test('uncertain Create reconciles safely after ' + failure, async t => {
     const harness = await mount(t, () => ok());
     const previousFetch = globalThis.fetch;
@@ -413,7 +413,11 @@ for (const failure of ['readback', 'lost response', 'validation', 'unauthorized'
     let readbacks = 0;
     let committed = 0;
     let submitted;
-    let readFailure = failure === 'readback' ? 503 : failure === 'unauthorized' ? 403 : 0;
+    let readFailure = ['readback', 'workflow switch'].includes(failure) ? 503 : failure === 'unauthorized' ? 403 : 0;
+    let reportPost;
+    let releasePost;
+    const postStarted = new Promise(resolve => { reportPost = resolve; });
+    const pendingPost = new Promise(resolve => { releasePost = resolve; });
     const workflow = { id: 'created', active_revision_id: 'revision-1', requirements_baseline: pair };
     const capability = {
       paths: { '/api/v1/workflows': { post: { requestBody: { content: {
@@ -431,6 +435,11 @@ for (const failure of ['readback', 'lost response', 'validation', 'unauthorized'
         committed++;
         submitted = JSON.parse(init.body);
         if (failure === 'lost response') throw new TypeError('The response was lost');
+        if (failure === 'POST unavailable') return Response.json({}, { status: 503 });
+        if (failure === 'double click') {
+          reportPost();
+          await pendingPost;
+        }
         return Response.json(workflow, { status: 201 });
       }
       if (url === '/api/v1/workflows/created') {
@@ -447,6 +456,20 @@ for (const failure of ['readback', 'lost response', 'validation', 'unauthorized'
       }
       return previousFetch(url, init);
     };
+    if (failure === 'double click') {
+      let save;
+      try {
+        await React.act(async () => { save = harness.current().saveEditorWorkflow(); await postStarted; });
+        await React.act(() => harness.current().saveEditorWorkflow());
+        assert.equal(writes, 1);
+        assert.equal(harness.current().activeRevision, null);
+      } finally {
+        await React.act(async () => { releasePost(); await save; });
+      }
+      assert.equal(writes, 1);
+      assert.equal(harness.current().activeRevision.workflow_revision_id, 'revision-1');
+      return;
+    }
     await React.act(() => harness.current().saveEditorWorkflow());
     assert.equal(harness.current().activeRevision, null);
     if (failure === 'unsupported configuration') {
@@ -456,6 +479,20 @@ for (const failure of ['readback', 'lost response', 'validation', 'unauthorized'
       return;
     }
     assert.equal(committed, failure === 'validation' ? 0 : 1);
+    if (failure === 'workflow switch') {
+      await React.act(() => harness.current().generateFromOfficialPlan({ ...pair, original_text: 'Other draft' }));
+      await React.act(async () => harness.current().setActiveAgentName('Other unsaved canvas'));
+      readFailure = 0;
+      await React.act(() => harness.current().saveEditorWorkflow());
+      assert.equal(writes, 1);
+      assert.equal(harness.current().activeAgentName, 'Other unsaved canvas');
+      assert.equal(harness.current().activeRevision, null);
+      assert.match(harness.current().toasts.at(-1).description, /Open saved workflow created/);
+      await React.act(() => harness.current().openAuthorizedWorkflow('created'));
+      assert.equal(harness.current().activeRevision.workflow_revision_id, 'revision-1');
+      assert.equal(writes, 1);
+      return;
+    }
     await React.act(async () => harness.current().setActiveAgentName('Newer unsaved edit'));
     if (failure === 'unauthorized') {
       await React.act(() => harness.current().saveEditorWorkflow());
@@ -467,7 +504,7 @@ for (const failure of ['readback', 'lost response', 'validation', 'unauthorized'
     assert.equal(committed, 1);
     assert.equal(writes, failure === 'validation' ? 2 : 1);
     assert.equal(harness.current().activeAgentName, 'Newer unsaved edit');
-    if (failure === 'lost response') {
+    if (failure === 'lost response' || failure === 'POST unavailable') {
       assert.equal(readbacks, 0);
       assert.equal(harness.current().activeRevision, null);
       assert.match(harness.current().toasts.at(-1).description, /another Create is blocked/);
