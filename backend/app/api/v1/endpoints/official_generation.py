@@ -24,6 +24,8 @@ authorize_generation = require_permission(PERM_WORKFLOW_WRITE)
 @router.get("/capabilities/openapi.json", include_in_schema=False)
 def workflow_capability_document(request: Request) -> dict[str, Any]:
     """Serve the actual application schema through the existing API gateway."""
+    if not request.app.openapi_url:
+        raise HTTPException(status_code=404, detail="OpenAPI is disabled.")
     return request.app.openapi()
 
 
