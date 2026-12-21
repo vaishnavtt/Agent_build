@@ -1,4 +1,5 @@
 from dataclasses import replace
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
@@ -38,9 +39,28 @@ def test_composition_requires_explicit_availability_and_separate_slots():
     declared = replace(bindings, availability={item: Availability.AVAILABLE for item in Dependency})
     missing = {"graph_authority", "structural_validator", "history_reader"}
     assert set(production_composition_blockers(declared)) == missing
-    # Check presence only. These objects are never mounted or called.
-    shaped = replace(declared, graph_authority=object(), structural=object(), history=object())
+    placeholders = replace(declared, graph_authority=object(), structural=object(), history=object())
+    assert set(production_composition_blockers(placeholders)) == missing
+
+    def never_call(*args, **kwargs):
+        raise AssertionError("Offline preflight must not invoke adapters.")
+
+    shaped = replace(
+        declared,
+        graph_authority=SimpleNamespace(permit=never_call, working_snapshot=never_call),
+        structural=SimpleNamespace(check=never_call, inspect_candidate=never_call),
+        history=SimpleNamespace(read=never_call),
+    )
     assert production_composition_blockers(shaped) == ()
+
+    class HistoryWithSideEffect:
+        @property
+        def read(self):
+            never_call()
+
+    assert production_composition_blockers(replace(shaped, history=HistoryWithSideEffect())) == (
+        "history_reader",
+    )
     assert Dependency.AUTHORIZATION.value in production_composition_blockers(replace(shaped, access=None))
 
 

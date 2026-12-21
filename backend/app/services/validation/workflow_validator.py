@@ -1,4 +1,5 @@
 from collections import defaultdict, deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -20,7 +21,7 @@ def _is_empty_value(value: Any) -> bool:
         return True
     if isinstance(value, str):
         return len(value.strip()) == 0
-    if isinstance(value, (list, dict, set, tuple)):
+    if isinstance(value, (list, Mapping, set, tuple)):
         return len(value) == 0
     return False
 
@@ -28,7 +29,7 @@ def _is_empty_value(value: Any) -> bool:
 def _extract_node_type(node: Dict[str, Any]) -> Optional[str]:
     """Extract canonical component type from either React Flow node.data or top-level node.type."""
     data = node.get("data")
-    if isinstance(data, dict):
+    if isinstance(data, Mapping):
         comp_type = data.get("componentType")
         if isinstance(comp_type, str) and comp_type.strip():
             return comp_type.strip()
@@ -44,9 +45,9 @@ def _extract_node_config(node: Dict[str, Any]) -> Dict[str, Any]:
     """Merge node-level config and data.config, preferring explicit top-level keys."""
     merged: Dict[str, Any] = {}
     data = node.get("data")
-    if isinstance(data, dict) and isinstance(data.get("config"), dict):
+    if isinstance(data, Mapping) and isinstance(data.get("config"), Mapping):
         merged.update(data["config"])
-    if isinstance(node.get("config"), dict):
+    if isinstance(node.get("config"), Mapping):
         merged.update(node["config"])
     return merged
 
@@ -54,7 +55,7 @@ def _extract_node_config(node: Dict[str, Any]) -> Dict[str, Any]:
 def _extract_node_label(node: Dict[str, Any]) -> str:
     """Return a human-readable label for a node."""
     data = node.get("data")
-    if isinstance(data, dict) and data.get("label"):
+    if isinstance(data, Mapping) and data.get("label"):
         return str(data["label"])
     if node.get("name"):
         return str(node["name"])
@@ -91,8 +92,8 @@ class WorkflowValidator:
 
     def validate(
         self,
-        nodes: List[Dict[str, Any]],
-        edges: List[Dict[str, Any]],
+        nodes: Sequence[Mapping[str, Any]],
+        edges: Sequence[Mapping[str, Any]],
         workflow_id: Optional[str] = None,
         approval_policy: Optional[ResolvedHostApprovalPolicy] = None,
     ) -> FullWorkflowValidationResponse:
@@ -902,9 +903,9 @@ class WorkflowValidator:
 
         caller_node_type: Optional[str] = None
         if effective_handle:
-            data = node.get("data") if isinstance(node.get("data"), dict) else {}
+            data = node.get("data") if isinstance(node.get("data"), Mapping) else {}
             for container in (node.get(map_key), data.get(map_key)):
-                if isinstance(container, dict):
+                if isinstance(container, Mapping):
                     raw_val = container.get(effective_handle)
                     if isinstance(raw_val, str) and raw_val.strip():
                         caller_node_type = raw_val.strip().lower()
@@ -1080,7 +1081,7 @@ class WorkflowValidator:
         approval_policy: Optional[ResolvedHostApprovalPolicy],
     ) -> bool:
         """Return True only when explicit node metadata or an authoritative approval policy requires approval."""
-        data = node.get("data") if isinstance(node.get("data"), dict) else {}
+        data = node.get("data") if isinstance(node.get("data"), Mapping) else {}
         config = _extract_node_config(node)
 
         for container in (node, data, config):
