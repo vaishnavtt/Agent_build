@@ -1230,6 +1230,38 @@ def test_contract_base_m5_context_carries_authoritative_revision():
     assert context.definition_revision_id == DEFINITION.reference.definition_revision_id
 
 
+def test_contract_base_m5_context_without_revision_fails_closed():
+    baseline = VerificationBaseline(
+        **SCOPE.model_dump(),
+        failed_tests=(),
+        regression_tests=(DEFINITION.reference,),
+    )
+    registered = RegisteredVerificationBaseline(
+        "owner", baseline, (BASELINE_ID, BASELINE_DIGEST), (DEFINITION,)
+    )
+    raw_lookup = RegisteredTestCaseLookup(HostBaselineSource(registered, SCOPE))
+
+    class MissingRevisionLookup:
+        def resolve_registered_case(self, *args, **kwargs):
+            context = raw_lookup.resolve_registered_case(*args, **kwargs)
+            assert context is not None
+            assert context.definition_revision_id == DEFINITION.reference.definition_revision_id
+            fields = dict(vars(context))
+            del fields["definition_revision_id"]
+            return SimpleNamespace(**fields)
+
+    with pytest.raises(ReceiptIntegrityError, match="incomplete|revision"):
+        resolve_registered_case_for_execution(
+            lookup=MissingRevisionLookup(),
+            principal=OWNER,
+            scope=SCOPE,
+            baseline_id=BASELINE_ID,
+            baseline_digest=BASELINE_DIGEST,
+            case_id=CASE_ID,
+            definition_digest=DEFINITION_DIGEST,
+        )
+
+
 def test_contract_real_registry_resolution_matches_m4_binding():
     lookup = real_registry_lookup()
     context = resolve_registered_case_for_execution(
@@ -1685,6 +1717,8 @@ def test_contract_m5_entry_point_uses_public_registered_evidence_path():
             self.ordinary_calls = 0
             self.read_calls = 0
             self.verified_evaluate_calls = 0
+            self.read_evidence = None
+            self.evaluated_evidence = None
 
         def evaluate(self, *args, **kwargs):
             self.ordinary_calls += 1
@@ -1692,11 +1726,13 @@ def test_contract_m5_entry_point_uses_public_registered_evidence_path():
 
         def read_registered_evidence(self, *args, **kwargs):
             self.read_calls += 1
-            return super().read_registered_evidence(*args, **kwargs)
+            self.read_evidence = super().read_registered_evidence(*args, **kwargs)
+            return self.read_evidence
 
-        def evaluate_registered_evidence(self, *args, **kwargs):
+        def evaluate_registered_evidence(self, principal, scope, definition, evidence):
             self.verified_evaluate_calls += 1
-            return super().evaluate_registered_evidence(*args, **kwargs)
+            self.evaluated_evidence = evidence
+            return super().evaluate_registered_evidence(principal, scope, definition, evidence)
 
     assertions = SpyAssertions(
         ProtectedReceiptStore(_receipt(execution_id=ORIGINAL_RUN)),
@@ -1708,6 +1744,13 @@ def test_contract_m5_entry_point_uses_public_registered_evidence_path():
     assert assertions.read_calls == 1
     assert assertions.verified_evaluate_calls == 1
     assert assertions.ordinary_calls == 0
+    assert isinstance(assertions.read_evidence, VerifiedReceiptEvidence)
+    assert assertions.evaluated_evidence is assertions.read_evidence
+    assert assertions.read_evidence.is_intact()
+    assert assertions.read_evidence.binding == RegisteredCaseBinding(
+        case_id=CASE_ID, definition_revision_id=DEFINITION.reference.definition_revision_id,
+        definition_digest=DEFINITION_DIGEST,
+    )
 
 
 @pytest.mark.parametrize(

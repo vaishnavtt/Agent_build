@@ -12,6 +12,7 @@ case-bound execution remains fail-closed until durable receipt binding
 import asyncio
 import copy
 import inspect
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, event
@@ -229,6 +230,27 @@ def test_real_registry_base_context_carries_authoritative_revision(seeded):
     with pytest.raises(PermissionError):
         _resolve(
             malformed_lookup,
+            owner,
+            scope,
+            definition_digest=definition.digest,
+        )
+
+
+def test_real_registry_base_context_without_revision_fails_closed(seeded):
+    owner, scope, definition, lookup = seeded
+
+    class MissingRevisionLookup:
+        def resolve_registered_case(self, *args, **kwargs):
+            context = lookup.inner.resolve_registered_case(*args, **kwargs)
+            assert context is not None
+            assert context.definition_revision_id == definition.reference.definition_revision_id
+            fields = dict(vars(context))
+            del fields["definition_revision_id"]
+            return SimpleNamespace(**fields)
+
+    with pytest.raises(ReceiptIntegrityError, match="incomplete|revision"):
+        _resolve(
+            MissingRevisionLookup(),
             owner,
             scope,
             definition_digest=definition.digest,
