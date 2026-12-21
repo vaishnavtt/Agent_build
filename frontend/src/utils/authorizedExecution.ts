@@ -19,7 +19,9 @@ export type TerminalReceipt = {
 };
 
 export class ProtectedWorkflowError extends Error {
-  constructor(public readonly status: number, message: string) { super(message); }
+  constructor(public readonly status: number, message: string, public readonly rejectedBeforeWrite = false) {
+    super(message);
+  }
 }
 
 async function request(path: string, init: RequestInit) {
@@ -32,7 +34,10 @@ async function request(path: string, init: RequestInit) {
       status === 503 ? (body?.detail === 'Authentication service is not configured.'
         ? 'Authentication is unavailable.' : 'The protected workflow service is unavailable.') :
       typeof body?.detail === 'string' ? body.detail : 'The workflow request failed.';
-    throw new ProtectedWorkflowError(status, message);
+    const detail = body?.detail;
+    const rejectedBeforeWrite = status === 422 && Array.isArray(detail) && detail.length > 0 &&
+      detail.every(error => Array.isArray(error?.loc) && error.loc[0] === 'body');
+    throw new ProtectedWorkflowError(status, message, rejectedBeforeWrite);
   }
   return body;
 }
@@ -131,6 +136,36 @@ function editorGraph(name: string, nodes: Node[], edges: Edge[]) {
   };
 }
 
+export type PendingWorkflowCreate = {
+  readonly body: string;
+  identity?: { workflowId: string; revisionId: string };
+};
+
+export async function reconcileBoundWorkflow(pending: PendingWorkflowCreate, signal: AbortSignal) {
+  const identity = pending.identity;
+  if (!identity) {
+    throw new Error('Creation may have committed. The server did not return an identity, so another Create is blocked. Check saved workflows before retrying.');
+  }
+  const stored = await openSavedRevision(identity.workflowId, signal);
+  verifyPendingWorkflowCreate(pending, stored);
+  signal.throwIfAborted();
+  return stored.revision;
+}
+
+export function verifyPendingWorkflowCreate(pending: PendingWorkflowCreate, stored: Awaited<ReturnType<typeof openSavedRevision>>) {
+  const { requirements_baseline: expected, description, version, tags, configuration, ...graph } = JSON.parse(pending.body);
+  const snapshot = stored.snapshot;
+  if (stored.revision.workflow_id !== pending.identity?.workflowId ||
+      stored.revision.workflow_revision_id !== pending.identity?.revisionId ||
+      stored.projectedBaseline?.baseline_id !== expected.baseline_id ||
+      stored.projectedBaseline?.baseline_digest !== expected.baseline_digest ||
+      stableJson(editorGraph(snapshot.name, snapshot.nodes, snapshot.edges)) !== stableJson(graph) ||
+      Object.entries({ description, version, tags, configuration }).some(([key, value]) => value !== undefined &&
+        stableJson(snapshot.metadata[key as keyof WorkflowMetadata]) !== stableJson(value))) {
+    throw new Error('The created revision could not be verified. Check saved workflows before retrying.');
+  }
+}
+
 export async function createBoundWorkflow(
   metadata: WorkflowMetadata,
   baseline: RequirementsBaseline,
@@ -138,45 +173,54 @@ export async function createBoundWorkflow(
   nodes: Node[],
   edges: Edge[],
   signal: AbortSignal,
+  setPending: (pending: PendingWorkflowCreate | null) => void = () => {},
 ) {
   const expected = decodeRequirementsBaseline(baseline);
-  // Older deployments ignore an unknown baseline field on POST. Check the
-  // served create DTO before sending any request that could write a workflow.
-  const specResponse = await fetch('/openapi.json', { signal, credentials: 'same-origin', cache: 'no-store' });
-  const spec = specResponse.ok ? await specResponse.json() : undefined;
+  const spec = await request('/workflows/capabilities/openapi.json', { signal, cache: 'no-store' });
   const create = spec?.paths?.['/api/v1/workflows']?.post;
-  const ref = create?.requestBody?.content?.['application/json']?.schema?.$ref;
-  const schemaName = typeof ref === 'string' && /^#\/components\/schemas\/[^/]+$/.test(ref) ? ref.split('/').at(-1) : undefined;
-  if (!schemaName || !Object.hasOwn(spec?.components?.schemas?.[schemaName]?.properties ?? {}, 'requirements_baseline')) {
+  const properties = (schema: { $ref?: unknown; properties?: Record<string, unknown> } | undefined) => {
+    const ref = schema?.$ref;
+    const schemaName = typeof ref === 'string' && /^#\/components\/schemas\/[^/]+$/.test(ref) ? ref.split('/').at(-1) : undefined;
+    return schemaName ? spec?.components?.schemas?.[schemaName]?.properties : schema?.properties;
+  };
+  const fields = properties(create?.requestBody?.content?.['application/json']?.schema);
+  if (!Object.hasOwn(fields ?? {}, 'requirements_baseline')) {
     throw new Error('Authoritative baseline creation is unavailable on this server.');
   }
-  const graph = editorGraph(name, nodes, edges);
   const { description, version, tags, configuration } = metadata;
-  const fields = { description, version, tags, configuration };
-  const matchesBaseline = (value: RequirementsBaseline | undefined) =>
-    value?.baseline_id === expected.baseline_id && value?.baseline_digest === expected.baseline_digest;
-  signal.throwIfAborted();
-  const created = await request('/workflows', {
-    method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...graph, ...fields, requirements_baseline: expected }),
+  const configurationFields = properties(fields.configuration);
+  const unsupported = Object.keys(configuration ?? {}).find(key => !Object.hasOwn(configurationFields ?? {}, key));
+  if (unsupported) {
+    throw new Error(`The server cannot preserve workflow configuration field "${unsupported}". No workflow was submitted.`);
+  }
+  const body = JSON.stringify({
+    ...editorGraph(name, nodes, edges), description, version, tags, configuration, requirements_baseline: expected,
   });
+  signal.throwIfAborted();
+  const pending: PendingWorkflowCreate = { body };
+  // Record the attempt before dispatch. Loss of the response cannot prove non-commit.
+  setPending(pending);
+  let created;
+  try {
+    created = await request('/workflows', {
+      method: 'POST', signal, headers: { 'Content-Type': 'application/json' }, body,
+    });
+  } catch (error) {
+    if (error instanceof ProtectedWorkflowError && error.rejectedBeforeWrite) setPending(null);
+    throw error;
+  }
   if (typeof created?.id !== 'string' || !created.id.trim() ||
-      typeof created.active_revision_id !== 'string' || !created.active_revision_id.trim() || !matchesBaseline(created.requirements_baseline == null ? undefined : decodeRequirementsBaseline(created.requirements_baseline))) {
+      typeof created.active_revision_id !== 'string' || !created.active_revision_id.trim()) {
     throw new Error('The server did not confirm a new workflow. Check saved workflows before retrying.');
   }
-  signal.throwIfAborted();
-  const stored = await openSavedRevision(created.id, signal);
-  const snapshot = stored.snapshot;
-  if (stored.revision.workflow_revision_id !== created.active_revision_id ||
-      !matchesBaseline(stored.projectedBaseline) ||
-      stableJson(editorGraph(snapshot.name, snapshot.nodes, snapshot.edges)) !== stableJson(graph) ||
-      Object.entries(fields).some(([key, value]) => value !== undefined &&
-        stableJson(snapshot.metadata[key as keyof WorkflowMetadata]) !== stableJson(value))) {
-    throw new Error('The created revision could not be verified. Check saved workflows before retrying.');
+  pending.identity = { workflowId: created.id, revisionId: created.active_revision_id };
+  const projected = created.requirements_baseline == null ? undefined : decodeRequirementsBaseline(created.requirements_baseline);
+  if (projected?.baseline_id !== expected.baseline_id || projected?.baseline_digest !== expected.baseline_digest) {
+    throw new Error('The server did not confirm the requested baseline. Check saved workflows before retrying.');
   }
-  signal.throwIfAborted();
-  return stored.revision;
+  return reconcileBoundWorkflow(pending, signal);
 }
+
 export async function saveBoundRevision(
   revision: SavedRevision,
   baseline: RequirementsBaseline,

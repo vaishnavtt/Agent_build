@@ -21,6 +21,12 @@ router = APIRouter()
 authorize_generation = require_permission(PERM_WORKFLOW_WRITE)
 
 
+@router.get("/capabilities/openapi.json", include_in_schema=False)
+def workflow_capability_document(request: Request) -> dict[str, Any]:
+    """Serve the actual application schema through the existing API gateway."""
+    return request.app.openapi()
+
+
 @router.post("/generate", response_model=WorkflowCreate, status_code=201)
 def generate_workflow(plan: dict[str, Any], request: Request) -> WorkflowCreate:
     try:

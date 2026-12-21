@@ -322,11 +322,11 @@ test('new baseline-bound editor Save does not create an unbound workflow or fall
   const calls = [];
   globalThis.fetch = (...args) => {
     calls.push(args[0]);
-    if (args[0] === '/openapi.json') return Promise.resolve(Response.json({ paths: {} }));
+    if (args[0] === '/api/v1/workflows/capabilities/openapi.json') return Promise.resolve(Response.json({ paths: {} }));
     return previousFetch(...args);
   };
   await React.act(() => harness.current().saveEditorWorkflow());
-  assert.deepEqual(calls, ['/openapi.json']);
+  assert.deepEqual(calls, ['/api/v1/workflows/capabilities/openapi.json']);
   assert.equal(localStorage.getItem('agentforge_active_workflow'), null);
   assert.match(harness.current().toasts.at(-1).title, /Authoritative Save Unconfirmed/);
 });
@@ -401,5 +401,79 @@ for (const action of ['edit', 'switch']) {
       assert.equal(harness.current().canRunSavedRevision, true);
     }
     assert.equal(localStorage.getItem('agentforge_active_workflow'), null);
+  });
+}
+
+for (const failure of ['readback', 'lost response', 'validation', 'unauthorized', 'unsupported configuration']) {
+  test('uncertain Create reconciles safely after ' + failure, async t => {
+    const harness = await mount(t, () => ok());
+    const previousFetch = globalThis.fetch;
+    await React.act(() => harness.current().generateFromOfficialPlan({ ...pair, original_text: 'Generate' }));
+    let writes = 0;
+    let readbacks = 0;
+    let committed = 0;
+    let submitted;
+    let readFailure = failure === 'readback' ? 503 : failure === 'unauthorized' ? 403 : 0;
+    const workflow = { id: 'created', active_revision_id: 'revision-1', requirements_baseline: pair };
+    const capability = {
+      paths: { '/api/v1/workflows': { post: { requestBody: { content: {
+        'application/json': { schema: { $ref: '#/components/schemas/WorkflowCreate' } },
+      } } } } },
+      components: { schemas: { WorkflowCreate: { properties: { requirements_baseline: {}, configuration: { properties: failure === 'unsupported configuration' ? { executionMode: {} } : { executionMode: {}, collectMetrics: {} } } } } } },
+    };
+    globalThis.fetch = async (url, init) => {
+      if (url === '/openapi.json' || url === '/api/v1/workflows/capabilities/openapi.json') return Response.json(capability);
+      if (url === '/api/v1/workflows' && init.method === 'POST') {
+        writes++;
+        if (failure === 'validation' && writes === 1) {
+          return Response.json({ detail: [{ loc: ['body', 'name'], msg: 'invalid', type: 'value_error' }] }, { status: 422 });
+        }
+        committed++;
+        submitted = JSON.parse(init.body);
+        if (failure === 'lost response') throw new TypeError('The response was lost');
+        return Response.json(workflow, { status: 201 });
+      }
+      if (url === '/api/v1/workflows/created') {
+        readbacks++;
+        return readFailure ? Response.json({}, { status: readFailure }) : Response.json(workflow);
+      }
+      if (url === '/api/v1/workflows/created/revisions/revision-1') {
+        const { requirements_baseline, ...flat } = submitted;
+        return Response.json({
+          id: 'revision-1', workflow_id: 'created', is_active: true, is_candidate: false,
+          graph_digest: 'b'.repeat(64), requirements_baseline,
+          snapshot: { ...flat, metadata: { id: 'created', requirements_baseline } },
+        });
+      }
+      return previousFetch(url, init);
+    };
+    await React.act(() => harness.current().saveEditorWorkflow());
+    assert.equal(harness.current().activeRevision, null);
+    if (failure === 'unsupported configuration') {
+      assert.equal(writes, 0);
+      assert.equal(committed, 0);
+      assert.match(harness.current().toasts.at(-1).description, /collectMetrics/);
+      return;
+    }
+    assert.equal(committed, failure === 'validation' ? 0 : 1);
+    await React.act(async () => harness.current().setActiveAgentName('Newer unsaved edit'));
+    if (failure === 'unauthorized') {
+      await React.act(() => harness.current().saveEditorWorkflow());
+      assert.equal(harness.current().activeRevision, null);
+      assert.equal(writes, 1);
+    }
+    readFailure = 0;
+    await React.act(() => harness.current().saveEditorWorkflow());
+    assert.equal(committed, 1);
+    assert.equal(writes, failure === 'validation' ? 2 : 1);
+    assert.equal(harness.current().activeAgentName, 'Newer unsaved edit');
+    if (failure === 'lost response') {
+      assert.equal(readbacks, 0);
+      assert.equal(harness.current().activeRevision, null);
+      assert.match(harness.current().toasts.at(-1).description, /another Create is blocked/);
+    } else {
+      assert.equal(harness.current().activeRevision.workflow_revision_id, 'revision-1');
+      if (failure !== 'validation') assert.equal(harness.current().canRunSavedRevision, false);
+    }
   });
 }

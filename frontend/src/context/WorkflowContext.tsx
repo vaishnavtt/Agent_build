@@ -1,5 +1,5 @@
-import { apiSessionCache, fetchWithApiSession, hasHostApiSession } from '../utils/apiSession';
-import { canvasSignature, executeSavedRevision, openSavedRevision, createBoundWorkflow, saveBoundRevision, parseExecutionInputs, stableJson, ProtectedWorkflowError, type RunIntent, type SavedRevision } from '../utils/authorizedExecution';
+import { apiSessionCache, fetchWithApiSession, getApiSessionRevision, hasHostApiSession } from '../utils/apiSession';
+import { canvasSignature, executeSavedRevision, openSavedRevision, createBoundWorkflow, reconcileBoundWorkflow, verifyPendingWorkflowCreate, type PendingWorkflowCreate, saveBoundRevision, parseExecutionInputs, stableJson, ProtectedWorkflowError, type RunIntent, type SavedRevision } from '../utils/authorizedExecution';
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import {
   Node,
@@ -336,6 +336,7 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const savedGraph = useRef<{ revision: SavedRevision; signature: string } | null>(null);
   const savedOpen = useRef<AbortController | null>(null);
   const savedWrite = useRef<AbortController | null>(null);
+  const pendingCreate = useRef<{ attempt: PendingWorkflowCreate; signature: string; view: number; session: number } | null>(null);
   const savedRun = useRef<AbortController | null>(null);
   const lastIntent = useRef<RunIntent | null>(null);
   const currentSignature = canvasSignature(activeAgentName, nodes, edges);
@@ -1095,16 +1096,32 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     savedWrite.current = request;
     const signature = canvas.current;
     const view = workflowView.current;
+    const session = getApiSessionRevision();
+    if (pendingCreate.current?.session !== session) pendingCreate.current = null;
+    const pending = pendingCreate.current;
     const isCurrent = () => savedWrite.current === request && !request.signal.aborted &&
-      workflowView.current === view && savedGraph.current === saved;
+      workflowView.current === view && savedGraph.current === saved && getApiSessionRevision() === session;
     try {
       const revision = saved
         ? await saveBoundRevision(saved.revision, baseline, activeAgentName, nodes, edges, request.signal)
-        : await createBoundWorkflow(workflowMetadata.current, baseline, activeAgentName, nodes, edges, request.signal);
+        : pending
+          ? await reconcileBoundWorkflow(pending.attempt, request.signal)
+          : await createBoundWorkflow(workflowMetadata.current, baseline, activeAgentName, nodes, edges, request.signal,
+            attempt => {
+              if (getApiSessionRevision() === session) {
+                pendingCreate.current = attempt ? { attempt, signature, view, session } : null;
+              }
+            });
       if (!isCurrent()) return;
-      const editedDuringSave = canvas.current !== signature;
+      if (!saved && pending && pending.view !== view) {
+        showToast('Earlier Workflow Found', `Open saved workflow ${revision.workflow_id} to continue. This canvas is still unsaved.`, 'info');
+        return;
+      }
+      if (!saved) pendingCreate.current = null;
+      const persistedSignature = !saved && pending ? pending.signature : signature;
+      const editedDuringSave = canvas.current !== persistedSignature;
       changeExecutionView(revision);
-      savedGraph.current = { revision, signature };
+      savedGraph.current = { revision, signature: persistedSignature };
       if (editedDuringSave) {
         showToast('Earlier Revision Saved', 'Your newer edits are still unsaved.', 'info');
       } else {
@@ -1201,6 +1218,11 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const opened = await openSavedRevision(workflowId.trim(), request.signal);
       if (savedOpen.current !== request || request.signal.aborted) return;
       const { snapshot, revision } = opened;
+      const pending = pendingCreate.current;
+      if (pending?.session === getApiSessionRevision() && pending.attempt.identity?.workflowId === revision.workflow_id) {
+        verifyPendingWorkflowCreate(pending.attempt, opened);
+        pendingCreate.current = null;
+      }
       loadAgent({
         id: revision.workflow_id, name: snapshot.name, description: snapshot.metadata.description ?? '',
         nodes: snapshot.nodes, edges: snapshot.edges, metadata: snapshot.metadata,

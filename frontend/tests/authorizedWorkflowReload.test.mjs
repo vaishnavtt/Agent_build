@@ -172,7 +172,7 @@ for (const scenario of ['success', 'unsupported', 'denied', 'wrong baseline', 'w
     const headers = { id: 'workflow-1', active_revision_id: 'revision-1', requirements_baseline: baseline };
     t.mock.method(globalThis, 'fetch', async (url, init) => {
       calls.push(url);
-      if (url === '/openapi.json') {
+      if (url === '/api/v1/workflows/capabilities/openapi.json') {
         return Response.json({
           paths: { '/api/v1/workflows': { post: { requestBody: { content: {
             'application/json': { schema: { $ref: '#/components/schemas/WorkflowCreate' } },
@@ -208,5 +208,19 @@ for (const scenario of ['success', 'unsupported', 'denied', 'wrong baseline', 'w
       await assert.rejects(run, /unavailable|denied|baseline|verified/i);
       assert.equal(calls.length, scenario === 'unsupported' ? 1 : scenario === 'denied' ? 2 : 4);
     }
+  });
+}
+
+for (const kind of ['html', 'missing', 'invalid', 'unavailable']) {
+  test('capability failure prevents Create POST: ' + kind, async t => {
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      calls.push([url, init.method]);
+      if (kind === 'unavailable') return Response.json({}, { status: 503 });
+      if (kind === 'html') return new Response('<!doctype html><html></html>', { headers: { 'Content-Type': 'text/html' } });
+      return Response.json(kind === 'missing' ? {} : { paths: { '/api/v1/workflows': { post: true } } });
+    });
+    await assert.rejects(createBoundWorkflow({}, baseline, 'Echo', [], [], new AbortController().signal));
+    assert.deepEqual(calls, [['/api/v1/workflows/capabilities/openapi.json', undefined]]);
   });
 }
