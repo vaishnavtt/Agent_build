@@ -98,6 +98,18 @@ class WorkflowGraph:
                         f"'{source_handle}' on node '{source}'. Valid outputHandles: {declared_out}.",
                         node_id=source,
                         edge_id=str(edge_id) if edge_id is not None else None,
+                        structural={
+                            "classification": "INVALID_SOURCE_HANDLE",
+                            "failed_node_id": source,
+                            "edge_id": str(edge_id) if edge_id is not None else None,
+                            "source_node_id": source,
+                            "target_node_id": target,
+                            "source_port": str(source_handle),
+                            "target_port": str(edge.get("targetHandle"))
+                            if edge.get("targetHandle") is not None
+                            and str(edge.get("targetHandle")).strip()
+                            else None,
+                        },
                     )
 
             target_handle = edge.get("targetHandle")
@@ -109,6 +121,17 @@ class WorkflowGraph:
                         f"'{target_handle}' on node '{target}'. Valid inputHandles: {declared_in}.",
                         node_id=target,
                         edge_id=str(edge_id) if edge_id is not None else None,
+                        structural={
+                            "classification": "INVALID_TARGET_HANDLE",
+                            "failed_node_id": target,
+                            "edge_id": str(edge_id) if edge_id is not None else None,
+                            "source_node_id": source,
+                            "target_node_id": target,
+                            "source_port": str(source_handle)
+                            if source_handle is not None and str(source_handle).strip()
+                            else None,
+                            "target_port": str(target_handle),
+                        },
                     )
 
         if len(self.nodes) > 1:
@@ -122,6 +145,15 @@ class WorkflowGraph:
                         f"Disconnected / orphaned node '{node_id}' has no incoming or outgoing "
                         "connections in multi-node workflow.",
                         node_id=node_id,
+                        structural={
+                            "classification": "DISCONNECTED_NODE",
+                            "failed_node_id": node_id,
+                            "edge_id": None,
+                            "source_node_id": None,
+                            "target_node_id": None,
+                            "source_port": None,
+                            "target_port": None,
+                        },
                     )
 
     def _build_adjacency(self) -> None:

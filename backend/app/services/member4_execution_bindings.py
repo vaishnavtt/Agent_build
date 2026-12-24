@@ -16,6 +16,7 @@ must never be exposed as an HTTP operation to ordinary workflow owners.
 from __future__ import annotations
 
 import copy
+import hashlib
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -44,6 +45,7 @@ from app.services.member4_execution_adapter import (
     _input_digest,
     registered_case_claim_key,
 )
+from app.engine.structural_evidence import build_authoritative_structural_failure
 from app.services.repair.graph_policy import fingerprint as canonical_graph_digest
 from app.services.repair.recovery_contracts import RecoveryScope
 from app.services.member4_candidate_execution import (
@@ -689,7 +691,7 @@ class M1ExecutionReceiptStore:
             raise ReceiptIntegrityError(
                 "Persisted input digest does not match the persisted input payload."
             )
-        return M1PersistedReceipt(
+        persisted = M1PersistedReceipt(
             execution_id=record.id,
             owner_id=workflow.owner_id,
             workflow_id=record.workflow_id,
@@ -710,6 +712,26 @@ class M1ExecutionReceiptStore:
             definition_revision_id=getattr(record, "definition_revision_id", None),
             definition_digest=getattr(record, "definition_digest", None),
         )
+        metrics = persisted.metrics
+        if isinstance(metrics, Mapping) and metrics.get("structural_failure") is not None:
+            from app.engine.structural_evidence import (
+                verify_structural_failure_against_snapshot,
+            )
+
+            revision = (
+                self._service.get_revision(
+                    workflow_id=record.workflow_id, revision_id=record.revision_id
+                )
+                if record.revision_id
+                else None
+            )
+            if revision is None or not verify_structural_failure_against_snapshot(
+                metrics["structural_failure"], revision.snapshot
+            ):
+                raise ReceiptIntegrityError(
+                    "Persisted structural failure evidence does not match the authorized revision graph."
+                )
+        return persisted
 
 
 class M4EngineRunner:
@@ -751,6 +773,16 @@ class M4EngineRunner:
             workflow_id = workflow.get("id") or workflow.get("metadata", {}).get("id")
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             now = datetime.now(timezone.utc).isoformat()
+            structural_failure = build_authoritative_structural_failure(
+                workflow,
+                exc,
+                workflow_id=workflow_id,
+                workflow_revision_id=workflow_revision_id,
+                execution_id=execution_id,
+            )
+            failed_edge_id = (
+                structural_failure["edge_id"] if structural_failure else None
+            )
             return ExecutionReportResponse(
                 execution_id=execution_id,
                 workflow_id=workflow_id,
@@ -765,12 +797,15 @@ class M4EngineRunner:
                 if isinstance(getattr(exc, "error_code", None), Enum)
                 else str(getattr(exc, "error_code", "UNKNOWN_ERROR")),
                 failed_node_id=exc.node_id,
+                failed_edge_id=failed_edge_id,
                 node_logs=[],
                 metrics=ExecutionMetrics(
                     execution_id=execution_id,
                     workflow_id=workflow_id,
                     total_duration_ms=elapsed_ms,
                     failed_node_id=exc.node_id,
+                    failed_edge_id=failed_edge_id,
+                    structural_failure=structural_failure,
                 ),
             )
         report.workflow_revision_id = workflow_revision_id
@@ -929,6 +964,163 @@ async def execute_registered_candidate_durable(
         workflow_revision_id=candidate_revision_id,
         idempotency_key=idempotency_key,
         inputs=inputs,
+    )
+
+
+def registered_candidate_case_idempotency_key(
+    scope: RecoveryScope, candidate_revision_id: str, case_id: str
+) -> str:
+    """Deterministic server-derived claim key for one registered case on a candidate.
+
+    Includes the original recovery scope, the authorized candidate revision and
+    the case ID. Therefore the candidate claim can never collide with the
+    original registered-case row for the same case/run, and a changed
+    candidate/input/definition under the same key surfaces as a durable claim
+    CONFLICT instead of a second execution.
+    """
+    if not Member4AuthorizedExecutionAdapter._valid_identifier(case_id):
+        raise ReceiptIntegrityError("A valid registered case ID is required.")
+    if not Member4AuthorizedExecutionAdapter._valid_identifier(candidate_revision_id):
+        raise ReceiptIntegrityError("A valid candidate revision ID is required.")
+    material = "\x1f".join(
+        (
+            scope.workflow_id,
+            scope.workflow_revision_id,
+            scope.execution_run_id,
+            candidate_revision_id,
+            case_id,
+        )
+    )
+    return "m4candcase:" + hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+async def execute_registered_candidate_case_durable(
+    db,
+    *,
+    lookup: Optional[RegisteredCaseLookup],
+    principal,
+    scope: RecoveryScope,
+    baseline_id: str,
+    baseline_digest: str,
+    case_id: str,
+    definition_digest: str,
+    candidate_revision_id: str,
+    engine=None,
+    policy: Optional[CandidateExecutionPolicy] = None,
+) -> AuthorizedExecution:
+    """Execute one registered case on an authorized candidate revision.
+
+    This is a distinct, explicit M4-owned entry point. The ordinary
+    ``execute_registered_case`` keeps rejecting candidate revisions. This path
+    combines the existing candidate authorization gates with the existing
+    protected registered-case binding over the single M1 ledger:
+
+    * the registered case is resolved only through the trusted M5 lookup and
+      matched against the original scope and original baseline identity;
+    * the candidate revision is authorized with the candidate-aware reader,
+      must be a non-active, non-verified registered candidate, must preserve
+      the exact baseline of its non-candidate source revision and the
+      registered case baseline, and must pass the candidate graph policy;
+    * the registry-returned input payload is the only input and its digest is
+      recomputed independently;
+    * the claim is atomically bound to case_id, definition_revision_id and
+      definition_digest in the same M1 execution ledger, with protected claim
+      provenance and durable authorized readback.
+
+    No Member 1 schema or contract change is used.
+    """
+    context = resolve_registered_case_for_execution(
+        lookup=lookup,
+        principal=principal,
+        scope=scope,
+        baseline_id=baseline_id,
+        baseline_digest=baseline_digest,
+        case_id=case_id,
+        definition_digest=definition_digest,
+    )
+    effective_policy = policy or CandidateExecutionPolicy()
+    service = WorkflowService(db)
+    reader = M1AuthorizedRevisionReader(
+        service, require_registered_graph_digest=True, allow_candidate=True
+    )
+    revision = reader.get_authorized_revision(
+        principal, scope.workflow_id, candidate_revision_id
+    )
+    if revision is None:
+        raise WorkflowRevisionUnavailable(
+            "The authorized immutable workflow revision is unavailable."
+        )
+    if not revision.is_candidate:
+        raise PermissionError("Revision is not a registered candidate revision.")
+    if revision.is_active or revision.is_verified:
+        raise PermissionError(
+            "An active or verified revision is not an executable candidate."
+        )
+    source_revision_id = getattr(revision, "source_revision_id", None)
+    if not Member4AuthorizedExecutionAdapter._valid_identifier(source_revision_id):
+        raise WorkflowRevisionUnavailable(
+            "The authorized candidate source revision is unavailable."
+        )
+    source = reader.get_authorized_revision(
+        principal, scope.workflow_id, source_revision_id
+    )
+    if (
+        source is None
+        or source.id != source_revision_id
+        or source.workflow_id != scope.workflow_id
+        or source.is_candidate
+    ):
+        raise WorkflowRevisionUnavailable(
+            "The authorized candidate source revision is unavailable."
+        )
+    _authoritative_graph_digest(revision)
+    _authoritative_graph_digest(source)
+    if _canonical_baseline_reference(revision) != _canonical_baseline_reference(source):
+        raise WorkflowRevisionUnavailable(
+            "The candidate does not preserve the authorized requirements baseline."
+        )
+    if _canonical_baseline_reference(revision) != (baseline_id, baseline_digest):
+        raise WorkflowRevisionUnavailable(
+            "The candidate does not preserve the registered case baseline."
+        )
+
+    binding = RegisteredCaseBinding(
+        case_id=_context_field(context, "case_id"),
+        definition_revision_id=_require_definition_revision_id(
+            _context_field(context, "definition_revision_id")
+        ),
+        definition_digest=_context_field(context, "definition_digest"),
+    )
+    if (context.workflow_id, context.workflow_revision_id) != (
+        scope.workflow_id,
+        scope.workflow_revision_id,
+    ):
+        raise ReceiptIntegrityError(
+            "Registered case context does not match the authorized scope."
+        )
+    if (context.baseline_id, context.baseline_digest) != (baseline_id, baseline_digest):
+        raise ReceiptIntegrityError(
+            "Registered case context does not match the authorized baseline."
+        )
+    payload = copy.deepcopy(dict(_context_field(context, "input_payload")))
+    if _input_digest(payload) != _context_field(context, "input_digest"):
+        raise ReceiptIntegrityError("Registered case input digest does not match its payload.")
+
+    enforce_candidate_graph_policy(revision.snapshot, payload, effective_policy)
+    adapter = Member4AuthorizedExecutionAdapter(
+        revisions=_PinnedRevisionReader(revision),
+        receipts=M1ExecutionReceiptStore(service, inputs=payload),
+        runner=_CandidatePolicyRunner(engine, effective_policy),
+    )
+    return await adapter.execute(
+        principal=principal,
+        workflow_id=scope.workflow_id,
+        workflow_revision_id=candidate_revision_id,
+        idempotency_key=registered_candidate_case_idempotency_key(
+            scope, candidate_revision_id, binding.case_id
+        ),
+        inputs=payload,
+        registered_case=binding,
     )
 
 

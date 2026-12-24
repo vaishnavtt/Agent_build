@@ -71,6 +71,10 @@ class ExecutionMetrics(BaseModel):
     nodes_failed: int = 0
     failed_node_id: Optional[str] = None
     failed_edge_id: Optional[str] = None
+    structural_failure: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Authoritative M4 structural validation failure evidence, when available.",
+    )
     reexecution_overhead_ms: Optional[float] = None
 
 

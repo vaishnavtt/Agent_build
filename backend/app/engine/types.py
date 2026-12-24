@@ -43,7 +43,13 @@ class ExecutionEngineError(Exception):
 
 class WorkflowValidationError(ExecutionEngineError):
     """Raised when workflow structure or parameters fail validation."""
-    def __init__(self, message: str, node_id: Optional[str] = None, edge_id: Optional[str] = None):
+    def __init__(
+        self,
+        message: str,
+        node_id: Optional[str] = None,
+        edge_id: Optional[str] = None,
+        structural: Optional[Dict[str, Any]] = None,
+    ):
         super().__init__(
             message,
             node_id=node_id,
@@ -51,6 +57,9 @@ class WorkflowValidationError(ExecutionEngineError):
             error_code=ExecutionErrorCode.CONFIG_ERROR,
             edge_id=edge_id,
         )
+        # Typed validator failure record (classification, edge/node/ports).
+        # This is set only by authoritative engine validation throw sites.
+        self.structural = dict(structural) if isinstance(structural, dict) else None
 
 
 class CycleDetectedError(WorkflowValidationError):

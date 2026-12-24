@@ -270,9 +270,19 @@ async def _dispatch_engine(engine, workflow, inputs, execution_id, workflow_revi
 
         if not isinstance(exc, ExecutionEngineError):
             raise
+        from app.engine.structural_evidence import build_authoritative_structural_failure
+
         workflow_id = workflow.get("id") or workflow.get("metadata", {}).get("id")
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         now = datetime.now(timezone.utc).isoformat()
+        structural_failure = build_authoritative_structural_failure(
+            workflow,
+            exc,
+            workflow_id=workflow_id,
+            workflow_revision_id=workflow_revision_id,
+            execution_id=execution_id,
+        )
+        failed_edge_id = structural_failure["edge_id"] if structural_failure else None
         return ExecutionReportResponse(
             execution_id=execution_id,
             workflow_id=workflow_id,
@@ -287,12 +297,15 @@ async def _dispatch_engine(engine, workflow, inputs, execution_id, workflow_revi
             if isinstance(getattr(exc, "error_code", None), Enum)
             else str(getattr(exc, "error_code", "UNKNOWN_ERROR")),
             failed_node_id=exc.node_id,
+            failed_edge_id=failed_edge_id,
             node_logs=[],
             metrics=ExecutionMetrics(
                 execution_id=execution_id,
                 workflow_id=workflow_id,
                 total_duration_ms=elapsed_ms,
                 failed_node_id=exc.node_id,
+                failed_edge_id=failed_edge_id,
+                structural_failure=structural_failure,
             ),
         )
     report.workflow_revision_id = workflow_revision_id

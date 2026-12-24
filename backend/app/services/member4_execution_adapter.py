@@ -517,6 +517,36 @@ def _receipt_case_binding(
     return values
 
 
+def _require_valid_structural_failure(receipt: Any) -> None:
+    """Validate optional persisted structural evidence against its receipt.
+
+    Structural evidence is authoritative only when the engine supplied a typed
+    validator record, the graph fingerprint was computed from the executed
+    snapshot, and the evidence is bound to this exact terminal FAILED receipt.
+    A malformed or mismatched record fails closed.
+    """
+    metrics = getattr(receipt, "metrics", None)
+    if not isinstance(metrics, Mapping):
+        return
+    structural = metrics.get("structural_failure")
+    if structural is None:
+        return
+    from app.engine.structural_evidence import validate_persisted_structural_failure
+
+    if not validate_persisted_structural_failure(structural, receipt):
+        raise ReceiptIntegrityError(
+            "The authorized receipt contains invalid structural failure evidence."
+        )
+    if (
+        _status_value(receipt.status) != "FAILED"
+        or getattr(receipt, "error_code", None) != "CONFIG_ERROR"
+        or getattr(receipt, "failed_node_id", None) != structural["failed_node_id"]
+    ):
+        raise ReceiptIntegrityError(
+            "Structural failure evidence does not match the terminal receipt."
+        )
+
+
 _RECEIPT_EVIDENCE_FIELDS = (
     "execution_id",
     "owner_id",
@@ -1166,6 +1196,7 @@ class Member4AuthorizedExecutionAdapter:
             raise ReceiptIntegrityError("The persisted receipt contains no execution evidence.")
         if receipt.metrics is None:
             raise ReceiptIntegrityError("The persisted receipt is missing execution metrics.")
+        _require_valid_structural_failure(receipt)
         try:
             # Return an isolated snapshot so downstream consumers cannot mutate
             # provider-owned evidence after verification.
