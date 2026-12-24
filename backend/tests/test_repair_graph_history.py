@@ -79,6 +79,25 @@ def test_reject_unsafe_graph(team, defect):
         plan(team)
 
 
+@pytest.mark.parametrize("missing,operation", [
+    (False, "restore_connection"),
+    (True, "restore_mapping"),
+])
+def test_operation_must_match_the_protected_classification(missing, operation):
+    team = GraphDemo(missing=missing)
+    team.permission = team.permission.model_copy(update={"operation": operation})
+    with pytest.raises(ValueError):
+        plan(team)
+
+
+@pytest.mark.parametrize("code", ["MISSING_REQUIRED_CONNECTION", "INVALID_CONNECTION", "INPUT_VALIDATION_ERROR"])
+def test_graph_planner_does_not_infer_repair_from_an_unapproved_classification(team, code):
+    team.failure = team.failure.model_copy(update={"error_code": code})
+    team.permission = team.permission.model_copy(update={"error_code": code})
+    with pytest.raises(ValueError):
+        plan(team)
+
+
 def test_arbitrary_patch_rejected(team):
     with pytest.raises(ValidationError):
         GraphPermit(**team.permission.model_dump(), patch=[{"op": "replace"}])

@@ -27,6 +27,7 @@ from app.services.repair.planning import RepairPlanner, ReplacementProvider, Sca
 from app.services.repair.recovery_contracts import (
     AttemptReservation,
     AttemptReport,
+    CandidateRegistrar,
     DurableAttempts,
     RecoveryRecorder,
     RecoveryRequest,
@@ -101,6 +102,7 @@ class RepairBindings:
     history: HistorySource | None = None
     structural: Member5StructuralValidation | None = None
     graph_authority: GraphAuthority | None = None
+    candidate_registrar: CandidateRegistrar | None = None
 
 
 class RepairReadiness(RepairContract):
@@ -252,8 +254,24 @@ class RepairService:
             graph = RecoveryGraph(
                 router, RepairPlanner(b.policies, b.replacements), b.snapshots,
                 verifier=b.verifier, lifecycle=b.lifecycle, recorder=b.recorder, graph_authority=b.graph_authority,
-                structural=b.structural,
+                structural=b.structural, candidate_registrar=b.candidate_registrar,
             )
+            if b.candidate_registrar is not None:
+                baseline = b.verifier.get_baseline(
+                    scope.workflow_id, scope.workflow_revision_id, scope.execution_run_id,
+                ) if b.verifier is not None else None
+                if baseline is None or not baseline.failed_tests:
+                    return _blocked(readiness, "Authoritative failed-case definitions are unavailable.")
+                failed_ids = tuple(test.test_id for test in baseline.failed_tests)
+                case_ids = failed_ids + tuple(test.test_id for test in baseline.regression_tests)
+                if len(case_ids) != len(set(case_ids)):
+                    return 409, RepairResponse(status=RecoveryStatus.INVALID_CONTEXT,
+                                               explanation="The registered baseline repeats a test identity.")
+                supplied = request.failure.failed_test_ids
+                if supplied and (len(supplied) != len(failed_ids) or set(supplied) != set(failed_ids)):
+                    return 409, RepairResponse(status=RecoveryStatus.INVALID_CONTEXT,
+                                               explanation="The failed cases contradict the registered baseline.")
+                request = replace(request, failure=request.failure.model_copy(update={"failed_test_ids": failed_ids}))
             claim = attempts.begin(scope)
         except RevisionConflict:
             return 409, RepairResponse(status=RecoveryStatus.REVISION_CONFLICT, explanation="The requested revision is no longer current.")

@@ -99,3 +99,31 @@ def test_unconfigured_routes_never_call_legacy_verifier_or_lifecycle(monkeypatch
     assert calls == []
     assert not any("promot" in path.lower() or "rollback" in path.lower()
                    or "restore" in path.lower() for path in app.openapi()["paths"])
+
+
+def test_composition_rejects_declared_placeholders_for_core_dependencies():
+    def never_call(*args, **kwargs):
+        raise AssertionError("Offline preflight must not invoke adapters.")
+
+    bindings = replace(
+        DemoTeam().bindings(),
+        availability={item: Availability.AVAILABLE for item in Dependency},
+        graph_authority=SimpleNamespace(permit=never_call, working_snapshot=never_call),
+        structural=SimpleNamespace(check=never_call, inspect_candidate=never_call),
+        history=SimpleNamespace(read=never_call),
+    )
+    for slot, methods, expected in (
+        ("access", {}, {Dependency.AUTHORIZATION}),
+        ("failures", {"get_failure": 0}, {Dependency.FAILURE_EVIDENCE}),
+        ("snapshots", {}, {Dependency.SNAPSHOT}),
+        ("replacements", {}, {Dependency.REPLACEMENT}),
+        ("requirements", {}, {Dependency.ORIGINAL_REQUIREMENTS}),
+        ("attempts", {"begin": never_call, "reserve": never_call}, {Dependency.ATTEMPT_RESERVATION}),
+        ("verifier", {"get_baseline": never_call},
+         {Dependency.CANDIDATE_EXECUTION, Dependency.REGRESSION_VERIFICATION}),
+        ("verifier", {"verify": never_call}, {Dependency.REGRESSION_VERIFICATION}),
+        ("lifecycle", {"promote_candidate": never_call}, {Dependency.REVISION_LIFECYCLE}),
+        ("recorder", {"record_attempt": never_call}, {Dependency.REPAIR_RECORDING}),
+    ):
+        malformed = replace(bindings, **{slot: SimpleNamespace(**methods)})
+        assert set(production_composition_blockers(malformed)) == expected

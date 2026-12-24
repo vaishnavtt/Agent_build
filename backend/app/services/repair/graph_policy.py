@@ -3,6 +3,7 @@ import json
 import re
 from enum import StrEnum
 from hashlib import sha256
+from types import MappingProxyType
 from typing import Literal, Protocol
 
 from pydantic import Field
@@ -16,6 +17,13 @@ from app.services.repair.service import WorkflowSnapshot
 class GraphOperation(StrEnum):
     CONNECTION = "restore_connection"
     MAPPING = "restore_mapping"
+
+
+GRAPH_OPERATIONS = MappingProxyType({
+    "NO_PATH_TO_OUTPUT": GraphOperation.CONNECTION,
+    "INVALID_SOURCE_HANDLE": GraphOperation.MAPPING,
+    "INVALID_TARGET_HANDLE": GraphOperation.MAPPING,
+})
 
 
 class PortPair(RepairContract):
@@ -89,7 +97,7 @@ def prepare(authority: GraphAuthority, failure: FailureInformation, edge_id: str
     permit = GraphPermit.model_validate(permit.model_dump(warnings=False))
     require(all(getattr(permit, key) == getattr(failure, key) for key in
                 ("workflow_id", "workflow_revision_id", "execution_run_id", "failed_node_id", "error_code")))
-    require(permit.edge_id == edge_id and failure.error_code in GRAPH_CODES)
+    require(permit.edge_id == edge_id and permit.operation == GRAPH_OPERATIONS.get(failure.error_code))
     require((snapshot.workflow_id, snapshot.revision_id) == (permit.workflow_id, permit.workflow_revision_id))
     working = authority.working_snapshot(permit)
     require(working and working.workflow_id == snapshot.workflow_id and
@@ -126,8 +134,7 @@ def prepare(authority: GraphAuthority, failure: FailureInformation, edge_id: str
     require(isinstance(edges, list) and len(edges) <= 1)
     original = edges[0] if edges else None
     if original is None:
-        require(edges == [] and permit.operation == GraphOperation.CONNECTION and failure.error_code == "NO_PATH_TO_OUTPUT"
-                and permit.failed_node_id == ports.target)
+        require(edges == [] and failure.error_code == "NO_PATH_TO_OUTPUT" and permit.failed_node_id == ports.target)
     else:
         require(original["id"] == edge_id)
         handle = {"INVALID_SOURCE_HANDLE": "sourceHandle", "INVALID_TARGET_HANDLE": "targetHandle"}.get(failure.error_code)

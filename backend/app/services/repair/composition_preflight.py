@@ -17,13 +17,25 @@ def production_composition_blockers(bindings: RepairBindings) -> tuple[str, ...]
             and bindings.availability.get(dependency) is not Availability.AVAILABLE
         )
     ]
-    # Runtime readiness supports older combined verification fixtures. A production
-    # review must separately identify graph policy, structural validation and history.
+    # Check provider shape without executing descriptors or contacting a provider.
+    # Structural policy and history need their own adapters even when a legacy
+    # combined verifier satisfies runtime readiness.
     for key, adapter, methods in (
+        (Dependency.AUTHORIZATION.value, bindings.access, ("allows",)),
+        (Dependency.FAILURE_EVIDENCE.value, bindings.failures, ("get_failure",)),
+        (Dependency.SNAPSHOT.value, bindings.snapshots, ("save_snapshot",)),
+        (Dependency.REPLACEMENT.value, bindings.replacements, ("get_replacement",)),
+        (Dependency.ORIGINAL_REQUIREMENTS.value, bindings.requirements, ("get_original_requirements",)),
+        (Dependency.ATTEMPT_RESERVATION.value, bindings.attempts, ("begin", "reserve", "finish")),
+        (Dependency.CANDIDATE_EXECUTION.value, bindings.verifier, ("verify",)),
+        (Dependency.REGRESSION_VERIFICATION.value, bindings.verifier, ("get_baseline", "verify")),
+        (Dependency.REVISION_LIFECYCLE.value, bindings.lifecycle,
+         ("promote_candidate", "find_last_working_snapshot", "restore_snapshot")),
+        (Dependency.REPAIR_RECORDING.value, bindings.recorder, ("record_attempt", "record_outcome")),
         ("graph_authority", bindings.graph_authority, ("permit", "working_snapshot")),
         ("structural_validator", bindings.structural, ("check", "inspect_candidate")),
         ("history_reader", bindings.history, ("read",)),
     ):
-        if any(not callable(getattr_static(adapter, method, None)) for method in methods):
+        if key not in blockers and any(not callable(getattr_static(adapter, method, None)) for method in methods):
             blockers.append(key)
     return tuple(blockers)

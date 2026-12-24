@@ -180,6 +180,11 @@ class SnapshotSource(Protocol):
     def save_snapshot(self, workflow_id: str, revision_id: str) -> WorkflowSnapshot | None: ...
 
 
+class CandidateRegistrar(Protocol):
+    def register(self, candidate: WorkflowSnapshot) -> WorkflowSnapshot | None:
+        """Register the isolated graph and return its authoritative immutable identity."""
+        ...
+
 class RevisionLifecycle(Protocol):
     """All active-revision changes must be atomic and check the expected revision."""
 
@@ -221,3 +226,26 @@ class RecoveryRecorder(Protocol):
     ) -> None: ...
 
     def record_outcome(self, result: RecoveryResult) -> None: ...
+
+
+def match_verification(
+    result: VerificationResult, candidate_revision_id: str, baseline: VerificationBaseline
+) -> VerificationResult | None:
+    try:
+        # Revalidate instances too, including anything constructed by an adapter.
+        result = VerificationResult.model_validate(result.model_dump())
+    except Exception:
+        return None
+    if (
+        result.candidate_revision_id != candidate_revision_id
+        or set(result.required_failed_test_ids) != {test.test_id for test in baseline.failed_tests}
+        or set(result.required_regression_test_ids) != {test.test_id for test in baseline.regression_tests}
+        or (result.execution is not None and result.execution.run_id == baseline.execution_run_id)
+    ):
+        return None
+    tests_ran = bool(result.failed_test_reruns or result.regression_test_reruns)
+    if result.structural_validation != VerificationStatus.PASSED:
+        return result if result.execution is None and not tests_ran else None
+    if result.execution is None or result.execution.status != VerificationStatus.PASSED:
+        return result if not tests_ran else None
+    return result

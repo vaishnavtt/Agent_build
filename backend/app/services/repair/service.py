@@ -68,7 +68,9 @@ class RequirementsSource(Protocol):
 
     def get_original_requirements(
         self, workflow_id: str, revision_id: str
-    ) -> OriginalRequirements: ...
+    ) -> OriginalRequirements | None:
+        """Return the verified immutable requirements, or None when unavailable."""
+        ...
 
 
 class WorkflowSchema(Protocol):

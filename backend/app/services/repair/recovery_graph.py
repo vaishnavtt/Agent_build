@@ -20,10 +20,12 @@ from app.schemas.repair import (
 from app.services.repair.diagnosis_router import DiagnosisOutcome, DiagnosisRouter, DiagnosisStatus
 from app.services.repair.graph_policy import GRAPH_CODES, GraphAuthority, GraphPlan, apply, prepare
 from app.services.repair.planning import RepairPlan, RepairPlanner, UnsafeRepair
+from app.services.repair.recovery_contracts import match_verification as _matched_verification
 from app.services.repair.recovery_contracts import (
     AttemptStatus,
     AttemptReservation,
     CandidateEvidence,
+    CandidateRegistrar,
     ProposalReference,
     RecoveryAttempt,
     RecoveryRecorder,
@@ -92,6 +94,7 @@ class RecoveryGraph:
         recorder: RecoveryRecorder | None = None,
         structural: Member5StructuralValidation | None = None,
         graph_authority: GraphAuthority | None = None,
+        candidate_registrar: CandidateRegistrar | None = None,
     ) -> None:
         self._router = router
         self._planner = planner
@@ -101,6 +104,7 @@ class RecoveryGraph:
         self._verifier = verifier
         self._lifecycle = lifecycle
         self._recorder = recorder
+        self._candidate_registrar = candidate_registrar
         self.graph = self._compile()
 
     def _compile(self):
@@ -299,6 +303,14 @@ class RecoveryGraph:
             snapshot = WorkflowSnapshot(
                 state["original"].workflow_id, str(uuid4()), json.dumps(graph, allow_nan=False),
             )
+            if self._candidate_registrar is not None:
+                registered = self._candidate_registrar.register(snapshot)
+                if (
+                    registered is None or registered.workflow_id != snapshot.workflow_id
+                    or registered.revision_id in (snapshot.revision_id, state["original"].revision_id)
+                ):
+                    raise ValueError("The candidate could not be independently registered.")
+                snapshot = registered
         except Exception:
             reason = "Candidate application failed or its safety preconditions changed."
             return {
@@ -468,29 +480,6 @@ def _baseline_matches(baseline: VerificationBaseline | None, request: RecoveryRe
         and len(regression) == len(baseline.regression_tests)
         and not failed.intersection(regression)
     )
-
-
-def _matched_verification(
-    result: VerificationResult, candidate_revision_id: str, baseline: VerificationBaseline
-) -> VerificationResult | None:
-    try:
-        # Revalidate instances too, including anything constructed by an adapter.
-        result = VerificationResult.model_validate(result.model_dump())
-    except Exception:
-        return None
-    if (
-        result.candidate_revision_id != candidate_revision_id
-        or set(result.required_failed_test_ids) != {test.test_id for test in baseline.failed_tests}
-        or set(result.required_regression_test_ids) != {test.test_id for test in baseline.regression_tests}
-        or (result.execution is not None and result.execution.run_id == baseline.execution_run_id)
-    ):
-        return None
-    tests_ran = bool(result.failed_test_reruns or result.regression_test_reruns)
-    if result.structural_validation != VerificationStatus.PASSED:
-        return result if result.execution is None and not tests_ran else None
-    if result.execution is None or result.execution.status != VerificationStatus.PASSED:
-        return result if not tests_ran else None
-    return result
 
 
 def _result(state: RecoveryState) -> RecoveryResult:

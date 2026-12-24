@@ -113,6 +113,10 @@ _MISSING_CONFIGURATION_CODES = {
     DiagnosticCode.EMPTY_LLM_INSTRUCTIONS,
 }
 _MANUAL_CLASSIFICATIONS = {
+    "INPUT_VALIDATION_ERROR": (
+        FailureCategory.EXECUTION,
+        "The runner rejected the execution inputs. Review the required fields and their types.",
+    ),
     DiagnosticCode.MISSING_API_CREDENTIALS: (
         FailureCategory.CREDENTIALS,
         "The failure record reports missing API credentials. An authorized user must configure them.",
