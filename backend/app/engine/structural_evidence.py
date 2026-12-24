@@ -4,6 +4,12 @@ Evidence is built only from the engine validator's typed failure record and
 checked against the actual workflow graph being executed. It is never inferred
 from error text, never taken from caller input, and never fabricates repair
 permission (no GraphPermit fields).
+
+Persistence status is provisional: the checkpoint carries this evidence in
+generic execution ``metrics`` JSON. M1 has no approved typed trusted-only
+write, persisted receipt digest binding, or authorized typed readback for it.
+Until that contract is implemented and tested, this evidence is provisional
+and does not authorize automatic repair.
 """
 
 from __future__ import annotations
@@ -17,6 +23,12 @@ STRUCTURAL_SCHEMA = "member4.structural_failure.v1"
 STRUCTURAL_PRODUCER = "member4.engine.structural_validation"
 STRUCTURAL_SOURCE = "authoritative_engine_graph_validator"
 STRUCTURAL_STAGE = "validation"
+
+# Persistence is provisional in generic ``metrics`` JSON. Automatic repair must
+# stay withheld until Member 1 provides an approved typed trusted-only
+# persistence and readback contract and tests exercise it.
+STRUCTURAL_EVIDENCE_PERSISTENCE = "provisional"
+STRUCTURAL_EVIDENCE_ALLOWS_AUTOMATIC_REPAIR = False
 
 STRUCTURAL_CLASSIFICATIONS = frozenset(
     {

@@ -622,3 +622,13 @@ def test_missing_connection_execution_records_disconnected_node_evidence(env):
             ).read_verified_receipt(principal=alice, execution_id=result.execution_id)
     finally:
         session.close()
+
+
+def test_structural_evidence_is_provisional_and_cannot_authorize_repair():
+    from app.engine.structural_evidence import (
+        STRUCTURAL_EVIDENCE_ALLOWS_AUTOMATIC_REPAIR,
+        STRUCTURAL_EVIDENCE_PERSISTENCE,
+    )
+
+    assert STRUCTURAL_EVIDENCE_PERSISTENCE == "provisional"
+    assert STRUCTURAL_EVIDENCE_ALLOWS_AUTOMATIC_REPAIR is False

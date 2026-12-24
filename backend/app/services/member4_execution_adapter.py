@@ -524,6 +524,10 @@ def _require_valid_structural_failure(receipt: Any) -> None:
     validator record, the graph fingerprint was computed from the executed
     snapshot, and the evidence is bound to this exact terminal FAILED receipt.
     A malformed or mismatched record fails closed.
+
+    Persistence is provisional: evidence currently lives in generic ``metrics``
+    JSON without a Member 1 typed trusted-only read/write contract, so it does
+    not authorize automatic repair.
     """
     metrics = getattr(receipt, "metrics", None)
     if not isinstance(metrics, Mapping):
