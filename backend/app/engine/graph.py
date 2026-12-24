@@ -40,6 +40,27 @@ def _declared_handles(node: Dict[str, Any], key: str) -> Optional[List[str]]:
     return None
 
 
+def _required_ports(
+    node: Dict[str, Any], handles_key: str, defaults_key: str
+) -> List[str]:
+    """Return authoritative required public ports for one connection direction."""
+    declared = _declared_handles(node, handles_key)
+    if declared:
+        return declared
+    node_type = node.get("type")
+    try:
+        from app.services.validation.node_catalog import get_node_definition
+
+        definition = get_node_definition(node_type if isinstance(node_type, str) else None)
+    except Exception:
+        definition = None
+    if isinstance(definition, dict):
+        defaults = definition.get(defaults_key)
+        if isinstance(defaults, list):
+            return [str(item) for item in defaults if isinstance(item, str) and item.strip()]
+    return []
+
+
 class WorkflowGraph:
     """Interprets workflow graph topology, detects cycles, and determines execution order."""
 
@@ -101,7 +122,7 @@ class WorkflowGraph:
                         structural={
                             "classification": "INVALID_SOURCE_HANDLE",
                             "failed_node_id": source,
-                            "edge_id": str(edge_id) if edge_id is not None else None,
+                            "edge_id": str(edge_id),
                             "source_node_id": source,
                             "target_node_id": target,
                             "source_port": str(source_handle),
@@ -124,7 +145,7 @@ class WorkflowGraph:
                         structural={
                             "classification": "INVALID_TARGET_HANDLE",
                             "failed_node_id": target,
-                            "edge_id": str(edge_id) if edge_id is not None else None,
+                            "edge_id": str(edge_id),
                             "source_node_id": source,
                             "target_node_id": target,
                             "source_port": str(source_handle)
@@ -135,26 +156,57 @@ class WorkflowGraph:
                     )
 
         if len(self.nodes) > 1:
-            connected_nodes: Set[str] = set()
+            incoming_nodes: Set[str] = set()
+            outgoing_nodes: Set[str] = set()
             for edge in edges:
-                connected_nodes.add(edge["source"])
-                connected_nodes.add(edge["target"])
-            for node_id in self.nodes:
-                if node_id not in connected_nodes:
+                outgoing_nodes.add(edge["source"])
+                incoming_nodes.add(edge["target"])
+            disconnected_nodes = [
+                node_id
+                for node_id in self.nodes
+                if node_id not in incoming_nodes and node_id not in outgoing_nodes
+            ]
+            if disconnected_nodes:
+                # A missing connection is reported only when the validator can
+                # establish one authoritative public required port for the
+                # direction. Incoming (target-side) requirements take priority
+                # over outgoing requirements for deterministic diagnostics.
+                candidates = []
+                for direction, handles_key, defaults_key, side_nodes in (
+                    ("incoming", "inputHandles", "defaultInputs", incoming_nodes),
+                    ("outgoing", "outputHandles", "defaultOutputs", outgoing_nodes),
+                ):
+                    for node_id in disconnected_nodes:
+                        if node_id in side_nodes:
+                            continue
+                        required = _required_ports(
+                            self.nodes[node_id], handles_key, defaults_key
+                        )
+                        if len(required) == 1:
+                            candidates.append((node_id, direction, required[0]))
+                    if candidates:
+                        break
+                if candidates:
+                    node_id, direction, required_port = candidates[0]
                     raise WorkflowValidationError(
-                        f"Disconnected / orphaned node '{node_id}' has no incoming or outgoing "
-                        "connections in multi-node workflow.",
+                        f"Node '{node_id}' is missing a required {direction} "
+                        f"connection on public port '{required_port}' in multi-node workflow.",
                         node_id=node_id,
                         structural={
-                            "classification": "DISCONNECTED_NODE",
+                            "classification": "MISSING_REQUIRED_CONNECTION",
                             "failed_node_id": node_id,
-                            "edge_id": None,
-                            "source_node_id": None,
-                            "target_node_id": None,
-                            "source_port": None,
-                            "target_port": None,
+                            "connection_direction": direction,
+                            "required_port": required_port,
                         },
                     )
+                # No unambiguous required-port identity: keep the existing
+                # CONFIG_ERROR failure, but do not invent structural evidence.
+                node_id = disconnected_nodes[0]
+                raise WorkflowValidationError(
+                    f"Disconnected / orphaned node '{node_id}' has no incoming or outgoing "
+                    "connections in multi-node workflow.",
+                    node_id=node_id,
+                )
 
     def _build_adjacency(self) -> None:
         for edge in self.edges:

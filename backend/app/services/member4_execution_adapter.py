@@ -535,7 +535,10 @@ def _require_valid_structural_failure(receipt: Any) -> None:
     structural = metrics.get("structural_failure")
     if structural is None:
         return
-    from app.engine.structural_evidence import validate_persisted_structural_failure
+    from app.engine.structural_evidence import (
+        structural_failure_failed_node_id,
+        validate_persisted_structural_failure,
+    )
 
     if not validate_persisted_structural_failure(structural, receipt):
         raise ReceiptIntegrityError(
@@ -544,7 +547,8 @@ def _require_valid_structural_failure(receipt: Any) -> None:
     if (
         _status_value(receipt.status) != "FAILED"
         or getattr(receipt, "error_code", None) != "CONFIG_ERROR"
-        or getattr(receipt, "failed_node_id", None) != structural["failed_node_id"]
+        or getattr(receipt, "failed_node_id", None)
+        != structural_failure_failed_node_id(structural)
     ):
         raise ReceiptIntegrityError(
             "Structural failure evidence does not match the terminal receipt."

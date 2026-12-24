@@ -335,20 +335,39 @@ signatures present in the verified M1 source. If Alan confirms a different
 signature or order, update the binding, tests and this document together
 before claiming compatibility.
 
-## 11. Structural failure evidence status (provisional)
+## 11. Structural failure evidence contract status (provisional persistence)
 
-M4 emits typed `member4.structural_failure.v1` evidence from authoritative
-validator throw sites and validates it against the immutable snapshot. The
-current checkpoint carries it in generic execution `metrics` JSON. That is
-**provisional persistence**, not an approved M1 typed trusted-only write/read
-contract: generic `metrics` has no typed trusted-only write, no persisted
-receipt digest binding, and trusted writes can overwrite or clear the record.
+M4 emits canonical shared declarations from `backend/app/schemas/structural_failure.py`
+against authoritative engine validator throw sites. The exact proposed
+M1/M4/M6 declarations and signatures were posted to Alan on PR #36 comment
+`8022414707` (`https://github.com/vaishnavtt/Agent_build/pull/36#issuecomment-8022414707`):
 
-The checked-in markers make the restriction explicit:
+- Canonical enum `StructuralClassification`: `INVALID_SOURCE_HANDLE`,
+  `INVALID_TARGET_HANDLE`, `MISSING_REQUIRED_CONNECTION`.
+- Versioned evidence `member4.structural_failure.v2` (`schema` key) with
+  classification-specific findings: `InvalidSourceHandleFinding`,
+  `InvalidTargetHandleFinding`, `MissingRequiredConnectionFinding`
+  (`connection_direction` + single authoritative `required_port`).
+- `failed_graph_fingerprint` binds evidence to the exact immutable executed
+  snapshot and is checked against the revision snapshot during readback.
+- Proposed M1 single-ledger extension: `WorkflowExecutionUpdate.structural_failure`,
+  existing `update_execution(execution_id, execution_in, *, principal=None,
+  trusted_runner=None)` trusted-only write, existing
+  `get_authorized_execution_receipt(execution_id, principal)` protected readback,
+  and sanitized `WorkflowExecutionRead.structural_failure` diagnostic fields.
+- Missing-connection evidence is emitted only when the validator can establish
+  one authoritative required public port for the direction; ambiguous required
+  ports keep the existing `CONFIG_ERROR` failure with no invented evidence.
+  `INPUT_VALIDATION_ERROR` and other ordinary failures remain distinct and carry
+  no structural evidence.
+
+The current checkpoint still carries evidence in generic execution `metrics`
+JSON because M1 has not yet confirmed/implemented the dedicated typed field.
+That is **provisional persistence**: generic `metrics` has no typed trusted-only
+write, no immutable terminal binding/readback, and trusted writes can overwrite
+or clear the record. The checked-in markers make the restriction explicit:
 `STRUCTURAL_EVIDENCE_PERSISTENCE = "provisional"` and
-`STRUCTURAL_EVIDENCE_ALLOWS_AUTOMATIC_REPAIR = False`. Automatic repair
-authorization remains unavailable until Alan confirms and M1 implements the
-typed contract proposed in PR #36 comments `7940340425` and `8021945640`:
-dedicated typed trusted-only persistence, authorized typed readback, restart
-durability, persisted receipt digest binding, fail-closed validation, and exact
-write/read signatures.
+`STRUCTURAL_EVIDENCE_ALLOWS_AUTOMATIC_REPAIR = False`. Automatic repair remains
+unavailable until Alan confirms the exact signatures and M1 implements the
+dedicated atomic terminal write, immutable evidence, authorized typed readback,
+restart durability, persisted integrity binding and historical compatibility.

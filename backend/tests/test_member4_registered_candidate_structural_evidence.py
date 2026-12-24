@@ -19,6 +19,12 @@ from app.core.security import (
     derive_principal_id,
 )
 from app.database.base import Base
+from app.engine.graph import WorkflowGraph
+from app.engine.structural_evidence import (
+    build_authoritative_structural_failure,
+    validate_persisted_structural_failure,
+)
+from app.engine.types import WorkflowValidationError
 from app.models.workflow import WorkflowExecutionModel, WorkflowRevisionModel
 from app.schemas.workflow import WorkflowCandidateRevisionCreate, WorkflowCreate
 from app.services.member4_candidate_execution import canonical_graph_digest
@@ -34,6 +40,7 @@ from app.services.member4_execution_adapter import (
 )
 from app.services.member4_execution_bindings import (
     M1ExecutionReceiptStore,
+    M4EngineRunner,
     execute_registered_candidate_case_durable,
     execute_registered_candidate_durable,
     registered_case_idempotency_key,
@@ -501,22 +508,24 @@ def test_invalid_handle_execution_records_authoritative_structural_evidence(env)
     assert receipt.error_code == "CONFIG_ERROR"
     assert receipt.failed_node_id == "in1"
     structural = receipt.metrics["structural_failure"]
-    assert structural["schema"] == "member4.structural_failure.v1"
+    assert structural["schema"] == "member4.structural_failure.v2"
     assert structural["workflow_id"] == workflow_id
     assert structural["workflow_revision_id"] == candidate_id
     assert structural["execution_id"] == result.execution_id
-    assert structural["failed_node_id"] == "in1"
-    assert structural["classification"] == "INVALID_SOURCE_HANDLE"
     assert structural["failed_graph_fingerprint"] == fingerprint(snapshot)
-    assert structural["edge_id"] == "e-bad"
-    assert structural["source_node_id"] == "in1"
-    assert structural["target_node_id"] == "out1"
-    assert structural["source_port"] == "missing_out"
-    assert structural["target_port"] == "in"
+    assert structural["finding"] == {
+        "classification": "INVALID_SOURCE_HANDLE",
+        "failed_node_id": "in1",
+        "edge_id": "e-bad",
+        "source_node_id": "in1",
+        "target_node_id": "out1",
+        "source_port": "missing_out",
+        "target_port": "in",
+    }
     assert structural["provenance"] == {
         "producer": "member4.engine.structural_validation",
         "stage": "validation",
-        "schema": "member4.structural_failure.v1",
+        "schema": "member4.structural_failure.v2",
         "source": "authoritative_engine_graph_validator",
     }
     # No fabricated repair permission fields.
@@ -550,7 +559,7 @@ def test_invalid_handle_execution_records_authoritative_structural_evidence(env)
             ).read_verified_receipt(principal=alice, execution_id=result.execution_id)
 
         tampered = copy.deepcopy(original_metrics)
-        tampered["structural_failure"]["edge_id"] = "e-other"
+        tampered["structural_failure"]["finding"]["edge_id"] = "e-other"
         row.metrics = tampered
         session.commit()
         with pytest.raises(ReceiptIntegrityError):
@@ -564,7 +573,69 @@ def test_invalid_handle_execution_records_authoritative_structural_evidence(env)
         session.close()
 
 
-def test_missing_connection_execution_records_disconnected_node_evidence(env):
+def test_invalid_target_handle_execution_records_authoritative_evidence(env):
+    _db_path, SessionLocal = env
+    alice = make_principal("alice")
+    workflow_id, prod_rev = seed_production(SessionLocal, alice)
+    nodes = copy.deepcopy(NODES)
+    nodes[0]["outputHandles"] = ["out"]
+    nodes[1]["inputHandles"] = ["in"]
+    snapshot = graph_snapshot(
+        workflow_id,
+        nodes=nodes,
+        edges=[{
+            "id": "e-bad-target",
+            "source": "in1",
+            "target": "out1",
+            "sourceHandle": "out",
+            "targetHandle": "missing_in",
+        }],
+    )
+    candidate_id = register_candidate(SessionLocal, alice, workflow_id, prod_rev, snapshot)
+    scope = make_scope(workflow_id, prod_rev)
+    engine = CountingEngine()
+
+    result = run_candidate_case(
+        SessionLocal, alice, lookup=CaseLookup(), scope=scope,
+        candidate_revision_id=candidate_id, engine=engine,
+    )
+    assert len(engine.calls) == 1
+    assert result.status == "FAILED"
+    receipt = result.receipt
+    assert receipt.error_code == "CONFIG_ERROR"
+    assert receipt.failed_node_id == "out1"
+    assert receipt.metrics["failed_edge_id"] == "e-bad-target"
+    structural = receipt.metrics["structural_failure"]
+    assert structural["schema"] == "member4.structural_failure.v2"
+    assert structural["failed_graph_fingerprint"] == fingerprint(snapshot)
+    assert structural["workflow_revision_id"] == candidate_id
+    assert structural["execution_id"] == result.execution_id
+    assert structural["finding"] == {
+        "classification": "INVALID_TARGET_HANDLE",
+        "failed_node_id": "out1",
+        "edge_id": "e-bad-target",
+        "source_node_id": "in1",
+        "target_node_id": "out1",
+        "source_port": "out",
+        "target_port": "missing_in",
+    }
+
+    session = SessionLocal()
+    try:
+        store = M1ExecutionReceiptStore(WorkflowService(session), inputs=PAYLOAD)
+        evidence = RegisteredCaseReceiptReader(
+            store,
+            case_id=CASE_ID,
+            definition_revision_id=DEFINITION_REVISION_ID,
+            definition_digest=DEFINITION_DIGEST,
+        ).read_verified_receipt(principal=alice, execution_id=result.execution_id)
+        assert evidence.is_intact()
+        assert evidence.receipt_snapshot().metrics["structural_failure"] == structural
+    finally:
+        session.close()
+
+
+def test_missing_connection_execution_records_required_port_evidence(env):
     _db_path, SessionLocal = env
     alice = make_principal("alice")
     workflow_id, prod_rev = seed_production(SessionLocal, alice)
@@ -581,18 +652,18 @@ def test_missing_connection_execution_records_disconnected_node_evidence(env):
     assert result.status == "FAILED"
     receipt = result.receipt
     assert receipt.error_code == "CONFIG_ERROR"
-    assert receipt.failed_node_id == "in1"
+    assert receipt.failed_node_id == "out1"
     structural = receipt.metrics["structural_failure"]
-    assert structural["classification"] == "DISCONNECTED_NODE"
-    assert structural["failed_node_id"] == "in1"
+    assert structural["schema"] == "member4.structural_failure.v2"
     assert structural["failed_graph_fingerprint"] == fingerprint(snapshot)
     assert structural["workflow_revision_id"] == candidate_id
     assert structural["execution_id"] == result.execution_id
-    assert structural["edge_id"] is None
-    assert structural["source_node_id"] is None
-    assert structural["target_node_id"] is None
-    assert structural["source_port"] is None
-    assert structural["target_port"] is None
+    assert structural["finding"] == {
+        "classification": "MISSING_REQUIRED_CONNECTION",
+        "failed_node_id": "out1",
+        "connection_direction": "incoming",
+        "required_port": "input",
+    }
     assert structural["provenance"]["producer"] == "member4.engine.structural_validation"
 
     session = SessionLocal()
@@ -610,7 +681,7 @@ def test_missing_connection_execution_records_disconnected_node_evidence(env):
         # A receipt-level field mismatch in persisted structural evidence fails closed.
         row = session.query(WorkflowExecutionModel).filter_by(id=result.execution_id).one()
         tampered = copy.deepcopy(row.metrics)
-        tampered["structural_failure"]["failed_node_id"] = "out1"
+        tampered["structural_failure"]["finding"]["failed_node_id"] = "in1"
         row.metrics = tampered
         session.commit()
         with pytest.raises(ReceiptIntegrityError):
@@ -622,6 +693,102 @@ def test_missing_connection_execution_records_disconnected_node_evidence(env):
             ).read_verified_receipt(principal=alice, execution_id=result.execution_id)
     finally:
         session.close()
+
+
+def test_engine_validator_reports_outgoing_missing_required_connection():
+    workflow = {
+        "id": "wf-outgoing-missing",
+        "nodes": [
+            {"id": "in1", "type": "Input", "name": "Input", "config": {"required": True}},
+            {"id": "in2", "type": "Input", "name": "Input 2", "config": {"required": True}},
+        ],
+        "edges": [],
+    }
+    with pytest.raises(WorkflowValidationError) as raised:
+        WorkflowGraph(workflow["nodes"], workflow["edges"])
+    exc = raised.value
+    assert exc.error_code.value == "CONFIG_ERROR"
+    assert exc.node_id == "in1"
+    assert exc.structural == {
+        "classification": "MISSING_REQUIRED_CONNECTION",
+        "failed_node_id": "in1",
+        "connection_direction": "outgoing",
+        "required_port": "output",
+    }
+    evidence = build_authoritative_structural_failure(
+        workflow,
+        exc,
+        workflow_id="wf-outgoing-missing",
+        workflow_revision_id="rev-1",
+        execution_id="exec-1",
+    )
+    assert evidence is not None
+    assert evidence["finding"] == exc.structural
+    assert evidence["failed_graph_fingerprint"] == fingerprint(workflow)
+
+
+def test_input_validation_error_stays_distinct_without_structural_evidence():
+    workflow = graph_snapshot("wf-input-validation")
+    runner = M4EngineRunner()
+    report = asyncio.run(
+        runner.execute(
+            workflow=workflow,
+            inputs={},
+            execution_id="exec-input-validation",
+            workflow_revision_id="rev-1",
+        )
+    )
+    assert report.status.value == "FAILED"
+    assert report.error_code == "INPUT_VALIDATION_ERROR"
+    assert report.failed_node_id == "in1"
+    assert report.metrics.structural_failure is None
+
+
+def test_unsupported_classification_fails_closed_without_evidence():
+    workflow = graph_snapshot("wf-unsupported")
+    exc = WorkflowValidationError(
+        "unsupported structural classification",
+        node_id="in1",
+        edge_id="e-bad",
+        structural={
+            "classification": "UNSUPPORTED_CLASSIFICATION",
+            "failed_node_id": "in1",
+            "edge_id": "e-bad",
+            "source_node_id": "in1",
+            "target_node_id": "out1",
+            "source_port": "missing_out",
+            "target_port": "in",
+        },
+    )
+    assert build_authoritative_structural_failure(
+        workflow,
+        exc,
+        workflow_id="wf-unsupported",
+        workflow_revision_id="rev-1",
+        execution_id="exec-unsupported",
+    ) is None
+    assert validate_persisted_structural_failure(
+        {
+            "schema": "member4.structural_failure.v2",
+            "workflow_id": "wf-unsupported",
+            "workflow_revision_id": "rev-1",
+            "execution_id": "exec-unsupported",
+            "failed_graph_fingerprint": "0" * 64,
+            "finding": {"classification": "UNSUPPORTED_CLASSIFICATION"},
+            "provenance": {
+                "producer": "member4.engine.structural_validation",
+                "stage": "validation",
+                "schema": "member4.structural_failure.v2",
+                "source": "authoritative_engine_graph_validator",
+            },
+        },
+        SimpleNamespace(
+            workflow_id="wf-unsupported",
+            workflow_revision_id="rev-1",
+            execution_id="exec-unsupported",
+            failed_node_id="in1",
+        ),
+    ) is False
 
 
 def test_structural_evidence_is_provisional_and_cannot_authorize_repair():

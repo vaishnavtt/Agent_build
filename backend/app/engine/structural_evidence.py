@@ -1,15 +1,14 @@
 """Authoritative Member 4 structural failure evidence.
 
-Evidence is built only from the engine validator's typed failure record and
-checked against the actual workflow graph being executed. It is never inferred
-from error text, never taken from caller input, and never fabricates repair
+Evidence is built only from the engine validator's typed finding and checked
+against the actual workflow graph being executed.  It is never inferred from
+error text, never taken from caller input, and never fabricates repair
 permission (no GraphPermit fields).
 
-Persistence status is provisional: the checkpoint carries this evidence in
-generic execution ``metrics`` JSON. M1 has no approved typed trusted-only
-write, persisted receipt digest binding, or authorized typed readback for it.
-Until that contract is implemented and tested, this evidence is provisional
-and does not authorize automatic repair.
+Persistence status remains provisional until Member 1 provides the agreed
+typed trusted-only write, immutable terminal persistence and authorized typed
+readback for the dedicated field.  Until then the evidence is carried in
+generic execution ``metrics`` JSON and does not authorize automatic repair.
 """
 
 from __future__ import annotations
@@ -17,9 +16,22 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping, Optional
 
+from pydantic import TypeAdapter, ValidationError
+
+from app.schemas.structural_failure import (
+    STRUCTURAL_EVIDENCE_VERSION,
+    ConnectionDirection,
+    InvalidSourceHandleFinding,
+    InvalidTargetHandleFinding,
+    MissingRequiredConnectionFinding,
+    StructuralClassification,
+    StructuralEvidenceProvenance,
+    StructuralFailureEvidence,
+    StructuralFailureFinding,
+)
 from app.services.repair.graph_policy import fingerprint as canonical_fingerprint
 
-STRUCTURAL_SCHEMA = "member4.structural_failure.v1"
+STRUCTURAL_SCHEMA = STRUCTURAL_EVIDENCE_VERSION
 STRUCTURAL_PRODUCER = "member4.engine.structural_validation"
 STRUCTURAL_SOURCE = "authoritative_engine_graph_validator"
 STRUCTURAL_STAGE = "validation"
@@ -31,39 +43,23 @@ STRUCTURAL_EVIDENCE_PERSISTENCE = "provisional"
 STRUCTURAL_EVIDENCE_ALLOWS_AUTOMATIC_REPAIR = False
 
 STRUCTURAL_CLASSIFICATIONS = frozenset(
-    {
-        "INVALID_SOURCE_HANDLE",
-        "INVALID_TARGET_HANDLE",
-        "DISCONNECTED_NODE",
-    }
+    classification.value for classification in StructuralClassification
 )
 
-_PROVENANCE = {
-    "producer": STRUCTURAL_PRODUCER,
-    "stage": STRUCTURAL_STAGE,
-    "schema": STRUCTURAL_SCHEMA,
-    "source": STRUCTURAL_SOURCE,
-}
-
-_REQUIRED_KEYS = frozenset(
+_FINDING_ADAPTER = TypeAdapter(StructuralFailureFinding)
+_DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_TOP_LEVEL_KEYS = frozenset(
     {
         "schema",
         "workflow_id",
         "workflow_revision_id",
         "execution_id",
-        "failed_node_id",
-        "classification",
         "failed_graph_fingerprint",
-        "edge_id",
-        "source_node_id",
-        "target_node_id",
-        "source_port",
-        "target_port",
+        "finding",
         "provenance",
     }
 )
-
-_DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_PROVENANCE_KEYS = frozenset({"producer", "stage", "schema", "source"})
 
 
 def _identifier(value: Any) -> bool:
@@ -92,6 +88,30 @@ def _declared_handles(node: Mapping[str, Any], key: str) -> Optional[list[str]]:
     return None
 
 
+def _required_ports(
+    node: Mapping[str, Any], handles_key: str, defaults_key: str
+) -> list[str]:
+    declared = _declared_handles(node, handles_key)
+    if declared:
+        return declared
+    node_type = node.get("type")
+    try:
+        from app.services.validation.node_catalog import get_node_definition
+
+        definition = get_node_definition(node_type if isinstance(node_type, str) else None)
+    except Exception:
+        definition = None
+    if isinstance(definition, Mapping):
+        defaults = definition.get(defaults_key)
+        if isinstance(defaults, list):
+            return [
+                str(item)
+                for item in defaults
+                if isinstance(item, str) and item.strip()
+            ]
+    return []
+
+
 def _workflow_identity(workflow: Mapping[str, Any]) -> Any:
     workflow_id = workflow.get("id")
     if not workflow_id:
@@ -99,6 +119,129 @@ def _workflow_identity(workflow: Mapping[str, Any]) -> Any:
         if isinstance(metadata, Mapping):
             workflow_id = metadata.get("id")
     return workflow_id
+
+
+def _node_map(workflow: Mapping[str, Any]) -> Optional[dict[str, Mapping[str, Any]]]:
+    nodes = workflow.get("nodes")
+    if not isinstance(nodes, list):
+        return None
+    node_by_id: dict[str, Mapping[str, Any]] = {}
+    for node in nodes:
+        if isinstance(node, Mapping) and _identifier(node.get("id")):
+            node_by_id[node["id"]] = node
+    return node_by_id
+
+
+def _edges(workflow: Mapping[str, Any]) -> Optional[list[Mapping[str, Any]]]:
+    edges = workflow.get("edges")
+    if not isinstance(edges, list):
+        return None
+    if not all(isinstance(edge, Mapping) for edge in edges):
+        return None
+    return edges
+
+
+def _verify_finding_against_graph(
+    finding: Any, workflow: Mapping[str, Any]
+) -> bool:
+    node_by_id = _node_map(workflow)
+    edges = _edges(workflow)
+    if node_by_id is None or edges is None:
+        return False
+    failed_node_id = finding.failed_node_id
+    if failed_node_id not in node_by_id:
+        return False
+
+    if isinstance(finding, (InvalidSourceHandleFinding, InvalidTargetHandleFinding)):
+        edge = next(
+            (
+                item
+                for item in edges
+                if _identifier(item.get("id")) and item.get("id") == finding.edge_id
+            ),
+            None,
+        )
+        if edge is None:
+            return False
+        if (
+            edge.get("source") != finding.source_node_id
+            or edge.get("target") != finding.target_node_id
+        ):
+            return False
+        if (
+            finding.source_node_id not in node_by_id
+            or finding.target_node_id not in node_by_id
+        ):
+            return False
+        if _named_port(edge.get("sourceHandle")) != finding.source_port:
+            return False
+        if _named_port(edge.get("targetHandle")) != finding.target_port:
+            return False
+        if isinstance(finding, InvalidSourceHandleFinding):
+            if failed_node_id != finding.source_node_id:
+                return False
+            declared = _declared_handles(
+                node_by_id[finding.source_node_id], "outputHandles"
+            )
+            if declared is None or finding.source_port in declared:
+                return False
+        else:
+            if failed_node_id != finding.target_node_id:
+                return False
+            declared = _declared_handles(
+                node_by_id[finding.target_node_id], "inputHandles"
+            )
+            if declared is None or finding.target_port in declared:
+                return False
+        return True
+
+    if isinstance(finding, MissingRequiredConnectionFinding):
+        if len(node_by_id) <= 1:
+            return False
+        direction = finding.connection_direction
+        if direction == ConnectionDirection.INCOMING:
+            if any(edge.get("target") == failed_node_id for edge in edges):
+                return False
+            required = _required_ports(
+                node_by_id[failed_node_id], "inputHandles", "defaultInputs"
+            )
+        else:
+            if any(edge.get("source") == failed_node_id for edge in edges):
+                return False
+            required = _required_ports(
+                node_by_id[failed_node_id], "outputHandles", "defaultOutputs"
+            )
+        return len(required) == 1 and required[0] == finding.required_port
+
+    return False
+
+
+def _parse_finding(value: Any) -> Optional[Any]:
+    if not isinstance(value, Mapping):
+        return None
+    try:
+        finding = _FINDING_ADAPTER.validate_python(dict(value))
+    except (ValidationError, TypeError, ValueError):
+        return None
+    return finding
+
+
+def _parse_evidence(value: Any) -> Optional[StructuralFailureEvidence]:
+    if not isinstance(value, Mapping):
+        return None
+    if set(value.keys()) != _TOP_LEVEL_KEYS:
+        return None
+    if not isinstance(value.get("finding"), Mapping):
+        return None
+    if not isinstance(value.get("provenance"), Mapping):
+        return None
+    if set(value["provenance"].keys()) != _PROVENANCE_KEYS:
+        return None
+    try:
+        evidence = StructuralFailureEvidence.model_validate(dict(value))
+    except (ValidationError, TypeError, ValueError):
+        return None
+    return evidence
 
 
 def build_authoritative_structural_failure(
@@ -109,15 +252,16 @@ def build_authoritative_structural_failure(
     workflow_revision_id: Any,
     execution_id: Any,
 ) -> Optional[dict[str, Any]]:
-    """Return typed structural evidence, or None when it cannot be verified.
+    """Return canonical typed structural evidence, or None when unverifiable.
 
-    The exception supplies only the validator's classification and the
-    identity of the failed node/edge/ports. Every value is checked against the
-    actual graph snapshot. The graph fingerprint is recomputed from that
-    snapshot. Any mismatch fails closed (returns None).
+    The exception supplies only the authoritative validator finding. Every
+    value is checked against the actual graph snapshot and the graph
+    fingerprint is recomputed from that snapshot. Any mismatch or unsupported
+    classification fails closed (returns None).
     """
     structural = getattr(exc, "structural", None)
-    if not isinstance(structural, Mapping):
+    finding = _parse_finding(structural)
+    if finding is None:
         return None
     if not isinstance(workflow, Mapping):
         return None
@@ -129,264 +273,113 @@ def build_authoritative_structural_failure(
     if _workflow_identity(workflow) != workflow_id:
         return None
 
-    classification = structural.get("classification")
-    if classification not in STRUCTURAL_CLASSIFICATIONS:
-        return None
-
     failed_node_id = getattr(exc, "node_id", None)
-    if not _identifier(failed_node_id):
+    if failed_node_id != finding.failed_node_id:
         return None
-    if structural.get("failed_node_id") != failed_node_id:
+    exception_edge_id = getattr(exc, "edge_id", None)
+    if isinstance(
+        finding, (InvalidSourceHandleFinding, InvalidTargetHandleFinding)
+    ) and exception_edge_id != finding.edge_id:
         return None
-
-    nodes = workflow.get("nodes")
-    edges = workflow.get("edges")
-    if not isinstance(nodes, list) or not isinstance(edges, list):
+    if not _verify_finding_against_graph(finding, workflow):
         return None
-    node_by_id: dict[str, Mapping[str, Any]] = {}
-    for node in nodes:
-        if isinstance(node, Mapping) and _identifier(node.get("id")):
-            node_by_id[node["id"]] = node
-    if failed_node_id not in node_by_id:
-        return None
-
-    edge_id = structural.get("edge_id")
-    source_node_id = structural.get("source_node_id")
-    target_node_id = structural.get("target_node_id")
-    source_port = structural.get("source_port")
-    target_port = structural.get("target_port")
-
-    if classification in ("INVALID_SOURCE_HANDLE", "INVALID_TARGET_HANDLE"):
-        if not _identifier(edge_id):
-            return None
-        edge = next(
-            (
-                item
-                for item in edges
-                if isinstance(item, Mapping) and item.get("id") == edge_id
-            ),
-            None,
-        )
-        if edge is None:
-            return None
-        if edge.get("source") != source_node_id or edge.get("target") != target_node_id:
-            return None
-        if source_node_id not in node_by_id or target_node_id not in node_by_id:
-            return None
-        if _named_port(edge.get("sourceHandle")) != _named_port(source_port):
-            return None
-        if _named_port(edge.get("targetHandle")) != _named_port(target_port):
-            return None
-        if classification == "INVALID_SOURCE_HANDLE":
-            if failed_node_id != source_node_id or _named_port(source_port) is None:
-                return None
-            declared = _declared_handles(
-                node_by_id[source_node_id], "outputHandles"
-            )
-            if declared is None or _named_port(source_port) in declared:
-                return None
-        else:
-            if failed_node_id != target_node_id or _named_port(target_port) is None:
-                return None
-            declared = _declared_handles(node_by_id[target_node_id], "inputHandles")
-            if declared is None or _named_port(target_port) in declared:
-                return None
-    else:
-        # DISCONNECTED_NODE: no edge exists for the failed node.
-        if len(node_by_id) <= 1:
-            return None
-        if any(
-            value is not None
-            for value in (edge_id, source_node_id, target_node_id, source_port, target_port)
-        ):
-            return None
-        for edge in edges:
-            if not isinstance(edge, Mapping):
-                return None
-            if edge.get("source") == failed_node_id or edge.get("target") == failed_node_id:
-                return None
 
     try:
         failed_graph_fingerprint = canonical_fingerprint(dict(workflow))
     except (TypeError, ValueError, RecursionError):
         return None
-    if not _DIGEST_PATTERN.match(failed_graph_fingerprint):
+    if not isinstance(failed_graph_fingerprint, str) or not _DIGEST_PATTERN.match(
+        failed_graph_fingerprint
+    ):
         return None
 
-    return {
-        "schema": STRUCTURAL_SCHEMA,
-        "workflow_id": workflow_id,
-        "workflow_revision_id": workflow_revision_id,
-        "execution_id": execution_id,
-        "failed_node_id": failed_node_id,
-        "classification": classification,
-        "failed_graph_fingerprint": failed_graph_fingerprint,
-        "edge_id": edge_id,
-        "source_node_id": source_node_id,
-        "target_node_id": target_node_id,
-        "source_port": _named_port(source_port),
-        "target_port": _named_port(target_port),
-        "provenance": dict(_PROVENANCE),
-    }
+    try:
+        evidence = StructuralFailureEvidence(
+            workflow_id=workflow_id,
+            workflow_revision_id=workflow_revision_id,
+            execution_id=execution_id,
+            failed_graph_fingerprint=failed_graph_fingerprint,
+            finding=finding,
+            provenance=StructuralEvidenceProvenance(),
+        )
+    except (ValidationError, TypeError, ValueError):
+        return None
+    return evidence.model_dump(mode="json", by_alias=True)
 
 
 def verify_structural_failure_against_snapshot(
     value: Any, snapshot: Any
 ) -> bool:
-    """Verify a persisted structural record against an authoritative snapshot.
+    """Verify persisted structural evidence against an authoritative snapshot.
 
     Recomputes the failed graph fingerprint and re-checks edge, node and
-    named-port identity against the actual graph. Any mismatch fails closed.
+    public-port identity against the actual graph. Any mismatch fails closed.
     """
-    if not isinstance(value, Mapping) or not isinstance(snapshot, Mapping):
+    evidence = _parse_evidence(value)
+    if evidence is None:
         return False
-    if not all(key in value for key in _REQUIRED_KEYS):
+    if not isinstance(snapshot, Mapping):
         return False
-    if _workflow_identity(snapshot) != value.get("workflow_id"):
-        return False
-    classification = value.get("classification")
-    if classification not in STRUCTURAL_CLASSIFICATIONS:
-        return False
-    failed_node_id = value.get("failed_node_id")
-    if not _identifier(failed_node_id):
+    if _workflow_identity(snapshot) != evidence.workflow_id:
         return False
     try:
         fingerprint = canonical_fingerprint(dict(snapshot))
     except (TypeError, ValueError, RecursionError):
         return False
-    if value.get("failed_graph_fingerprint") != fingerprint:
+    if not isinstance(fingerprint, str) or not _DIGEST_PATTERN.match(fingerprint):
         return False
-
-    nodes = snapshot.get("nodes")
-    edges = snapshot.get("edges")
-    if not isinstance(nodes, list) or not isinstance(edges, list):
+    if evidence.failed_graph_fingerprint != fingerprint:
         return False
-    node_by_id: dict[str, Mapping[str, Any]] = {}
-    for node in nodes:
-        if isinstance(node, Mapping) and _identifier(node.get("id")):
-            node_by_id[node["id"]] = node
-    if failed_node_id not in node_by_id:
-        return False
-
-    edge_id = value.get("edge_id")
-    source_node_id = value.get("source_node_id")
-    target_node_id = value.get("target_node_id")
-    source_port = value.get("source_port")
-    target_port = value.get("target_port")
-
-    if classification in ("INVALID_SOURCE_HANDLE", "INVALID_TARGET_HANDLE"):
-        if not _identifier(edge_id):
-            return False
-        edge = next(
-            (
-                item
-                for item in edges
-                if isinstance(item, Mapping) and item.get("id") == edge_id
-            ),
-            None,
-        )
-        if edge is None:
-            return False
-        if edge.get("source") != source_node_id or edge.get("target") != target_node_id:
-            return False
-        if source_node_id not in node_by_id or target_node_id not in node_by_id:
-            return False
-        if _named_port(edge.get("sourceHandle")) != _named_port(source_port):
-            return False
-        if _named_port(edge.get("targetHandle")) != _named_port(target_port):
-            return False
-        if classification == "INVALID_SOURCE_HANDLE":
-            if failed_node_id != source_node_id or _named_port(source_port) is None:
-                return False
-            declared = _declared_handles(node_by_id[source_node_id], "outputHandles")
-            if declared is None or _named_port(source_port) in declared:
-                return False
-        else:
-            if failed_node_id != target_node_id or _named_port(target_port) is None:
-                return False
-            declared = _declared_handles(node_by_id[target_node_id], "inputHandles")
-            if declared is None or _named_port(target_port) in declared:
-                return False
-        return True
-
-    if len(node_by_id) <= 1:
-        return False
-    if any(
-        item is not None
-        for item in (edge_id, source_node_id, target_node_id, source_port, target_port)
-    ):
-        return False
-    for edge in edges:
-        if not isinstance(edge, Mapping):
-            return False
-        if edge.get("source") == failed_node_id or edge.get("target") == failed_node_id:
-            return False
-    return True
+    return _verify_finding_against_graph(evidence.finding, snapshot)
 
 
-def validate_persisted_structural_failure(
-    value: Any, receipt: Any
-) -> bool:
+def validate_persisted_structural_failure(value: Any, receipt: Any) -> bool:
     """Check one persisted structural evidence record against its receipt.
 
     This verifies shape, identity binding, allowed values and provenance. The
-    graph fingerprint itself is recomputed authoritatively before persistence;
-    here it is bound into the protected receipt evidence digest.
+    graph fingerprint is recomputed authoritatively before persistence and
+    verified against the revision snapshot during readback; here it is bound
+    into the protected receipt evidence digest.
     """
-    if not isinstance(value, Mapping):
-        return False
-    if set(value.keys()) != _REQUIRED_KEYS:
-        return False
-    if value.get("schema") != STRUCTURAL_SCHEMA:
-        return False
-    if value.get("provenance") != _PROVENANCE:
-        return False
-    if not all(
-        _identifier(value.get(key))
-        for key in ("workflow_id", "workflow_revision_id", "execution_id", "failed_node_id")
-    ):
+    evidence = _parse_evidence(value)
+    if evidence is None:
         return False
     if (
-        value.get("workflow_id") != getattr(receipt, "workflow_id", None)
-        or value.get("workflow_revision_id")
+        evidence.workflow_id != getattr(receipt, "workflow_id", None)
+        or evidence.workflow_revision_id
         != getattr(receipt, "workflow_revision_id", None)
-        or value.get("execution_id") != getattr(receipt, "execution_id", None)
-        or value.get("failed_node_id") != getattr(receipt, "failed_node_id", None)
+        or evidence.execution_id != getattr(receipt, "execution_id", None)
+        or evidence.finding.failed_node_id
+        != getattr(receipt, "failed_node_id", None)
     ):
         return False
-    classification = value.get("classification")
-    if classification not in STRUCTURAL_CLASSIFICATIONS:
-        return False
-    fingerprint = value.get("failed_graph_fingerprint")
-    if not isinstance(fingerprint, str) or not _DIGEST_PATTERN.match(fingerprint):
-        return False
+    return True
 
-    edge_id = value.get("edge_id")
-    source_node_id = value.get("source_node_id")
-    target_node_id = value.get("target_node_id")
-    source_port = value.get("source_port")
-    target_port = value.get("target_port")
 
-    if classification in ("INVALID_SOURCE_HANDLE", "INVALID_TARGET_HANDLE"):
-        if not all(
-            _identifier(item)
-            for item in (edge_id, source_node_id, target_node_id, value["failed_node_id"])
-        ):
-            return False
-        if source_port is not None and not _identifier(source_port):
-            return False
-        if target_port is not None and not _identifier(target_port):
-            return False
-        if classification == "INVALID_SOURCE_HANDLE":
-            if source_port is None or value["failed_node_id"] != source_node_id:
-                return False
-        else:
-            if target_port is None or value["failed_node_id"] != target_node_id:
-                return False
-        return True
+def structural_failure_failed_node_id(value: Any) -> Optional[str]:
+    """Return the failed node id from validated structural evidence, else None."""
+    if not isinstance(value, Mapping) or not isinstance(value.get("finding"), Mapping):
+        return None
+    finding = _parse_finding(value.get("finding"))
+    if finding is None:
+        return None
+    return finding.failed_node_id
 
-    # DISCONNECTED_NODE has no edge or named ports.
-    return all(
-        item is None
-        for item in (edge_id, source_node_id, target_node_id, source_port, target_port)
-    )
+
+def structural_failure_edge_id(value: Any) -> Optional[str]:
+    """Return the failed edge id for handle findings, else None."""
+    if not isinstance(value, Mapping):
+        return None
+    finding = _parse_finding(value.get("finding"))
+    if isinstance(finding, (InvalidSourceHandleFinding, InvalidTargetHandleFinding)):
+        return finding.edge_id
+    return None
+
+
+def structural_failure_classification(value: Any) -> Optional[str]:
+    if not isinstance(value, Mapping):
+        return None
+    finding = _parse_finding(value.get("finding"))
+    if finding is None:
+        return None
+    return finding.classification.value

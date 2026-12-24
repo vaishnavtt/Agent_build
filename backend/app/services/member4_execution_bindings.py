@@ -45,7 +45,10 @@ from app.services.member4_execution_adapter import (
     _input_digest,
     registered_case_claim_key,
 )
-from app.engine.structural_evidence import build_authoritative_structural_failure
+from app.engine.structural_evidence import (
+    build_authoritative_structural_failure,
+    structural_failure_edge_id,
+)
 from app.services.repair.graph_policy import fingerprint as canonical_graph_digest
 from app.services.repair.recovery_contracts import RecoveryScope
 from app.services.member4_candidate_execution import (
@@ -790,9 +793,7 @@ class M4EngineRunner:
                 workflow_revision_id=workflow_revision_id,
                 execution_id=execution_id,
             )
-            failed_edge_id = (
-                structural_failure["edge_id"] if structural_failure else None
-            )
+            failed_edge_id = structural_failure_edge_id(structural_failure)
             return ExecutionReportResponse(
                 execution_id=execution_id,
                 workflow_id=workflow_id,
