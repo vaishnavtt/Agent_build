@@ -38,7 +38,11 @@ from app.models.workflow import WorkflowExecutionModel
 from app.schemas.canonical_workflow import RequirementsBaselineReference
 from app.schemas.testing import TestCaseSchema as Member5TestCase
 from app.schemas.testing import TypedOutputAssertion
-from app.schemas.workflow import ExecutionClaimRequest, WorkflowCreate
+from app.schemas.workflow import (
+    ExecutionClaimRequest,
+    WorkflowCreate,
+    WorkflowExecutionUpdate,
+)
 from app.services.member4_execution_adapter import (
     CaseBindingError,
     IdempotencyConflict,
@@ -895,3 +899,331 @@ def test_real_m5_context_requires_authoritative_definition_revision(acceptance):
     )
     assert "definition_revision_id" in signature.parameters
     assert signature.parameters["definition_revision_id"].default is inspect.Parameter.empty
+
+
+# ---------------------------------------------------------------------------
+# Exact M1/M4 public signature compatibility
+# ---------------------------------------------------------------------------
+
+
+def test_exact_m1_and_m4_public_signature_order():
+    from app.services.member4_execution_adapter import RegisteredCaseClaimProvider
+
+    claim = inspect.signature(WorkflowService.claim_execution)
+    assert list(claim.parameters) == [
+        "self",
+        "workflow_id",
+        "claim_in",
+        "case_id",
+        "definition_digest",
+        "claim_id",
+        "baseline_id",
+        "baseline_digest",
+        "definition_revision_id",
+    ]
+    for name in ("self", "workflow_id", "claim_in"):
+        assert claim.parameters[name].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    for name in (
+        "case_id",
+        "definition_digest",
+        "claim_id",
+        "baseline_id",
+        "baseline_digest",
+        "definition_revision_id",
+    ):
+        assert claim.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+        assert claim.parameters[name].default is None
+
+    provenance = inspect.signature(WorkflowService.get_registered_case_provenance)
+    assert list(provenance.parameters) == ["self", "execution_id", "principal"]
+    receipt = inspect.signature(WorkflowService.get_authorized_execution_receipt)
+    assert list(receipt.parameters) == ["self", "execution_id", "principal"]
+    update = inspect.signature(WorkflowService.update_execution)
+    assert list(update.parameters) == [
+        "self",
+        "execution_id",
+        "execution_in",
+        "principal",
+        "trusted_runner",
+    ]
+    for name in ("principal", "trusted_runner"):
+        assert update.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+        assert update.parameters[name].default is None
+    revision = inspect.signature(WorkflowService.get_revision)
+    assert list(revision.parameters) == ["self", "workflow_id", "revision_id"]
+
+    for target in (M1ExecutionReceiptStore, RegisteredCaseClaimProvider):
+        signature = inspect.signature(target.claim_registered_case)
+        assert list(signature.parameters) == [
+            "self",
+            "owner_id",
+            "workflow_id",
+            "workflow_revision_id",
+            "idempotency_key",
+            "input_digest",
+            "case_id",
+            "definition_revision_id",
+            "definition_digest",
+        ]
+        for name in list(signature.parameters)[1:]:
+            assert signature.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+            assert signature.parameters[name].default is inspect.Parameter.empty
+        assert "baseline_id" not in signature.parameters
+        assert "baseline_digest" not in signature.parameters
+
+    assert list(
+        inspect.signature(
+            M1ExecutionReceiptStore.get_registered_case_provenance
+        ).parameters
+    ) == ["self", "principal", "execution_id"]
+    assert list(
+        inspect.signature(M1ExecutionReceiptStore.get_authorized_receipt).parameters
+    ) == ["self", "principal", "execution_id"]
+    assert list(
+        inspect.signature(M1ExecutionReceiptStore.persist_terminal).parameters
+    ) == ["self", "claim", "report"]
+
+
+class _RecordingWorkflowService(WorkflowService):
+    """Real M1 service recording exact public call shapes."""
+
+    def __init__(self, db):
+        super().__init__(db)
+        self.calls = []
+
+    def claim_execution(self, *args, **kwargs):
+        self.calls.append(("claim_execution", args, dict(kwargs)))
+        return super().claim_execution(*args, **kwargs)
+
+    def get_registered_case_provenance(self, *args, **kwargs):
+        self.calls.append(("get_registered_case_provenance", args, dict(kwargs)))
+        return super().get_registered_case_provenance(*args, **kwargs)
+
+    def get_authorized_execution_receipt(self, *args, **kwargs):
+        self.calls.append(("get_authorized_execution_receipt", args, dict(kwargs)))
+        return super().get_authorized_execution_receipt(*args, **kwargs)
+
+    def update_execution(self, *args, **kwargs):
+        self.calls.append(("update_execution", args, dict(kwargs)))
+        return super().update_execution(*args, **kwargs)
+
+    def get_revision(self, *args, **kwargs):
+        self.calls.append(("get_revision", args, dict(kwargs)))
+        return super().get_revision(*args, **kwargs)
+
+
+def test_registered_claim_calls_exact_m1_signatures_and_argument_order(acceptance):
+    env = acceptance
+    session = env["SessionFactory"]()
+    try:
+        service = _RecordingWorkflowService(session)
+        counting = CountingEngine()
+        result = asyncio.run(
+            execute_registered_case(
+                lookup=env["lookup"],
+                principal=env["owner"],
+                scope=env["scope"],
+                baseline_id=env["baseline_id"],
+                baseline_digest=env["baseline_digest"],
+                case_id=CASE_ID,
+                definition_digest=env["definition"].digest,
+                receipts=M1ExecutionReceiptStore(
+                    service, inputs=copy.deepcopy(PAYLOAD)
+                ),
+                revisions=M1AuthorizedRevisionReader(service),
+                runner=M4EngineRunner(counting),
+            )
+        )
+    finally:
+        session.close()
+
+    assert result.status == "SUCCESS"
+    assert counting.dispatch_count == 1
+
+    claim_calls = [call for call in service.calls if call[0] == "claim_execution"]
+    assert len(claim_calls) == 1
+    _, claim_args, claim_kwargs = claim_calls[0]
+    assert len(claim_args) == 2
+    assert claim_args[0] == env["workflow_id"]
+    assert isinstance(claim_args[1], ExecutionClaimRequest)
+    assert list(claim_kwargs) == [
+        "case_id",
+        "definition_digest",
+        "claim_id",
+        "baseline_id",
+        "baseline_digest",
+        "definition_revision_id",
+    ]
+    assert claim_kwargs["case_id"] == CASE_ID
+    assert claim_kwargs["definition_digest"] == env["definition"].digest
+    assert claim_kwargs["claim_id"] == registered_case_idempotency_key(
+        env["scope"], CASE_ID
+    )
+    assert claim_kwargs["baseline_id"] == env["baseline_id"]
+    assert claim_kwargs["baseline_digest"] == env["baseline_digest"]
+    assert claim_kwargs["definition_revision_id"] == DEFINITION_REVISION_ID
+    inspect.signature(WorkflowService.claim_execution).bind(
+        None, *claim_args, **claim_kwargs
+    )
+
+    provenance_calls = [
+        call for call in service.calls if call[0] == "get_registered_case_provenance"
+    ]
+    assert provenance_calls
+    for _, args, kwargs in provenance_calls:
+        assert args == (result.execution_id, env["owner"])
+        assert kwargs == {}
+    inspect.signature(WorkflowService.get_registered_case_provenance).bind(
+        None, *provenance_calls[0][1], **provenance_calls[0][2]
+    )
+
+    receipt_calls = [
+        call for call in service.calls if call[0] == "get_authorized_execution_receipt"
+    ]
+    assert receipt_calls
+    for _, args, kwargs in receipt_calls:
+        assert args == (result.execution_id, env["owner"])
+        assert kwargs == {}
+    inspect.signature(WorkflowService.get_authorized_execution_receipt).bind(
+        None, *receipt_calls[0][1], **receipt_calls[0][2]
+    )
+
+    update_calls = [call for call in service.calls if call[0] == "update_execution"]
+    assert len(update_calls) == 1
+    _, update_args, update_kwargs = update_calls[0]
+    assert len(update_args) == 2
+    assert update_args[0] == result.execution_id
+    assert isinstance(update_args[1], WorkflowExecutionUpdate)
+    assert update_kwargs == {"trusted_runner": True}
+    inspect.signature(WorkflowService.update_execution).bind(
+        None, *update_args, **update_kwargs
+    )
+
+    revision_calls = [call for call in service.calls if call[0] == "get_revision"]
+    assert revision_calls
+    for _, args, kwargs in revision_calls:
+        assert len(args) == 2
+        assert kwargs == {}
+
+
+def test_ordinary_execution_uses_exact_m1_signatures_and_remains_compatible(
+    acceptance,
+):
+    env = acceptance
+    session = env["SessionFactory"]()
+    try:
+        service = _RecordingWorkflowService(session)
+        counting = CountingEngine()
+        adapter = Member4AuthorizedExecutionAdapter(
+            revisions=M1AuthorizedRevisionReader(service),
+            receipts=M1ExecutionReceiptStore(service, inputs=copy.deepcopy(PAYLOAD)),
+            runner=M4EngineRunner(counting),
+        )
+        result = asyncio.run(
+            adapter.execute(
+                principal=env["owner"],
+                workflow_id=env["workflow_id"],
+                workflow_revision_id=env["workflow_revision_id"],
+                idempotency_key="ordinary-exact-signature-1",
+                inputs=copy.deepcopy(PAYLOAD),
+            )
+        )
+    finally:
+        session.close()
+
+    assert result.status == "SUCCESS"
+    assert counting.dispatch_count == 1
+    claim_calls = [call for call in service.calls if call[0] == "claim_execution"]
+    assert len(claim_calls) == 1
+    _, args, kwargs = claim_calls[0]
+    assert len(args) == 2
+    assert args[0] == env["workflow_id"]
+    assert isinstance(args[1], ExecutionClaimRequest)
+    assert kwargs == {}
+    inspect.signature(WorkflowService.claim_execution).bind(None, *args, **kwargs)
+    assert [
+        call for call in service.calls if call[0] == "get_registered_case_provenance"
+    ] == []
+    receipt_calls = [
+        call for call in service.calls if call[0] == "get_authorized_execution_receipt"
+    ]
+    assert receipt_calls
+    for _, receipt_args, receipt_kwargs in receipt_calls:
+        assert receipt_args == (result.execution_id, env["owner"])
+        assert receipt_kwargs == {}
+    row = fetch_row(env["SessionFactory"], result.execution_id)
+    assert row.case_id is None
+    assert row.definition_revision_id is None
+    assert row.definition_digest is None
+    assert row.baseline_id is None
+    assert row.baseline_digest is None
+
+
+def test_store_claim_registered_case_missing_revision_argument_creates_no_row(
+    acceptance,
+):
+    env = acceptance
+    session = env["SessionFactory"]()
+    try:
+        store = M1ExecutionReceiptStore(
+            WorkflowService(session), inputs=copy.deepcopy(PAYLOAD)
+        )
+        with pytest.raises(TypeError):
+            store.claim_registered_case(
+                owner_id=env["owner"].principal_id,
+                workflow_id=env["workflow_id"],
+                workflow_revision_id=env["workflow_revision_id"],
+                idempotency_key="m4case:missing-revision-argument",
+                input_digest=_input_digest(PAYLOAD),
+                case_id=CASE_ID,
+                definition_digest=env["definition"].digest,
+            )
+    finally:
+        session.close()
+    assert execution_count(env["SessionFactory"]) == 0
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"baseline_id": "bl-" + "0" * 16},
+        {"baseline_digest": "b" * 64},
+        {"definition_digest": "e" * 64},
+    ],
+)
+def test_contradictory_baseline_or_definition_rejected_before_claim(
+    acceptance, overrides
+):
+    env = acceptance
+    counting = CountingEngine()
+    with pytest.raises(PermissionError):
+        run_registered(env, engine=counting, **overrides)
+    assert counting.dispatch_count == 0
+    assert execution_count(env["SessionFactory"]) == 0
+
+
+def test_contradictory_definition_revision_rejected_without_redispatch(acceptance):
+    env = acceptance
+    first, first_engine = run_registered(env)
+    assert first_engine.dispatch_count == 1
+    modified = make_definition(
+        definition_revision_id=DEFINITION_REVISION_ID + "-contradictory"
+    )
+    assert modified.digest == env["definition"].digest
+    modified_registered = registered_baseline(
+        env["owner"],
+        env["scope"],
+        env["baseline_id"],
+        env["baseline_digest"],
+        (modified,),
+    )
+    modified_lookup = RegisteredTestCaseLookup(
+        HostEvidenceSource(modified_registered, env["scope"])
+    )
+    counting = CountingEngine()
+    with pytest.raises(IdempotencyConflict):
+        run_registered(env, lookup=modified_lookup, engine=counting)
+    assert counting.dispatch_count == 0
+    assert execution_count(env["SessionFactory"]) == 1
+    row = fetch_row(env["SessionFactory"], first.execution_id)
+    assert row.definition_revision_id == DEFINITION_REVISION_ID

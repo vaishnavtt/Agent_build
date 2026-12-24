@@ -237,10 +237,7 @@ class M1AuthorizedRevisionReader:
             if exc.status_code == 403:
                 raise PermissionError("Workflow access denied.") from exc
             raise
-        revision = self._service.get_revision(
-            workflow_id=workflow.id,
-            revision_id=revision_id,
-        )
+        revision = self._service.get_revision(workflow.id, revision_id)
         if revision is None or (
             getattr(revision, "is_candidate", False) and not self._allow_candidate
         ):
@@ -340,9 +337,11 @@ class M1ExecutionReceiptStore:
             )
 
         try:
+            # Exact M1 public signature:
+            # claim_execution(workflow_id, claim_in, *, case_id=None, ...).
             response = self._service.claim_execution(
-                workflow_id=workflow_id,
-                claim_in=ExecutionClaimRequest(
+                workflow_id,
+                ExecutionClaimRequest(
                     idempotency_key=idempotency_key,
                     revision_id=workflow_revision_id,
                     input_payload=copy.deepcopy(self._inputs),
@@ -400,10 +399,14 @@ class M1ExecutionReceiptStore:
     ) -> ExecutionClaim:
         """Atomically claim a registered case through M1's single ledger.
 
-        Baseline identity comes only from the authorized immutable workflow
-        revision. The claim response is verified against the durably persisted
-        M1 execution row before returning, so dispatch can happen only after
-        M1 has stored the exact case/revision/digest/baseline association.
+        Delegates to M1's exact public signature
+        ``claim_execution(workflow_id, claim_in, *, case_id=...,
+        definition_digest=..., claim_id=..., baseline_id=...,
+        baseline_digest=..., definition_revision_id=...)``. Baseline identity
+        comes only from the authorized immutable workflow revision. The claim
+        response is verified against the durably persisted M1 execution row
+        before returning, so dispatch can happen only after M1 has stored the
+        exact case/revision/digest/baseline association.
         """
         for name, value in (
             ("owner_id", owner_id),
@@ -441,7 +444,7 @@ class M1ExecutionReceiptStore:
             )
 
         workflow = self._service.get_workflow(
-            workflow_id=workflow_id,
+            workflow_id,
             include_inactive=True,
         )
         if workflow is None:
@@ -451,10 +454,7 @@ class M1ExecutionReceiptStore:
         if workflow.owner_id != owner_id:
             raise PermissionError("Workflow access denied.")
 
-        revision = get_revision(
-            workflow_id=workflow_id,
-            revision_id=workflow_revision_id,
-        )
+        revision = get_revision(workflow_id, workflow_revision_id)
         if (
             revision is None
             or getattr(revision, "id", None) != workflow_revision_id
@@ -463,6 +463,9 @@ class M1ExecutionReceiptStore:
             raise WorkflowRevisionUnavailable(
                 "The authorized immutable workflow revision is unavailable."
             )
+        # Verify the revision snapshot against M1's independently registered
+        # graph digest before deriving baseline or making any claim.
+        _authoritative_graph_digest(revision)
         baseline_id, baseline_digest = _canonical_baseline_reference(revision)
         stored_baseline_id = getattr(revision, "baseline_id", None)
         stored_baseline_digest = getattr(revision, "baseline_digest", None)
@@ -484,8 +487,8 @@ class M1ExecutionReceiptStore:
 
         try:
             response = claim_execution(
-                workflow_id=workflow_id,
-                claim_in=ExecutionClaimRequest(
+                workflow_id,
+                ExecutionClaimRequest(
                     idempotency_key=idempotency_key,
                     revision_id=workflow_revision_id,
                     input_payload=copy.deepcopy(self._inputs),
@@ -545,7 +548,7 @@ class M1ExecutionReceiptStore:
                 "The durable execution claim has no server-issued run ID."
             )
 
-        record = get_execution(execution_id=execution_id)
+        record = get_execution(execution_id)
         if record is None:
             raise ReceiptIntegrityError("The claimed execution row is unavailable.")
         expected_fields = {
@@ -585,7 +588,12 @@ class M1ExecutionReceiptStore:
         principal,
         execution_id: str,
     ) -> Optional[RegisteredClaimProvenance]:
-        """Read protected provenance from M1 with M4's argument order."""
+        """Read protected provenance from M1 using M1's exact argument order.
+
+        M4's adapter surface is ``(principal, execution_id)``. M1's public
+        signature is ``get_registered_case_provenance(execution_id,
+        principal)``; this binding translates the order explicitly.
+        """
         provenance_reader = getattr(
             self._service, "get_registered_case_provenance", None
         )
@@ -594,10 +602,7 @@ class M1ExecutionReceiptStore:
                 "The Member 1 service does not provide protected registered-case provenance."
             )
         try:
-            provenance = provenance_reader(
-                execution_id=execution_id,
-                principal=principal,
-            )
+            provenance = provenance_reader(execution_id, principal)
         except HTTPException as exc:
             if exc.status_code == 404:
                 return None
@@ -658,9 +663,12 @@ class M1ExecutionReceiptStore:
             metrics=dict(metrics) if isinstance(metrics, Mapping) else None,
             token_usage=token_usage,
         )
+        # Exact M1 public signature:
+        # update_execution(execution_id, execution_in, *, principal=None,
+        #                  trusted_runner=None).
         updated = self._service.update_execution(
-            execution_id=claim.execution_id,
-            execution_in=update,
+            claim.execution_id,
+            update,
             trusted_runner=True,
         )
         if updated is None:
@@ -668,9 +676,10 @@ class M1ExecutionReceiptStore:
 
     def get_authorized_receipt(self, principal, execution_id: str) -> Optional[M1PersistedReceipt]:
         try:
+            # Exact M1 public signature:
+            # get_authorized_execution_receipt(execution_id, principal).
             record = self._service.get_authorized_execution_receipt(
-                execution_id=execution_id,
-                principal=principal,
+                execution_id, principal
             )
         except HTTPException as exc:
             if exc.status_code == 404:
@@ -714,14 +723,15 @@ class M1ExecutionReceiptStore:
         )
         metrics = persisted.metrics
         if isinstance(metrics, Mapping) and metrics.get("structural_failure") is not None:
+            # Structural failure evidence is stored in generic ``metrics`` JSON
+            # and is provisional: it is not an approved M1 typed trusted-only
+            # persistence contract and cannot authorize automatic repair.
             from app.engine.structural_evidence import (
                 verify_structural_failure_against_snapshot,
             )
 
             revision = (
-                self._service.get_revision(
-                    workflow_id=record.workflow_id, revision_id=record.revision_id
-                )
+                self._service.get_revision(record.workflow_id, record.revision_id)
                 if record.revision_id
                 else None
             )
@@ -1232,13 +1242,9 @@ def resolve_registered_case_for_execution(
             _canonical_digest(
                 actual, "A canonical SHA-256 registered-case digest is required."
             )
-    context_definition_revision_id = _require_definition_revision_id(
-        _context_field(context, "definition_revision_id")
-    )
-    if context_definition_revision_id != context.definition_revision_id:
-        raise ReceiptIntegrityError(
-            "Registered case definition revision identity is inconsistent."
-        )
+    # Authoritative immutable definition revision identity from the M5 context.
+    # Missing, empty or malformed values fail closed before any claim/dispatch.
+    _require_definition_revision_id(_context_field(context, "definition_revision_id"))
     payload = _context_field(context, "input_payload")
     if not isinstance(payload, Mapping):
         raise ReceiptIntegrityError("Registered case payload is not a JSON object.")

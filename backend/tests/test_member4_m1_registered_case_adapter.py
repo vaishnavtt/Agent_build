@@ -10,6 +10,7 @@ published M4 checkpoint ``a9c72042161a6b279c47c05cd0d5f72f43b1b756`` with M1
 
 import asyncio
 import copy
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +26,7 @@ from app.services.member4_execution_adapter import (
     Member4AuthorizedExecutionAdapter,
     ReceiptIntegrityError,
     RegisteredCaseBinding,
+    RegisteredCaseClaimProvider,
     RegisteredClaimProvenance,
     WorkflowRevisionUnavailable,
     _input_digest,
@@ -532,7 +534,7 @@ def test_registered_case_adapter_full_contract_flow():
     assert result.receipt.definition_digest == DEFINITION_DIGEST
 
 
-def test_provenance_uses_explicit_m1_keywords_and_maps_outcomes():
+def test_provenance_uses_exact_m1_positional_order_and_maps_outcomes():
     service = StubM1Service()
     store = _store(service)
     _claim(store)
@@ -585,7 +587,7 @@ def test_provenance_uses_explicit_m1_keywords_and_maps_outcomes():
             )
 
 
-def test_authorized_receipt_uses_explicit_m1_keywords_and_preserves_unbound_history():
+def test_authorized_receipt_uses_exact_m1_positional_order_and_preserves_unbound_history():
     service = StubM1Service()
     store = _store(service)
     _claim(store)
@@ -629,3 +631,49 @@ def test_authorized_receipt_uses_explicit_m1_keywords_and_preserves_unbound_hist
     assert unbound.case_id is None
     assert unbound.definition_revision_id is None
     assert unbound.definition_digest is None
+
+
+def test_m4_adapter_claim_registered_case_signature_is_exact_and_keyword_only():
+    expected = [
+        "self",
+        "owner_id",
+        "workflow_id",
+        "workflow_revision_id",
+        "idempotency_key",
+        "input_digest",
+        "case_id",
+        "definition_revision_id",
+        "definition_digest",
+    ]
+    for target in (M1ExecutionReceiptStore, RegisteredCaseClaimProvider):
+        signature = inspect.signature(target.claim_registered_case)
+        assert list(signature.parameters) == expected
+        for parameter in list(signature.parameters.values())[1:]:
+            assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+            assert parameter.default is inspect.Parameter.empty
+        # Caller-substituted baseline identity is never part of M4's claim.
+        assert "baseline_id" not in signature.parameters
+        assert "baseline_digest" not in signature.parameters
+
+
+def test_claim_registered_case_without_definition_revision_argument_never_claims():
+    service = StubM1Service()
+    store = _store(service)
+    with pytest.raises(TypeError):
+        store.claim_registered_case(
+            owner_id=OWNER_ID,
+            workflow_id=WORKFLOW_ID,
+            workflow_revision_id=REVISION_ID,
+            idempotency_key="claim-key-1",
+            input_digest=_input_digest(PAYLOAD),
+            case_id=CASE_ID,
+            definition_digest=DEFINITION_DIGEST,
+        )
+    assert service.claim_calls == []
+
+
+def test_claim_registered_case_rejects_tampered_revision_graph_before_claim():
+    service = StubM1Service(revision=_revision(graph_digest="0" * 64))
+    with pytest.raises(WorkflowRevisionUnavailable):
+        _claim(_store(service))
+    assert service.claim_calls == []

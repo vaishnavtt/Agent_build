@@ -92,6 +92,14 @@ def get_registered_case_provenance(
 ) -> RegisteredClaimProvenance | None: ...
 ```
 
+M1's concrete `WorkflowService` exposes provenance as
+`get_registered_case_provenance(execution_id, principal)` (M1 argument order).
+`M1ExecutionReceiptStore` presents the M4-facing order
+`get_registered_case_provenance(principal, execution_id)` and translates
+explicitly to the M1 positional order. M1's authorized receipt call is
+`get_authorized_execution_receipt(execution_id, principal)`; the store presents
+`get_authorized_receipt(principal, execution_id)` and calls M1 positionally.
+
 `RegisteredClaimProvenance` carries immutable claim data: `claim_id`, `execution_id`,
 `owner_id`, `workflow_id`, `workflow_revision_id`, `baseline_id`, `baseline_digest`,
 `case_id`, `definition_revision_id`, `definition_digest`, `input_digest` and
@@ -290,3 +298,57 @@ the field fails closed), and ordinary execution without registered-case identity
 reject stale graph digest, wrong/missing/candidate source revision, baseline mismatch,
 verified candidate, tampered snapshot and workflow mismatch before claim/dispatch/persistence.
 All provider doubles are fixtures; they do **not** constitute production acceptance.
+
+## 10. M1/M4 signature coordination status (Dec 24, 2026)
+
+Base reviewed: M4 checkpoint `37c5b5c63b66fe2ed6bf60ce63428c57bfca2bd1` over M1
+PR #36 head `35b7a1fa4c9585dc4b9aa65ebbf90ef467d57c52`. No newer M1 commit exists
+and Alan has not yet replied to the M1 correction or structural evidence
+requests. The exact interface confirmation request was posted on PR #36
+(`https://github.com/vaishnavtt/Agent_build/pull/36#issuecomment-8021945640`).
+
+Exact signatures verified in current M1 source and exercised by the M4 binding
+tests:
+
+| Operation | M1 public signature (verified) | M4 adapter surface |
+|---|---|---|
+| Registered/ordinary claim | `WorkflowService.claim_execution(workflow_id, claim_in, *, case_id=None, definition_digest=None, claim_id=None, baseline_id=None, baseline_digest=None, definition_revision_id=None) -> ExecutionClaimResponse` | `M1ExecutionReceiptStore.claim_registered_case(*, owner_id, workflow_id, workflow_revision_id, idempotency_key, input_digest, case_id, definition_revision_id, definition_digest) -> ExecutionClaim` |
+| Provenance | `WorkflowService.get_registered_case_provenance(execution_id, principal)` | `get_registered_case_provenance(principal, execution_id)` |
+| Authorized receipt | `WorkflowService.get_authorized_execution_receipt(execution_id, principal)` | `get_authorized_receipt(principal, execution_id)` |
+| Trusted terminal write | `WorkflowService.update_execution(execution_id, execution_in, *, principal=None, trusted_runner=None)` | `persist_terminal(claim, report) -> None` (calls M1 with `trusted_runner=True`) |
+| Revision read | `WorkflowService.get_revision(workflow_id, revision_id)` | `M1AuthorizedRevisionReader`/claim store call positionally |
+
+Required registered-case parameters: `owner_id`, `workflow_id`,
+`workflow_revision_id`, `idempotency_key`, `input_digest`, `case_id`,
+`definition_revision_id`, `definition_digest`. M1 requires `case_id`,
+`definition_digest` and `definition_revision_id` when a registered case is
+claimed; `claim_id`, `baseline_id` and `baseline_digest` are optional in M1, but
+M4 always supplies them derived only from the authorized immutable revision.
+The binding calls `claim_execution` with the first two parameters positional
+and the keyword-only parameters in the declared order, calls provenance and
+receipt retrieval with M1 positional order `(execution_id, principal)`, and
+calls `update_execution` with `(execution_id, execution_in)` positional and
+`trusted_runner=True`.
+
+Status: **pending explicit confirmation from Alan**. The tests exercise the
+signatures present in the verified M1 source. If Alan confirms a different
+signature or order, update the binding, tests and this document together
+before claiming compatibility.
+
+## 11. Structural failure evidence status (provisional)
+
+M4 emits typed `member4.structural_failure.v1` evidence from authoritative
+validator throw sites and validates it against the immutable snapshot. The
+current checkpoint carries it in generic execution `metrics` JSON. That is
+**provisional persistence**, not an approved M1 typed trusted-only write/read
+contract: generic `metrics` has no typed trusted-only write, no persisted
+receipt digest binding, and trusted writes can overwrite or clear the record.
+
+The checked-in markers make the restriction explicit:
+`STRUCTURAL_EVIDENCE_PERSISTENCE = "provisional"` and
+`STRUCTURAL_EVIDENCE_ALLOWS_AUTOMATIC_REPAIR = False`. Automatic repair
+authorization remains unavailable until Alan confirms and M1 implements the
+typed contract proposed in PR #36 comments `7940340425` and `8021945640`:
+dedicated typed trusted-only persistence, authorized typed readback, restart
+durability, persisted receipt digest binding, fail-closed validation, and exact
+write/read signatures.
