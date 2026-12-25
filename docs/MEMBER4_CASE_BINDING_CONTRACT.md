@@ -344,12 +344,43 @@ M1/M4/M6 declarations and signatures were posted to Alan on PR #36 comment
 
 - Canonical enum `StructuralClassification`: `INVALID_SOURCE_HANDLE`,
   `INVALID_TARGET_HANDLE`, `MISSING_REQUIRED_CONNECTION`.
-- Versioned evidence `member4.structural_failure.v2` (`schema` key) with
+- Versioned evidence `member4.structural_failure.v3` (`schema` key) with
   classification-specific findings: `InvalidSourceHandleFinding`,
   `InvalidTargetHandleFinding`, `MissingRequiredConnectionFinding`
   (`connection_direction` + single authoritative `required_port`).
 - `failed_graph_fingerprint` binds evidence to the exact immutable executed
   snapshot and is checked against the revision snapshot during readback.
+
+The v3 declaration reconciles the supplied M6 handoff (branch
+`codex/member6-structural-evidence`, commit `527ab506...`; the commit was not
+accessible from this environment, so the handoff text is the requirements
+reference and the M4 details below are source-verified):
+
+- Stable original execution error code `original_error_code: "CONFIG_ERROR"`
+  and `severity: "error"`; generic `CONFIG_ERROR` never implies structural
+  classification.
+- Validator/runner provenance: `provenance.validator =
+  "app.engine.graph.WorkflowGraph._validate_structure"` and
+  `provenance.runner = "app.engine.runner.WorkflowExecutionEngine"`.
+- `findings` is a non-empty list. Handle findings keep both endpoint IDs
+  (`source_node_id`, `target_node_id`), the exact `edge_id`, `handle_side`
+  (`source`/`target`) and `observed_handle` (the observed public handle).
+  Missing-connection findings carry `failed_node_id`, `connection_direction`,
+  optional `required_port` and explicit `null` for `edge_id`, `source_node_id`,
+  `target_node_id`, `handle_side` and `observed_handle`; no edge or handle is
+  fabricated.
+- `ambiguity` is `none`, `multiple_findings` or `contradictory_findings` and
+  must match the findings list. Targeted correction (edge id or
+  classification) is withheld whenever `ambiguity != none`; the diagnostic
+  evidence is still kept. This is an evidence property only and never
+  authorizes repair.
+- The M4 evidence builder validates every finding against the exact executed
+  graph before emitting evidence; any mismatch fails closed (no evidence).
+  `MISSING_REQUIRED_CONNECTION` is never eligible for automatic repair;
+  `INVALID_SOURCE_HANDLE`/`INVALID_TARGET_HANDLE` map to M6 repair only with a
+  unique approved public handle, a verified working revision and a separate
+  `GraphPermit`. `INPUT_VALIDATION_ERROR` and `NO_PATH_TO_OUTPUT` keep their
+  existing policies.
 - Proposed M1 single-ledger extension: `WorkflowExecutionUpdate.structural_failure`,
   existing `update_execution(execution_id, execution_in, *, principal=None,
   trusted_runner=None)` trusted-only write, existing

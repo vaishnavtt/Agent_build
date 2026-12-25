@@ -130,6 +130,8 @@ class WorkflowGraph:
                             if edge.get("targetHandle") is not None
                             and str(edge.get("targetHandle")).strip()
                             else None,
+                            "handle_side": "source",
+                            "observed_handle": str(source_handle),
                         },
                     )
 
@@ -152,6 +154,8 @@ class WorkflowGraph:
                             if source_handle is not None and str(source_handle).strip()
                             else None,
                             "target_port": str(target_handle),
+                            "handle_side": "target",
+                            "observed_handle": str(target_handle),
                         },
                     )
 

@@ -1,6 +1,6 @@
 """Authoritative Member 4 structural failure evidence.
 
-Evidence is built only from the engine validator's typed finding and checked
+Evidence is built only from the engine validator's typed finding(s) and checked
 against the actual workflow graph being executed.  It is never inferred from
 error text, never taken from caller input, and never fabricates repair
 permission (no GraphPermit fields).
@@ -14,13 +14,15 @@ generic execution ``metrics`` JSON and does not authorize automatic repair.
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from pydantic import TypeAdapter, ValidationError
 
 from app.schemas.structural_failure import (
     STRUCTURAL_EVIDENCE_VERSION,
     ConnectionDirection,
+    FindingAmbiguity,
+    HandleSide,
     InvalidSourceHandleFinding,
     InvalidTargetHandleFinding,
     MissingRequiredConnectionFinding,
@@ -28,6 +30,7 @@ from app.schemas.structural_failure import (
     StructuralEvidenceProvenance,
     StructuralFailureEvidence,
     StructuralFailureFinding,
+    expected_ambiguity,
 )
 from app.services.repair.graph_policy import fingerprint as canonical_fingerprint
 
@@ -54,12 +57,17 @@ _TOP_LEVEL_KEYS = frozenset(
         "workflow_id",
         "workflow_revision_id",
         "execution_id",
+        "original_error_code",
+        "severity",
         "failed_graph_fingerprint",
-        "finding",
+        "findings",
+        "ambiguity",
         "provenance",
     }
 )
-_PROVENANCE_KEYS = frozenset({"producer", "stage", "schema", "source"})
+_PROVENANCE_KEYS = frozenset(
+    {"producer", "stage", "schema", "source", "validator", "runner"}
+)
 
 
 def _identifier(value: Any) -> bool:
@@ -178,20 +186,28 @@ def _verify_finding_against_graph(
         if _named_port(edge.get("targetHandle")) != finding.target_port:
             return False
         if isinstance(finding, InvalidSourceHandleFinding):
-            if failed_node_id != finding.source_node_id:
+            if (
+                finding.handle_side is not HandleSide.SOURCE
+                or finding.observed_handle != finding.source_port
+                or failed_node_id != finding.source_node_id
+            ):
                 return False
             declared = _declared_handles(
                 node_by_id[finding.source_node_id], "outputHandles"
             )
-            if declared is None or finding.source_port in declared:
+            if declared is None or finding.observed_handle in declared:
                 return False
         else:
-            if failed_node_id != finding.target_node_id:
+            if (
+                finding.handle_side is not HandleSide.TARGET
+                or finding.observed_handle != finding.target_port
+                or failed_node_id != finding.target_node_id
+            ):
                 return False
             declared = _declared_handles(
                 node_by_id[finding.target_node_id], "inputHandles"
             )
-            if declared is None or finding.target_port in declared:
+            if declared is None or finding.observed_handle in declared:
                 return False
         return True
 
@@ -211,6 +227,8 @@ def _verify_finding_against_graph(
             required = _required_ports(
                 node_by_id[failed_node_id], "outputHandles", "defaultOutputs"
             )
+        if finding.required_port is None:
+            return len(required) != 1
         return len(required) == 1 and required[0] == finding.required_port
 
     return False
@@ -226,12 +244,29 @@ def _parse_finding(value: Any) -> Optional[Any]:
     return finding
 
 
+def _parse_findings(value: Any) -> Optional[list[Any]]:
+    """Accept one authoritative finding mapping or a non-empty list of them."""
+    if isinstance(value, Mapping):
+        raw = [value]
+    elif isinstance(value, (list, tuple)) and value:
+        raw = list(value)
+    else:
+        return None
+    findings = []
+    for item in raw:
+        finding = _parse_finding(item)
+        if finding is None:
+            return None
+        findings.append(finding)
+    return findings
+
+
 def _parse_evidence(value: Any) -> Optional[StructuralFailureEvidence]:
     if not isinstance(value, Mapping):
         return None
     if set(value.keys()) != _TOP_LEVEL_KEYS:
         return None
-    if not isinstance(value.get("finding"), Mapping):
+    if not isinstance(value.get("findings"), (list, tuple)):
         return None
     if not isinstance(value.get("provenance"), Mapping):
         return None
@@ -254,14 +289,15 @@ def build_authoritative_structural_failure(
 ) -> Optional[dict[str, Any]]:
     """Return canonical typed structural evidence, or None when unverifiable.
 
-    The exception supplies only the authoritative validator finding. Every
+    The exception supplies only the authoritative validator finding(s). Every
     value is checked against the actual graph snapshot and the graph
     fingerprint is recomputed from that snapshot. Any mismatch or unsupported
-    classification fails closed (returns None).
+    classification fails closed (returns None).  The original execution error
+    code is preserved; generic CONFIG_ERROR never implies a classification.
     """
     structural = getattr(exc, "structural", None)
-    finding = _parse_finding(structural)
-    if finding is None:
+    findings = _parse_findings(structural)
+    if not findings:
         return None
     if not isinstance(workflow, Mapping):
         return None
@@ -273,15 +309,28 @@ def build_authoritative_structural_failure(
     if _workflow_identity(workflow) != workflow_id:
         return None
 
-    failed_node_id = getattr(exc, "node_id", None)
-    if failed_node_id != finding.failed_node_id:
+    error_code = getattr(exc, "error_code", None)
+    error_code_value = getattr(error_code, "value", error_code)
+    if error_code_value != "CONFIG_ERROR":
+        return None
+
+    failed_node_ids = {finding.failed_node_id for finding in findings}
+    exception_node_id = getattr(exc, "node_id", None)
+    if exception_node_id not in failed_node_ids:
         return None
     exception_edge_id = getattr(exc, "edge_id", None)
-    if isinstance(
-        finding, (InvalidSourceHandleFinding, InvalidTargetHandleFinding)
-    ) and exception_edge_id != finding.edge_id:
-        return None
-    if not _verify_finding_against_graph(finding, workflow):
+    if exception_edge_id is not None:
+        if not any(
+            isinstance(
+                finding, (InvalidSourceHandleFinding, InvalidTargetHandleFinding)
+            )
+            and finding.edge_id == exception_edge_id
+            for finding in findings
+        ):
+            return None
+    if not all(
+        _verify_finding_against_graph(finding, workflow) for finding in findings
+    ):
         return None
 
     try:
@@ -298,8 +347,10 @@ def build_authoritative_structural_failure(
             workflow_id=workflow_id,
             workflow_revision_id=workflow_revision_id,
             execution_id=execution_id,
+            original_error_code=error_code_value,
             failed_graph_fingerprint=failed_graph_fingerprint,
-            finding=finding,
+            findings=tuple(findings),
+            ambiguity=expected_ambiguity(findings),
             provenance=StructuralEvidenceProvenance(),
         )
     except (ValidationError, TypeError, ValueError):
@@ -312,7 +363,7 @@ def verify_structural_failure_against_snapshot(
 ) -> bool:
     """Verify persisted structural evidence against an authoritative snapshot.
 
-    Recomputes the failed graph fingerprint and re-checks edge, node and
+    Recomputes the failed graph fingerprint and re-checks every edge, node and
     public-port identity against the actual graph. Any mismatch fails closed.
     """
     evidence = _parse_evidence(value)
@@ -330,7 +381,10 @@ def verify_structural_failure_against_snapshot(
         return False
     if evidence.failed_graph_fingerprint != fingerprint:
         return False
-    return _verify_finding_against_graph(evidence.finding, snapshot)
+    return all(
+        _verify_finding_against_graph(finding, snapshot)
+        for finding in evidence.findings
+    )
 
 
 def validate_persisted_structural_failure(value: Any, receipt: Any) -> bool:
@@ -349,37 +403,59 @@ def validate_persisted_structural_failure(value: Any, receipt: Any) -> bool:
         or evidence.workflow_revision_id
         != getattr(receipt, "workflow_revision_id", None)
         or evidence.execution_id != getattr(receipt, "execution_id", None)
-        or evidence.finding.failed_node_id
-        != getattr(receipt, "failed_node_id", None)
     ):
+        return False
+    receipt_error_code = getattr(receipt, "error_code", evidence.original_error_code)
+    if receipt_error_code != evidence.original_error_code:
+        return False
+    failed_node_id = getattr(receipt, "failed_node_id", None)
+    if failed_node_id not in {
+        finding.failed_node_id for finding in evidence.findings
+    }:
         return False
     return True
 
 
+def structural_failure_failed_node_ids(value: Any) -> tuple[str, ...]:
+    """Return all failed node ids from validated structural evidence."""
+    evidence = _parse_evidence(value)
+    if evidence is None:
+        return ()
+    return tuple(finding.failed_node_id for finding in evidence.findings)
+
+
 def structural_failure_failed_node_id(value: Any) -> Optional[str]:
-    """Return the failed node id from validated structural evidence, else None."""
-    if not isinstance(value, Mapping) or not isinstance(value.get("finding"), Mapping):
+    """Return the failed node id only when there is one unique finding."""
+    evidence = _parse_evidence(value)
+    if evidence is None or len(evidence.findings) != 1:
         return None
-    finding = _parse_finding(value.get("finding"))
-    if finding is None:
-        return None
-    return finding.failed_node_id
+    return evidence.findings[0].failed_node_id
 
 
 def structural_failure_edge_id(value: Any) -> Optional[str]:
-    """Return the failed edge id for handle findings, else None."""
-    if not isinstance(value, Mapping):
+    """Return the failed edge id only for one unambiguous handle finding."""
+    evidence = _parse_evidence(value)
+    if evidence is None or evidence.ambiguity is not FindingAmbiguity.NONE:
         return None
-    finding = _parse_finding(value.get("finding"))
+    finding = evidence.findings[0]
     if isinstance(finding, (InvalidSourceHandleFinding, InvalidTargetHandleFinding)):
         return finding.edge_id
     return None
 
 
 def structural_failure_classification(value: Any) -> Optional[str]:
-    if not isinstance(value, Mapping):
+    """Return the classification only when the evidence has a unique target."""
+    evidence = _parse_evidence(value)
+    if evidence is None or evidence.ambiguity is not FindingAmbiguity.NONE:
         return None
-    finding = _parse_finding(value.get("finding"))
-    if finding is None:
-        return None
-    return finding.classification.value
+    return evidence.findings[0].classification.value
+
+
+def structural_failure_allows_targeted_correction(value: Any) -> bool:
+    """True only for one unambiguous finding.
+
+    This reports an evidence property. It never authorizes repair; M6 still
+    requires its own GraphPermit and independent scope/policy validation.
+    """
+    evidence = _parse_evidence(value)
+    return bool(evidence is not None and evidence.allows_targeted_correction)

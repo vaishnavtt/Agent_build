@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Dict, Any, List, Optional, Set
+from typing import Dict, Any, List, Optional, Set, Union
 from app.schemas.execution import ExecutionStatus, TokenUsage, NodeExecutionLog
 
 
@@ -48,7 +48,7 @@ class WorkflowValidationError(ExecutionEngineError):
         message: str,
         node_id: Optional[str] = None,
         edge_id: Optional[str] = None,
-        structural: Optional[Dict[str, Any]] = None,
+        structural: Optional[Union[Dict[str, Any], List[Dict[str, Any]]]] = None,
     ):
         super().__init__(
             message,
@@ -57,9 +57,19 @@ class WorkflowValidationError(ExecutionEngineError):
             error_code=ExecutionErrorCode.CONFIG_ERROR,
             edge_id=edge_id,
         )
-        # Typed validator failure record (classification, edge/node/ports).
+        # Typed validator failure record(s) (classification, edge/node/ports).
         # This is set only by authoritative engine validation throw sites.
-        self.structural = dict(structural) if isinstance(structural, dict) else None
+        # It holds either one finding mapping or a non-empty list of them.
+        if isinstance(structural, dict):
+            self.structural = dict(structural)
+        elif (
+            isinstance(structural, list)
+            and structural
+            and all(isinstance(item, dict) for item in structural)
+        ):
+            self.structural = [dict(item) for item in structural]
+        else:
+            self.structural = None
 
 
 class CycleDetectedError(WorkflowValidationError):
