@@ -61,6 +61,19 @@ def _required_ports(
     return []
 
 
+def _structural_edge_id(edge: Dict[str, Any]) -> Optional[str]:
+    """Return a public identifier only for a real stable edge id, else None."""
+    edge_id = edge.get("id")
+    if (
+        isinstance(edge_id, str)
+        and edge_id
+        and edge_id == edge_id.strip()
+        and len(edge_id) <= 128
+    ):
+        return edge_id
+    return None
+
+
 class WorkflowGraph:
     """Interprets workflow graph topology, detects cycles, and determines execution order."""
 
@@ -88,6 +101,7 @@ class WorkflowGraph:
         seen_edge_ids: Set[str] = set()
         for edge in edges:
             edge_id = edge.get("id")
+            structural_edge_id = _structural_edge_id(edge)
             if edge_id is not None and str(edge_id).strip():
                 edge_id_str = str(edge_id)
                 if edge_id_str in seen_edge_ids:
@@ -114,15 +128,12 @@ class WorkflowGraph:
             if source_handle is not None and str(source_handle).strip():
                 declared_out = _declared_handles(self.nodes[source], "outputHandles")
                 if declared_out is not None and str(source_handle) not in declared_out:
-                    raise WorkflowValidationError(
-                        f"Edge '{edge.get('id', 'unknown')}' references unknown sourceHandle "
-                        f"'{source_handle}' on node '{source}'. Valid outputHandles: {declared_out}.",
-                        node_id=source,
-                        edge_id=str(edge_id) if edge_id is not None else None,
-                        structural={
+                    structural = None
+                    if structural_edge_id is not None:
+                        structural = {
                             "classification": "INVALID_SOURCE_HANDLE",
                             "failed_node_id": source,
-                            "edge_id": str(edge_id),
+                            "edge_id": structural_edge_id,
                             "source_node_id": source,
                             "target_node_id": target,
                             "source_port": str(source_handle),
@@ -132,22 +143,25 @@ class WorkflowGraph:
                             else None,
                             "handle_side": "source",
                             "observed_handle": str(source_handle),
-                        },
+                        }
+                    raise WorkflowValidationError(
+                        f"Edge '{edge.get('id', 'unknown')}' references unknown sourceHandle "
+                        f"'{source_handle}' on node '{source}'. Valid outputHandles: {declared_out}.",
+                        node_id=source,
+                        edge_id=str(edge_id) if edge_id is not None else None,
+                        structural=structural,
                     )
 
             target_handle = edge.get("targetHandle")
             if target_handle is not None and str(target_handle).strip():
                 declared_in = _declared_handles(self.nodes[target], "inputHandles")
                 if declared_in is not None and str(target_handle) not in declared_in:
-                    raise WorkflowValidationError(
-                        f"Edge '{edge.get('id', 'unknown')}' references unknown targetHandle "
-                        f"'{target_handle}' on node '{target}'. Valid inputHandles: {declared_in}.",
-                        node_id=target,
-                        edge_id=str(edge_id) if edge_id is not None else None,
-                        structural={
+                    structural = None
+                    if structural_edge_id is not None:
+                        structural = {
                             "classification": "INVALID_TARGET_HANDLE",
                             "failed_node_id": target,
-                            "edge_id": str(edge_id),
+                            "edge_id": structural_edge_id,
                             "source_node_id": source,
                             "target_node_id": target,
                             "source_port": str(source_handle)
@@ -156,7 +170,13 @@ class WorkflowGraph:
                             "target_port": str(target_handle),
                             "handle_side": "target",
                             "observed_handle": str(target_handle),
-                        },
+                        }
+                    raise WorkflowValidationError(
+                        f"Edge '{edge.get('id', 'unknown')}' references unknown targetHandle "
+                        f"'{target_handle}' on node '{target}'. Valid inputHandles: {declared_in}.",
+                        node_id=target,
+                        edge_id=str(edge_id) if edge_id is not None else None,
+                        structural=structural,
                     )
 
         if len(self.nodes) > 1:

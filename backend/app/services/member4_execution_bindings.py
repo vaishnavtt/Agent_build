@@ -819,6 +819,9 @@ class M4EngineRunner:
                     structural_failure=structural_failure,
                 ),
             )
+        from app.engine.structural_evidence import strip_untrusted_report_structural_failure
+
+        strip_untrusted_report_structural_failure(report)
         report.workflow_revision_id = workflow_revision_id
         return report
 

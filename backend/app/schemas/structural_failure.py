@@ -223,8 +223,20 @@ class StructuralFailureEvidence(_FrozenModel):
 
     @property
     def allows_targeted_correction(self) -> bool:
-        """Unique correction target only; this never authorizes repair."""
-        return self.ambiguity is FindingAmbiguity.NONE
+        """Unique handle correction target only; this never authorizes repair.
+
+        A missing-connection finding is diagnostic evidence only: no edge or
+        handle is invented and it is never eligible for automatic repair.
+        """
+        if (
+            self.ambiguity is not FindingAmbiguity.NONE
+            or len(self.findings) != 1
+        ):
+            return False
+        return isinstance(
+            self.findings[0],
+            (InvalidSourceHandleFinding, InvalidTargetHandleFinding),
+        )
 
 
 class StructuralFindingDiagnostic(_FrozenModel):

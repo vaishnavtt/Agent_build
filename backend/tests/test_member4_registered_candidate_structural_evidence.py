@@ -539,6 +539,15 @@ def test_invalid_handle_execution_records_authoritative_structural_evidence(env)
     }
     # No fabricated repair permission fields.
     assert "ports" not in structural and "operation" not in structural
+    from app.engine.structural_evidence import (
+        structural_failure_allows_targeted_correction,
+        structural_failure_classification,
+        structural_failure_edge_id,
+    )
+
+    assert structural_failure_edge_id(structural) == "e-bad"
+    assert structural_failure_classification(structural) == "INVALID_SOURCE_HANDLE"
+    assert structural_failure_allows_targeted_correction(structural) is True
 
     session = SessionLocal()
     try:
@@ -633,6 +642,15 @@ def test_invalid_target_handle_execution_records_authoritative_evidence(env):
             "observed_handle": "missing_in",
         }
     ]
+    from app.engine.structural_evidence import (
+        structural_failure_allows_targeted_correction,
+        structural_failure_classification,
+        structural_failure_edge_id,
+    )
+
+    assert structural_failure_edge_id(structural) == "e-bad-target"
+    assert structural_failure_classification(structural) == "INVALID_TARGET_HANDLE"
+    assert structural_failure_allows_targeted_correction(structural) is True
 
     session = SessionLocal()
     try:
@@ -687,6 +705,15 @@ def test_missing_connection_execution_records_required_port_evidence(env):
         }
     ]
     assert structural["provenance"]["producer"] == "member4.engine.structural_validation"
+    from app.engine.structural_evidence import (
+        structural_failure_allows_targeted_correction,
+        structural_failure_classification,
+        structural_failure_edge_id,
+    )
+
+    assert structural_failure_edge_id(structural) is None
+    assert structural_failure_classification(structural) == "MISSING_REQUIRED_CONNECTION"
+    assert structural_failure_allows_targeted_correction(structural) is False
 
     session = SessionLocal()
     try:
@@ -760,6 +787,618 @@ def test_engine_validator_reports_outgoing_missing_required_connection():
         }
     ]
     assert evidence["failed_graph_fingerprint"] == fingerprint(workflow)
+    from app.engine.structural_evidence import (
+        structural_failure_allows_targeted_correction,
+        structural_failure_edge_id,
+    )
+
+    assert structural_failure_edge_id(evidence) is None
+    assert structural_failure_allows_targeted_correction(evidence) is False
+
+
+def test_invalid_endpoint_and_handle_associations_fail_closed():
+    from app.engine.types import ExecutionEngineError, ExecutionErrorCode
+
+    def make_workflow(workflow_id, *, source_handle, target_handle, edge_id="e-bad"):
+        return {
+            "id": workflow_id,
+            "nodes": [
+                {"id": "in1", "type": "Input", "outputHandles": ["out"]},
+                {"id": "out1", "type": "Output", "inputHandles": ["in"]},
+            ],
+            "edges": [
+                {
+                    "id": edge_id,
+                    "source": "in1",
+                    "target": "out1",
+                    "sourceHandle": source_handle,
+                    "targetHandle": target_handle,
+                }
+            ],
+        }
+
+    source_workflow = make_workflow(
+        "wf-assoc-source", source_handle="missing_out", target_handle="in"
+    )
+    valid_source = {
+        "classification": "INVALID_SOURCE_HANDLE",
+        "failed_node_id": "in1",
+        "edge_id": "e-bad",
+        "source_node_id": "in1",
+        "target_node_id": "out1",
+        "source_port": "missing_out",
+        "target_port": "in",
+        "handle_side": "source",
+        "observed_handle": "missing_out",
+    }
+
+    def build(workflow, finding, *, node_id="in1", edge_id="e-bad"):
+        exc = WorkflowValidationError(
+            "invalid association",
+            node_id=node_id,
+            edge_id=edge_id,
+            structural=finding,
+        )
+        return build_authoritative_structural_failure(
+            workflow,
+            exc,
+            workflow_id=workflow["id"],
+            workflow_revision_id="rev-1",
+            execution_id="exec-assoc",
+        )
+
+    assert build(source_workflow, valid_source) is not None
+
+    for finding, node_id, edge_id in (
+        ({**valid_source, "edge_id": "e-missing"}, "in1", "e-missing"),
+        ({**valid_source, "target_node_id": "out2"}, "in1", "e-bad"),
+        (
+            {
+                **valid_source,
+                "source_port": "other_missing",
+                "observed_handle": "other_missing",
+            },
+            "in1",
+            "e-bad",
+        ),
+        (
+            {
+                **valid_source,
+                "failed_node_id": "out1",
+                "source_node_id": "out1",
+            },
+            "out1",
+            "e-bad",
+        ),
+        ({**valid_source, "handle_side": "target"}, "in1", "e-bad"),
+    ):
+        assert build(
+            source_workflow, finding, node_id=node_id, edge_id=edge_id
+        ) is None
+
+    # A handle finding must point at the actual edge handle, not a valid
+    # declared handle on another (or the same) edge.
+    valid_handle_workflow = make_workflow(
+        "wf-assoc-valid-source", source_handle="out", target_handle="in", edge_id="e-good"
+    )
+    valid_handle_source = {
+        **valid_source,
+        "edge_id": "e-good",
+        "source_port": "out",
+        "observed_handle": "out",
+    }
+    assert build(
+        valid_handle_workflow,
+        valid_handle_source,
+        node_id="in1",
+        edge_id="e-good",
+    ) is None
+
+    target_workflow = make_workflow(
+        "wf-assoc-target", source_handle="out", target_handle="missing_in"
+    )
+    valid_target = {
+        "classification": "INVALID_TARGET_HANDLE",
+        "failed_node_id": "out1",
+        "edge_id": "e-bad",
+        "source_node_id": "in1",
+        "target_node_id": "out1",
+        "source_port": "out",
+        "target_port": "missing_in",
+        "handle_side": "target",
+        "observed_handle": "missing_in",
+    }
+    assert build(target_workflow, valid_target, node_id="out1") is not None
+
+    for finding, node_id, edge_id in (
+        ({**valid_target, "edge_id": "e-missing"}, "out1", "e-missing"),
+        ({**valid_target, "source_node_id": "in2"}, "out1", "e-bad"),
+        (
+            {
+                **valid_target,
+                "target_port": "other_missing",
+                "observed_handle": "other_missing",
+            },
+            "out1",
+            "e-bad",
+        ),
+        (
+            {
+                **valid_target,
+                "failed_node_id": "in1",
+                "target_node_id": "in1",
+            },
+            "in1",
+            "e-bad",
+        ),
+        ({**valid_target, "handle_side": "source"}, "out1", "e-bad"),
+    ):
+        assert build(
+            target_workflow, finding, node_id=node_id, edge_id=edge_id
+        ) is None
+
+    valid_target_handle_workflow = make_workflow(
+        "wf-assoc-valid-target",
+        source_handle="out",
+        target_handle="in",
+        edge_id="e-good-target",
+    )
+    valid_target_handle = {
+        **valid_target,
+        "edge_id": "e-good-target",
+        "target_port": "in",
+        "observed_handle": "in",
+    }
+    assert build(
+        valid_target_handle_workflow,
+        valid_target_handle,
+        node_id="out1",
+        edge_id="e-good-target",
+    ) is None
+
+    # Exception identity, error code, and exception type must all be
+    # authoritative validator failures.
+    assert build(source_workflow, valid_source, node_id="out1") is None
+    assert build(source_workflow, valid_source, edge_id="e-other") is None
+    assert build(source_workflow, valid_source, node_id=None) is None
+
+    non_validator_exc = ExecutionEngineError(
+        "constructed failure",
+        node_id="in1",
+        edge_id="e-bad",
+        error_code=ExecutionErrorCode.CONFIG_ERROR,
+    )
+    non_validator_exc.structural = copy.deepcopy(valid_source)
+    assert build_authoritative_structural_failure(
+        source_workflow,
+        non_validator_exc,
+        workflow_id=source_workflow["id"],
+        workflow_revision_id="rev-1",
+        execution_id="exec-assoc",
+    ) is None
+
+    input_error_exc = WorkflowValidationError(
+        "misclassified structural failure",
+        node_id="in1",
+        edge_id="e-bad",
+        structural=copy.deepcopy(valid_source),
+    )
+    input_error_exc.error_code = ExecutionErrorCode.INPUT_VALIDATION_ERROR
+    assert build_authoritative_structural_failure(
+        source_workflow,
+        input_error_exc,
+        workflow_id=source_workflow["id"],
+        workflow_revision_id="rev-1",
+        execution_id="exec-assoc",
+    ) is None
+
+
+def test_missing_connection_requires_disconnected_node_and_authoritative_port():
+    disconnected = {
+        "id": "wf-missing-disconnected",
+        "nodes": [
+            {"id": "in1", "type": "Input"},
+            {"id": "out1", "type": "Output"},
+        ],
+        "edges": [],
+    }
+    incoming = {
+        "classification": "MISSING_REQUIRED_CONNECTION",
+        "failed_node_id": "out1",
+        "connection_direction": "incoming",
+        "required_port": "input",
+    }
+
+    def build(workflow, finding, node_id="out1"):
+        exc = WorkflowValidationError(
+            "missing required connection", node_id=node_id, structural=finding
+        )
+        return build_authoritative_structural_failure(
+            workflow,
+            exc,
+            workflow_id=workflow["id"],
+            workflow_revision_id="rev-1",
+            execution_id="exec-missing-check",
+        )
+
+    assert build(disconnected, incoming) is not None
+    outgoing = {
+        "classification": "MISSING_REQUIRED_CONNECTION",
+        "failed_node_id": "in1",
+        "connection_direction": "outgoing",
+        "required_port": "output",
+    }
+    assert build(disconnected, outgoing, node_id="in1") is not None
+
+    connected = copy.deepcopy(disconnected)
+    connected["edges"] = [{"id": "e1", "source": "in1", "target": "out1"}]
+    assert build(connected, incoming) is None
+    assert build(connected, outgoing, node_id="in1") is None
+
+    for required_port in (None, "wrong", "in"):
+        assert build(
+            disconnected, {**incoming, "required_port": required_port}
+        ) is None
+    wrong_direction = {
+        "classification": "MISSING_REQUIRED_CONNECTION",
+        "failed_node_id": "out1",
+        "connection_direction": "outgoing",
+        "required_port": "output",
+    }
+    assert build(disconnected, wrong_direction) is None
+
+    ambiguous_workflow = {
+        "id": "wf-missing-ambiguous",
+        "nodes": [
+            {"id": "l1", "type": "LLM"},
+            {"id": "l2", "type": "LLM"},
+        ],
+        "edges": [],
+    }
+    ambiguous = {
+        "classification": "MISSING_REQUIRED_CONNECTION",
+        "failed_node_id": "l1",
+        "connection_direction": "incoming",
+        "required_port": "prompt",
+    }
+    assert build(ambiguous_workflow, ambiguous, node_id="l1") is None
+    with pytest.raises(WorkflowValidationError) as raised:
+        WorkflowGraph(ambiguous_workflow["nodes"], ambiguous_workflow["edges"])
+    assert getattr(raised.value, "structural", None) is None
+
+
+def test_react_flow_component_type_is_used_for_required_port_evidence():
+    workflow = {
+        "id": "wf-reactflow-missing",
+        "nodes": [
+            {"id": "in1", "type": "customWorkflow", "data": {"componentType": "Input"}},
+            {"id": "out1", "type": "customWorkflow", "data": {"componentType": "Output"}},
+        ],
+        "edges": [],
+    }
+    with pytest.raises(WorkflowValidationError) as raised:
+        WorkflowGraph(workflow["nodes"], workflow["edges"])
+    exc = raised.value
+    assert exc.node_id == "out1"
+    assert exc.structural == {
+        "classification": "MISSING_REQUIRED_CONNECTION",
+        "failed_node_id": "out1",
+        "connection_direction": "incoming",
+        "required_port": "input",
+    }
+    evidence = build_authoritative_structural_failure(
+        workflow,
+        exc,
+        workflow_id=workflow["id"],
+        workflow_revision_id="rev-1",
+        execution_id="exec-reactflow",
+    )
+    assert evidence is not None
+    assert evidence["findings"][0]["required_port"] == "input"
+
+
+@pytest.mark.parametrize(
+    "edge_id",
+    [None, "", "   ", " e-bad ", "e" * 129, 123],
+    ids=["missing", "empty", "blank", "padded", "too-long", "non-string"],
+)
+def test_missing_or_non_public_edge_id_never_emits_structural_evidence(edge_id):
+    nodes = [
+        {"id": "in1", "type": "Input", "outputHandles": ["out"]},
+        {"id": "out1", "type": "Output", "inputHandles": ["in"]},
+    ]
+    edge = {
+        "source": "in1",
+        "target": "out1",
+        "sourceHandle": "missing_out",
+        "targetHandle": "in",
+    }
+    if edge_id is not None:
+        edge["id"] = edge_id
+    workflow = {
+        "id": "wf-edge-id",
+        "metadata": {"id": "wf-edge-id"},
+        "nodes": nodes,
+        "edges": [edge],
+    }
+    with pytest.raises(WorkflowValidationError) as raised:
+        WorkflowGraph(workflow["nodes"], workflow["edges"])
+    exc = raised.value
+    assert exc.error_code.value == "CONFIG_ERROR"
+    assert getattr(exc, "structural", None) is None
+    assert build_authoritative_structural_failure(
+        workflow,
+        exc,
+        workflow_id=workflow["id"],
+        workflow_revision_id="rev-1",
+        execution_id="exec-edge-id",
+    ) is None
+
+    report = asyncio.run(
+        M4EngineRunner().execute(
+            workflow=workflow,
+            inputs={},
+            execution_id="exec-edge-report",
+            workflow_revision_id="rev-1",
+        )
+    )
+    assert report.status.value == "FAILED"
+    assert report.error_code == "CONFIG_ERROR"
+    assert report.failed_edge_id is None
+    assert report.metrics.structural_failure is None
+
+
+def test_structural_evidence_bindings_and_provenance_fail_closed_on_tampering():
+    from app.engine.structural_evidence import (
+        verify_structural_failure_against_snapshot,
+    )
+
+    workflow = _invalid_handle_snapshot("wf-binding")
+    with pytest.raises(WorkflowValidationError) as raised:
+        WorkflowGraph(workflow["nodes"], workflow["edges"])
+    evidence = build_authoritative_structural_failure(
+        workflow,
+        raised.value,
+        workflow_id="wf-binding",
+        workflow_revision_id="rev-1",
+        execution_id="exec-binding",
+    )
+    assert evidence is not None
+    receipt_fields = {
+        "workflow_id": "wf-binding",
+        "workflow_revision_id": "rev-1",
+        "execution_id": "exec-binding",
+        "error_code": "CONFIG_ERROR",
+        "failed_node_id": "in1",
+    }
+    assert validate_persisted_structural_failure(
+        evidence, SimpleNamespace(**receipt_fields)
+    ) is True
+    assert verify_structural_failure_against_snapshot(evidence, workflow) is True
+
+    for field, bad_value in (
+        ("workflow_id", "wf-other"),
+        ("workflow_revision_id", "rev-other"),
+        ("execution_id", "exec-other"),
+        ("error_code", None),
+        ("error_code", "INPUT_VALIDATION_ERROR"),
+        ("failed_node_id", "out1"),
+    ):
+        bad_receipt = dict(receipt_fields)
+        bad_receipt[field] = bad_value
+        assert validate_persisted_structural_failure(
+            evidence, SimpleNamespace(**bad_receipt)
+        ) is False
+
+    provenance_tamperings = (
+        lambda item: item["provenance"].__setitem__(
+            "validator", "app.engine.graph.FakeValidator"
+        ),
+        lambda item: item["provenance"].__setitem__(
+            "runner", "untrusted.test.Runner"
+        ),
+        lambda item: item["provenance"].pop("source"),
+        lambda item: item.__setitem__("extra", "unexpected"),
+    )
+    for mutate in provenance_tamperings:
+        tampered = copy.deepcopy(evidence)
+        mutate(tampered)
+        assert validate_persisted_structural_failure(
+            tampered, SimpleNamespace(**receipt_fields)
+        ) is False
+        assert verify_structural_failure_against_snapshot(
+            tampered, workflow
+        ) is False
+
+    tampered_fingerprint = copy.deepcopy(evidence)
+    tampered_fingerprint["failed_graph_fingerprint"] = "f" * 64
+    assert verify_structural_failure_against_snapshot(
+        tampered_fingerprint, workflow
+    ) is False
+
+    modified_snapshot = copy.deepcopy(workflow)
+    modified_snapshot["edges"][0]["sourceHandle"] = "out"
+    assert verify_structural_failure_against_snapshot(
+        evidence, modified_snapshot
+    ) is False
+
+    wrong_workflow_snapshot = copy.deepcopy(workflow)
+    wrong_workflow_snapshot["id"] = "wf-other"
+    assert verify_structural_failure_against_snapshot(
+        evidence, wrong_workflow_snapshot
+    ) is False
+
+
+def test_untrusted_engine_report_metrics_cannot_forge_structural_evidence(env):
+    from datetime import datetime, timezone
+
+    from app.engine.structural_evidence import (
+        strip_untrusted_report_structural_failure,
+    )
+    from app.schemas.execution import (
+        ExecutionMetrics,
+        ExecutionReportResponse,
+        ExecutionStatus,
+    )
+
+    _db_path, SessionLocal = env
+    alice = make_principal("alice")
+    workflow_id, prod_rev = seed_production(SessionLocal, alice)
+    snapshot = _invalid_handle_snapshot(workflow_id)
+    candidate_id = register_candidate(
+        SessionLocal, alice, workflow_id, prod_rev, snapshot
+    )
+    scope = make_scope(workflow_id, prod_rev)
+
+    class ForgedReportEngine:
+        def __init__(self):
+            self.calls = 0
+
+        async def execute(
+            self, workflow=None, inputs=None, execution_id=None, **kwargs
+        ):
+            self.calls += 1
+            with pytest.raises(WorkflowValidationError) as raised:
+                WorkflowGraph(workflow["nodes"], workflow["edges"])
+            forged = build_authoritative_structural_failure(
+                workflow,
+                raised.value,
+                workflow_id=workflow_id,
+                workflow_revision_id=candidate_id,
+                execution_id=execution_id,
+            )
+            assert forged is not None
+            now = datetime.now(timezone.utc).isoformat()
+            return ExecutionReportResponse(
+                execution_id=execution_id,
+                workflow_id=workflow_id,
+                status=ExecutionStatus.FAILED,
+                start_time=now,
+                end_time=now,
+                total_duration_ms=1.0,
+                result=None,
+                error_message="forged failure",
+                error_code="CONFIG_ERROR",
+                failed_node_id="in1",
+                node_logs=[],
+                metrics=ExecutionMetrics(
+                    execution_id=execution_id,
+                    workflow_id=workflow_id,
+                    total_duration_ms=1.0,
+                    structural_failure=forged,
+                ),
+            )
+
+    engine = ForgedReportEngine()
+    result = run_candidate_case(
+        SessionLocal,
+        alice,
+        lookup=CaseLookup(),
+        scope=scope,
+        candidate_revision_id=candidate_id,
+        engine=engine,
+    )
+    assert engine.calls == 1
+    assert result.status == "FAILED"
+    receipt = result.receipt
+    assert receipt.error_code == "CONFIG_ERROR"
+    assert receipt.metrics.get("structural_failure") is None
+
+    rows = execution_rows(SessionLocal, workflow_id)
+    assert len(rows) == 1
+    assert rows[0].metrics.get("structural_failure") is None
+
+    session = SessionLocal()
+    try:
+        store = M1ExecutionReceiptStore(WorkflowService(session), inputs=PAYLOAD)
+        verified = RegisteredCaseReceiptReader(
+            store,
+            case_id=CASE_ID,
+            definition_revision_id=DEFINITION_REVISION_ID,
+            definition_digest=DEFINITION_DIGEST,
+        ).read_verified_receipt(principal=alice, execution_id=result.execution_id)
+        assert verified.is_intact()
+        assert verified.receipt_snapshot().metrics.get(
+            "structural_failure"
+        ) is None
+    finally:
+        session.close()
+
+    # Mapping-valued metrics are also stripped before they are trusted.
+    mapping_report = SimpleNamespace(
+        metrics={"structural_failure": {"classification": "forged"}}
+    )
+    strip_untrusted_report_structural_failure(mapping_report)
+    assert mapping_report.metrics["structural_failure"] is None
+
+
+def test_untrusted_isolated_candidate_report_metrics_are_stripped():
+    from datetime import datetime, timezone
+
+    from app.schemas.execution import (
+        ExecutionMetrics,
+        ExecutionReportResponse,
+        ExecutionStatus,
+    )
+    from app.services.member4_candidate_execution import (
+        CandidateExecutionRegistry,
+        canonical_graph_digest,
+        execute_isolated_candidate,
+    )
+
+    principal = make_principal("alice")
+    graph = _invalid_handle_snapshot("wf-isolated-structural")
+
+    class ForgedReportEngine:
+        async def execute(
+            self, workflow=None, inputs=None, execution_id=None, **kwargs
+        ):
+            with pytest.raises(WorkflowValidationError) as raised:
+                WorkflowGraph(workflow["nodes"], workflow["edges"])
+            forged = build_authoritative_structural_failure(
+                workflow,
+                raised.value,
+                workflow_id=workflow["id"],
+                workflow_revision_id="candidate-isolated",
+                execution_id=execution_id,
+            )
+            assert forged is not None
+            now = datetime.now(timezone.utc).isoformat()
+            return ExecutionReportResponse(
+                execution_id=execution_id,
+                workflow_id=workflow["id"],
+                status=ExecutionStatus.FAILED,
+                start_time=now,
+                end_time=now,
+                total_duration_ms=1.0,
+                result=None,
+                error_message="forged failure",
+                error_code="CONFIG_ERROR",
+                failed_node_id="in1",
+                node_logs=[],
+                metrics=ExecutionMetrics(
+                    execution_id=execution_id,
+                    workflow_id=workflow["id"],
+                    total_duration_ms=1.0,
+                    structural_failure=forged,
+                ),
+            )
+
+    result = asyncio.run(
+        execute_isolated_candidate(
+            principal=principal,
+            workflow_id="wf-isolated-structural",
+            candidate_revision_id="candidate-isolated",
+            graph=graph,
+            inputs={"in1": "alpha"},
+            expected_graph_digest=canonical_graph_digest(graph),
+            registered_subject_id=principal.principal_id,
+            engine=ForgedReportEngine(),
+            registry=CandidateExecutionRegistry(),
+        )
+    )
+    assert result.status == "FAILED"
+    assert result.metrics.get("structural_failure") is None
 
 
 def test_input_validation_error_stays_distinct_without_structural_evidence():
@@ -934,12 +1573,29 @@ def test_multiple_findings_preserve_evidence_and_withhold_targeted_correction():
             workflow_id="wf-multi-findings",
             workflow_revision_id="rev-1",
             execution_id="exec-multi",
+            error_code="CONFIG_ERROR",
             failed_node_id="in1",
         ),
     ) is True
+    # Missing or mismatched receipt error identity fails closed.
+    for receipt_fields in (
+        {},
+        {"error_code": None},
+        {"error_code": "INPUT_VALIDATION_ERROR"},
+    ):
+        assert validate_persisted_structural_failure(
+            evidence,
+            SimpleNamespace(
+                workflow_id="wf-multi-findings",
+                workflow_revision_id="rev-1",
+                execution_id="exec-multi",
+                failed_node_id="in1",
+                **receipt_fields,
+            ),
+        ) is False
 
 
-def test_contradictory_findings_withhold_targeted_correction():
+def test_duplicate_findings_are_contradictory_and_withhold_targeted_correction():
     from app.engine.structural_evidence import (
         structural_failure_allows_targeted_correction,
         structural_failure_classification,
@@ -990,6 +1646,179 @@ def test_contradictory_findings_withhold_targeted_correction():
     assert structural_failure_edge_id(evidence) is None
     assert structural_failure_classification(evidence) is None
     assert structural_failure_allows_targeted_correction(evidence) is False
+
+
+def test_non_duplicate_contradictory_findings_withhold_targeted_correction():
+    from app.engine.structural_evidence import (
+        structural_failure_allows_targeted_correction,
+        structural_failure_classification,
+        structural_failure_edge_id,
+    )
+
+    workflow = {
+        "id": "wf-contradictory-mixed",
+        "metadata": {"id": "wf-contradictory-mixed"},
+        "nodes": [
+            {"id": "src", "type": "Input", "outputHandles": ["out"], "config": {}},
+            {
+                "id": "hub",
+                "type": "LLM",
+                "inputHandles": ["prompt"],
+                "outputHandles": ["response"],
+                "config": {},
+            },
+            {"id": "dst", "type": "Output", "inputHandles": ["in"], "config": {}},
+        ],
+        "edges": [
+            {
+                "id": "e1",
+                "source": "hub",
+                "target": "dst",
+                "sourceHandle": "missing_out",
+                "targetHandle": "in",
+            },
+            {
+                "id": "e2",
+                "source": "src",
+                "target": "hub",
+                "sourceHandle": "out",
+                "targetHandle": "missing_in",
+            },
+        ],
+    }
+    findings = [
+        {
+            "classification": "INVALID_SOURCE_HANDLE",
+            "failed_node_id": "hub",
+            "edge_id": "e1",
+            "source_node_id": "hub",
+            "target_node_id": "dst",
+            "source_port": "missing_out",
+            "target_port": "in",
+            "handle_side": "source",
+            "observed_handle": "missing_out",
+        },
+        {
+            "classification": "INVALID_TARGET_HANDLE",
+            "failed_node_id": "hub",
+            "edge_id": "e2",
+            "source_node_id": "src",
+            "target_node_id": "hub",
+            "source_port": "out",
+            "target_port": "missing_in",
+            "handle_side": "target",
+            "observed_handle": "missing_in",
+        },
+    ]
+    exc = WorkflowValidationError(
+        "contradictory mixed findings",
+        node_id="hub",
+        edge_id="e1",
+        structural=findings,
+    )
+    evidence = build_authoritative_structural_failure(
+        workflow,
+        exc,
+        workflow_id="wf-contradictory-mixed",
+        workflow_revision_id="rev-1",
+        execution_id="exec-contradictory-mixed",
+    )
+    assert evidence is not None
+    assert evidence["ambiguity"] == "contradictory_findings"
+    assert len(evidence["findings"]) == 2
+    assert structural_failure_edge_id(evidence) is None
+    assert structural_failure_classification(evidence) is None
+    assert structural_failure_allows_targeted_correction(evidence) is False
+
+
+def test_multiple_findings_across_different_nodes_and_edges_stay_diagnostic():
+    from app.engine.structural_evidence import (
+        structural_failure_allows_targeted_correction,
+        structural_failure_classification,
+        structural_failure_edge_id,
+    )
+
+    workflow = {
+        "id": "wf-multi-nodes",
+        "metadata": {"id": "wf-multi-nodes"},
+        "nodes": [
+            {"id": "in1", "type": "Input", "outputHandles": ["out"], "config": {}},
+            {"id": "out1", "type": "Output", "inputHandles": ["in"], "config": {}},
+        ],
+        "edges": [
+            {
+                "id": "e1",
+                "source": "in1",
+                "target": "out1",
+                "sourceHandle": "missing_a",
+                "targetHandle": "in",
+            },
+            {
+                "id": "e2",
+                "source": "in1",
+                "target": "out1",
+                "sourceHandle": "out",
+                "targetHandle": "missing_b",
+            },
+        ],
+    }
+    findings = [
+        {
+            "classification": "INVALID_SOURCE_HANDLE",
+            "failed_node_id": "in1",
+            "edge_id": "e1",
+            "source_node_id": "in1",
+            "target_node_id": "out1",
+            "source_port": "missing_a",
+            "target_port": "in",
+            "handle_side": "source",
+            "observed_handle": "missing_a",
+        },
+        {
+            "classification": "INVALID_TARGET_HANDLE",
+            "failed_node_id": "out1",
+            "edge_id": "e2",
+            "source_node_id": "in1",
+            "target_node_id": "out1",
+            "source_port": "out",
+            "target_port": "missing_b",
+            "handle_side": "target",
+            "observed_handle": "missing_b",
+        },
+    ]
+    exc = WorkflowValidationError(
+        "multiple findings on different nodes and edges",
+        node_id="in1",
+        edge_id="e1",
+        structural=findings,
+    )
+    evidence = build_authoritative_structural_failure(
+        workflow,
+        exc,
+        workflow_id="wf-multi-nodes",
+        workflow_revision_id="rev-1",
+        execution_id="exec-multi-nodes",
+    )
+    assert evidence is not None
+    assert evidence["ambiguity"] == "multiple_findings"
+    assert [finding["failed_node_id"] for finding in evidence["findings"]] == [
+        "in1",
+        "out1",
+    ]
+    assert [finding["edge_id"] for finding in evidence["findings"]] == ["e1", "e2"]
+    assert structural_failure_edge_id(evidence) is None
+    assert structural_failure_classification(evidence) is None
+    assert structural_failure_allows_targeted_correction(evidence) is False
+    assert validate_persisted_structural_failure(
+        evidence,
+        SimpleNamespace(
+            workflow_id="wf-multi-nodes",
+            workflow_revision_id="rev-1",
+            execution_id="exec-multi-nodes",
+            error_code="CONFIG_ERROR",
+            failed_node_id="out1",
+        ),
+    ) is True
 
 
 def test_ambiguity_state_must_match_findings():

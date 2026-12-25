@@ -96,13 +96,24 @@ def _declared_handles(node: Mapping[str, Any], key: str) -> Optional[list[str]]:
     return None
 
 
+def _effective_node_type(node: Mapping[str, Any]) -> Any:
+    """Resolve node type with the same semantics as the engine normalizer."""
+    raw_type = node.get("type")
+    if not raw_type or raw_type == "customWorkflow":
+        data = node.get("data")
+        if isinstance(data, Mapping) and data.get("componentType"):
+            return data.get("componentType")
+        return raw_type or "Unknown"
+    return raw_type
+
+
 def _required_ports(
     node: Mapping[str, Any], handles_key: str, defaults_key: str
 ) -> list[str]:
     declared = _declared_handles(node, handles_key)
     if declared:
         return declared
-    node_type = node.get("type")
+    node_type = _effective_node_type(node)
     try:
         from app.services.validation.node_catalog import get_node_definition
 
@@ -214,21 +225,27 @@ def _verify_finding_against_graph(
     if isinstance(finding, MissingRequiredConnectionFinding):
         if len(node_by_id) <= 1:
             return False
+        # The engine emits missing-connection evidence only for completely
+        # disconnected nodes (neither an incoming nor an outgoing edge).
+        if any(
+            edge.get("source") == failed_node_id
+            or edge.get("target") == failed_node_id
+            for edge in edges
+        ):
+            return False
+        if finding.required_port is None:
+            # M4 emits evidence only with one authoritative public port;
+            # ambiguous required ports remain a plain CONFIG_ERROR.
+            return False
         direction = finding.connection_direction
         if direction == ConnectionDirection.INCOMING:
-            if any(edge.get("target") == failed_node_id for edge in edges):
-                return False
             required = _required_ports(
                 node_by_id[failed_node_id], "inputHandles", "defaultInputs"
             )
         else:
-            if any(edge.get("source") == failed_node_id for edge in edges):
-                return False
             required = _required_ports(
                 node_by_id[failed_node_id], "outputHandles", "defaultOutputs"
             )
-        if finding.required_port is None:
-            return len(required) != 1
         return len(required) == 1 and required[0] == finding.required_port
 
     return False
@@ -295,6 +312,10 @@ def build_authoritative_structural_failure(
     classification fails closed (returns None).  The original execution error
     code is preserved; generic CONFIG_ERROR never implies a classification.
     """
+    from app.engine.types import WorkflowValidationError
+
+    if not isinstance(exc, WorkflowValidationError):
+        return None
     structural = getattr(exc, "structural", None)
     findings = _parse_findings(structural)
     if not findings:
@@ -319,15 +340,20 @@ def build_authoritative_structural_failure(
     if exception_node_id not in failed_node_ids:
         return None
     exception_edge_id = getattr(exc, "edge_id", None)
-    if exception_edge_id is not None:
-        if not any(
-            isinstance(
-                finding, (InvalidSourceHandleFinding, InvalidTargetHandleFinding)
-            )
-            and finding.edge_id == exception_edge_id
-            for finding in findings
+    handle_findings = [
+        finding
+        for finding in findings
+        if isinstance(
+            finding, (InvalidSourceHandleFinding, InvalidTargetHandleFinding)
+        )
+    ]
+    if handle_findings:
+        if exception_edge_id is None or not any(
+            finding.edge_id == exception_edge_id for finding in handle_findings
         ):
             return None
+    elif exception_edge_id is not None:
+        return None
     if not all(
         _verify_finding_against_graph(finding, workflow) for finding in findings
     ):
@@ -405,7 +431,7 @@ def validate_persisted_structural_failure(value: Any, receipt: Any) -> bool:
         or evidence.execution_id != getattr(receipt, "execution_id", None)
     ):
         return False
-    receipt_error_code = getattr(receipt, "error_code", evidence.original_error_code)
+    receipt_error_code = getattr(receipt, "error_code", None)
     if receipt_error_code != evidence.original_error_code:
         return False
     failed_node_id = getattr(receipt, "failed_node_id", None)
@@ -414,6 +440,39 @@ def validate_persisted_structural_failure(value: Any, receipt: Any) -> bool:
     }:
         return False
     return True
+
+
+def strip_untrusted_report_structural_failure(report: Any) -> None:
+    """Remove structural evidence supplied by a non-authoritative report.
+
+    Structural evidence is produced only by
+    :func:`build_authoritative_structural_failure` from an actual validator
+    exception. Metrics attached to an engine-returned report are untrusted and
+    cannot introduce or override that evidence.
+    """
+    metrics = getattr(report, "metrics", None)
+    if metrics is None:
+        return
+    if isinstance(metrics, Mapping):
+        if metrics.get("structural_failure") is None:
+            return
+        sanitized = dict(metrics)
+        sanitized["structural_failure"] = None
+        try:
+            setattr(report, "metrics", sanitized)
+        except (AttributeError, TypeError, ValueError):
+            raise ValueError(
+                "Untrusted report metrics cannot carry structural failure evidence."
+            ) from None
+        return
+    if getattr(metrics, "structural_failure", None) is None:
+        return
+    try:
+        setattr(metrics, "structural_failure", None)
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError(
+            "Untrusted report metrics cannot carry structural failure evidence."
+        ) from None
 
 
 def structural_failure_failed_node_ids(value: Any) -> tuple[str, ...]:

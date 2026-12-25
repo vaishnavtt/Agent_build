@@ -311,6 +311,9 @@ async def _dispatch_engine(engine, workflow, inputs, execution_id, workflow_revi
                 structural_failure=structural_failure,
             ),
         )
+    from app.engine.structural_evidence import strip_untrusted_report_structural_failure
+
+    strip_untrusted_report_structural_failure(report)
     report.workflow_revision_id = workflow_revision_id
     return report
 
