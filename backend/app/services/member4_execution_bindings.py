@@ -1032,9 +1032,13 @@ async def execute_registered_candidate_case_durable(
     * the registered case is resolved only through the trusted M5 lookup and
       matched against the original scope and original baseline identity;
     * the candidate revision is authorized with the candidate-aware reader,
-      must be a non-active, non-verified registered candidate, must preserve
-      the exact baseline of its non-candidate source revision and the
-      registered case baseline, and must pass the candidate graph policy;
+      must be a distinct non-active, non-verified registered candidate, and
+      its immutable source revision must be the authorized original failed
+      revision named by ``scope.workflow_revision_id``. Both immutable
+      revisions are authorized and their registered graph digests verified.
+      The candidate must preserve the exact baseline of the original failed
+      revision and the registered case baseline, and must pass the candidate
+      graph policy;
     * the registry-returned input payload is the only input and its digest is
       recomputed independently;
     * the claim is atomically bound to case_id, definition_revision_id and
@@ -1057,10 +1061,23 @@ async def execute_registered_candidate_case_durable(
     reader = M1AuthorizedRevisionReader(
         service, require_registered_graph_digest=True, allow_candidate=True
     )
+    original_revision_id = getattr(scope, "workflow_revision_id", None)
+    if not Member4AuthorizedExecutionAdapter._valid_identifier(original_revision_id):
+        raise WorkflowRevisionUnavailable(
+            "The authorized original failed revision is unavailable."
+        )
+    if not Member4AuthorizedExecutionAdapter._valid_identifier(candidate_revision_id):
+        raise WorkflowRevisionUnavailable(
+            "The authorized immutable workflow revision is unavailable."
+        )
     revision = reader.get_authorized_revision(
         principal, scope.workflow_id, candidate_revision_id
     )
-    if revision is None:
+    if (
+        revision is None
+        or revision.id != candidate_revision_id
+        or revision.workflow_id != scope.workflow_id
+    ):
         raise WorkflowRevisionUnavailable(
             "The authorized immutable workflow revision is unavailable."
         )
@@ -1070,26 +1087,39 @@ async def execute_registered_candidate_case_durable(
         raise PermissionError(
             "An active or verified revision is not an executable candidate."
         )
+    if candidate_revision_id == original_revision_id:
+        raise WorkflowRevisionUnavailable(
+            "The candidate revision must be distinct from the original failed revision."
+        )
     source_revision_id = getattr(revision, "source_revision_id", None)
     if not Member4AuthorizedExecutionAdapter._valid_identifier(source_revision_id):
         raise WorkflowRevisionUnavailable(
             "The authorized candidate source revision is unavailable."
         )
-    source = reader.get_authorized_revision(
-        principal, scope.workflow_id, source_revision_id
+    # The candidate source must be the exact authorized original failed
+    # revision. A candidate sourced from any other revision (including a
+    # different current active revision) is rejected before claim/dispatch.
+    if source_revision_id != original_revision_id:
+        raise WorkflowRevisionUnavailable(
+            "The candidate source revision does not match the original failed revision."
+        )
+    original = reader.get_authorized_revision(
+        principal, scope.workflow_id, original_revision_id
     )
     if (
-        source is None
-        or source.id != source_revision_id
-        or source.workflow_id != scope.workflow_id
-        or source.is_candidate
+        original is None
+        or original.id != original_revision_id
+        or original.workflow_id != scope.workflow_id
+        or original.is_candidate
     ):
         raise WorkflowRevisionUnavailable(
-            "The authorized candidate source revision is unavailable."
+            "The authorized original failed revision is unavailable."
         )
     _authoritative_graph_digest(revision)
-    _authoritative_graph_digest(source)
-    if _canonical_baseline_reference(revision) != _canonical_baseline_reference(source):
+    _authoritative_graph_digest(original)
+    if _canonical_baseline_reference(revision) != _canonical_baseline_reference(
+        original
+    ):
         raise WorkflowRevisionUnavailable(
             "The candidate does not preserve the authorized requirements baseline."
         )

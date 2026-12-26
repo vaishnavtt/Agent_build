@@ -26,7 +26,7 @@ from app.engine.structural_evidence import (
 )
 from app.engine.types import WorkflowValidationError
 from app.models.workflow import WorkflowExecutionModel, WorkflowRevisionModel
-from app.schemas.workflow import WorkflowCandidateRevisionCreate, WorkflowCreate
+from app.schemas.workflow import WorkflowCandidateRevisionCreate, WorkflowCreate, WorkflowUpdate
 from app.services.member4_candidate_execution import canonical_graph_digest
 from app.services.member4_execution_adapter import (
     CaseBindingError,
@@ -202,6 +202,22 @@ def make_scope(workflow_id, prod_rev):
         workflow_revision_id=prod_rev,
         execution_run_id=ORIGINAL_RUN,
     )
+
+
+def create_active_revision(SessionLocal, owner, workflow_id, expected_active, name):
+    session = SessionLocal()
+    try:
+        wf = WorkflowService(session).update_workflow(
+            workflow_id,
+            WorkflowUpdate(name=name),
+            modifier_id=owner.principal_id,
+            principal=owner,
+            expected_active_revision_id=expected_active,
+        )
+        assert wf is not None
+        return wf.active_revision_id
+    finally:
+        session.close()
 
 
 def run_candidate_case(
@@ -465,6 +481,200 @@ def test_registered_candidate_case_conflicting_replay_rejected_without_redispatc
     )
     assert old.receipt.case_id is None
     assert len(old_engine.calls) == 1
+
+
+# --- Original failed revision lineage binding --------------------------------
+
+
+def test_candidate_durable_binds_exact_original_failed_revision(env):
+    _db_path, SessionLocal = env
+    alice = make_principal("alice")
+    workflow_id, prod_rev = seed_production(SessionLocal, alice)
+    candidate_id = register_candidate(
+        SessionLocal, alice, workflow_id, prod_rev, graph_snapshot(workflow_id)
+    )
+    scope = make_scope(workflow_id, prod_rev)
+    assert candidate_id != prod_rev
+
+    session = SessionLocal()
+    try:
+        candidate = session.query(WorkflowRevisionModel).filter_by(id=candidate_id).one()
+        original = session.query(WorkflowRevisionModel).filter_by(id=prod_rev).one()
+        assert candidate.source_revision_id == original.id == scope.workflow_revision_id
+        assert candidate.id != original.id
+        assert candidate.is_candidate is True
+        assert candidate.is_active is False and candidate.is_verified is False
+    finally:
+        session.close()
+
+    engine = CountingEngine()
+    result = run_candidate_case(
+        SessionLocal, alice, lookup=CaseLookup(), scope=scope,
+        candidate_revision_id=candidate_id, engine=engine,
+    )
+    assert result.status == "SUCCESS"
+    assert result.receipt.workflow_revision_id == candidate_id
+    assert result.receipt.workflow_revision_id != scope.workflow_revision_id
+    assert result.case_id == CASE_ID
+    assert result.definition_revision_id == DEFINITION_REVISION_ID
+    assert result.definition_digest == DEFINITION_DIGEST
+    assert len(engine.calls) == 1
+    rows = execution_rows(SessionLocal, workflow_id)
+    assert len(rows) == 1
+    assert rows[0].revision_id == candidate_id
+    assert rows[0].baseline_id == BASELINE_ID
+    assert rows[0].baseline_digest == BASELINE_DIGEST
+    assert rows[0].case_id == CASE_ID
+    assert rows[0].definition_revision_id == DEFINITION_REVISION_ID
+    assert rows[0].definition_digest == DEFINITION_DIGEST
+    assert rows[0].input_digest == _input_digest(PAYLOAD)
+
+
+def test_candidate_durable_rejects_candidate_sourced_from_different_revision(env):
+    _db_path, SessionLocal = env
+    alice = make_principal("alice")
+    workflow_id, prod_rev = seed_production(SessionLocal, alice)
+    rev2 = create_active_revision(SessionLocal, alice, workflow_id, prod_rev, "Prod WF v2")
+    rev3 = create_active_revision(SessionLocal, alice, workflow_id, rev2, "Prod WF v3")
+    assert len({prod_rev, rev2, rev3}) == 3
+    candidate_id = register_candidate(
+        SessionLocal, alice, workflow_id, rev2, graph_snapshot(workflow_id)
+    )
+    scope = make_scope(workflow_id, prod_rev)
+    engine = CountingEngine()
+    with pytest.raises(WorkflowRevisionUnavailable):
+        run_candidate_case(
+            SessionLocal, alice, lookup=CaseLookup(), scope=scope,
+            candidate_revision_id=candidate_id, engine=engine,
+        )
+    assert engine.calls == []
+    assert execution_rows(SessionLocal, workflow_id) == []
+
+
+def test_candidate_durable_rejects_candidate_sourced_from_current_active_revision(env):
+    _db_path, SessionLocal = env
+    alice = make_principal("alice")
+    workflow_id, prod_rev = seed_production(SessionLocal, alice)
+    active_rev = create_active_revision(SessionLocal, alice, workflow_id, prod_rev, "Prod WF v2")
+    assert active_rev != prod_rev
+    candidate_id = register_candidate(
+        SessionLocal, alice, workflow_id, active_rev, graph_snapshot(workflow_id)
+    )
+    scope = make_scope(workflow_id, prod_rev)
+    engine = CountingEngine()
+    with pytest.raises(WorkflowRevisionUnavailable):
+        run_candidate_case(
+            SessionLocal, alice, lookup=CaseLookup(), scope=scope,
+            candidate_revision_id=candidate_id, engine=engine,
+        )
+    assert engine.calls == []
+    assert execution_rows(SessionLocal, workflow_id) == []
+
+
+@pytest.mark.parametrize("missing_mode", ["scope", "candidate-source"])
+def test_candidate_durable_rejects_missing_original_failed_revision(env, missing_mode):
+    _db_path, SessionLocal = env
+    alice = make_principal("alice")
+    workflow_id, prod_rev = seed_production(SessionLocal, alice)
+    candidate_id = register_candidate(
+        SessionLocal, alice, workflow_id, prod_rev, graph_snapshot(workflow_id)
+    )
+    missing_revision_id = "missing-original-revision"
+    if missing_mode == "candidate-source":
+        session = SessionLocal()
+        try:
+            candidate = session.query(WorkflowRevisionModel).filter_by(id=candidate_id).one()
+            candidate.source_revision_id = missing_revision_id
+            session.commit()
+        finally:
+            session.close()
+    scope = make_scope(workflow_id, missing_revision_id)
+    engine = CountingEngine()
+    with pytest.raises(WorkflowRevisionUnavailable):
+        run_candidate_case(
+            SessionLocal, alice, lookup=CaseLookup(), scope=scope,
+            candidate_revision_id=candidate_id, engine=engine,
+        )
+    assert engine.calls == []
+    assert execution_rows(SessionLocal, workflow_id) == []
+
+
+def test_candidate_durable_rejects_unauthorized_original_failed_revision(env):
+    _db_path, SessionLocal = env
+    alice, bob = make_principal("alice"), make_principal("bob")
+    workflow_id, prod_rev = seed_production(SessionLocal, alice)
+    _bob_workflow, bob_rev = seed_production(SessionLocal, bob)
+    candidate_id = register_candidate(
+        SessionLocal, alice, workflow_id, prod_rev, graph_snapshot(workflow_id)
+    )
+
+    # The candidate source points to another owner's revision; it is not
+    # authorized inside this workflow scope.
+    session = SessionLocal()
+    try:
+        candidate = session.query(WorkflowRevisionModel).filter_by(id=candidate_id).one()
+        candidate.source_revision_id = bob_rev
+        session.commit()
+    finally:
+        session.close()
+    engine = CountingEngine()
+    with pytest.raises(WorkflowRevisionUnavailable):
+        run_candidate_case(
+            SessionLocal, alice, lookup=CaseLookup(), scope=make_scope(workflow_id, bob_rev),
+            candidate_revision_id=candidate_id, engine=engine,
+        )
+    assert engine.calls == []
+    assert execution_rows(SessionLocal, workflow_id) == []
+
+    # Another authenticated owner cannot run the valid candidate lineage.
+    with pytest.raises(PermissionError):
+        run_candidate_case(
+            SessionLocal, bob, lookup=CaseLookup(), scope=make_scope(workflow_id, prod_rev),
+            candidate_revision_id=candidate_id, engine=engine,
+        )
+    assert engine.calls == []
+    assert execution_rows(SessionLocal, workflow_id) == []
+
+
+@pytest.mark.parametrize("changed_source", [None, "", "different-source-revision"])
+def test_candidate_durable_rejects_changed_candidate_source_association(env, changed_source):
+    _db_path, SessionLocal = env
+    alice = make_principal("alice")
+    workflow_id, prod_rev = seed_production(SessionLocal, alice)
+    candidate_id = register_candidate(
+        SessionLocal, alice, workflow_id, prod_rev, graph_snapshot(workflow_id)
+    )
+    session = SessionLocal()
+    try:
+        candidate = session.query(WorkflowRevisionModel).filter_by(id=candidate_id).one()
+        candidate.source_revision_id = changed_source
+        session.commit()
+    finally:
+        session.close()
+    scope = make_scope(workflow_id, prod_rev)
+    engine = CountingEngine()
+    with pytest.raises(WorkflowRevisionUnavailable):
+        run_candidate_case(
+            SessionLocal, alice, lookup=CaseLookup(), scope=scope,
+            candidate_revision_id=candidate_id, engine=engine,
+        )
+    assert engine.calls == []
+    assert execution_rows(SessionLocal, workflow_id) == []
+
+
+def test_candidate_durable_rejects_original_revision_as_candidate(env):
+    _db_path, SessionLocal = env
+    alice = make_principal("alice")
+    workflow_id, prod_rev = seed_production(SessionLocal, alice)
+    scope = make_scope(workflow_id, prod_rev)
+    engine = CountingEngine()
+    with pytest.raises(PermissionError):
+        run_candidate_case(
+            SessionLocal, alice, lookup=CaseLookup(), scope=scope,
+            candidate_revision_id=prod_rev, engine=engine,
+        )
+    assert engine.calls == []
+    assert execution_rows(SessionLocal, workflow_id) == []
 
 
 # --- Priority 3: authoritative structural failure evidence -------------------
