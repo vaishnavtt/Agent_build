@@ -167,6 +167,7 @@ class WorkflowModel(Base):
                     "maxRetries": 2,
                     "autoRepairEnabled": True,
                     "executionMode": "langgraph",
+                    "collectMetrics": True,
                 },
                 "nodes": self.nodes or [],
                 "edges": self.edges or [],

@@ -41,3 +41,59 @@ def test_save_preserves_collect_metrics_false(client):
     readback = client.get(f"{BASE}/{workflow_id}")
     assert readback.status_code == 200, readback.text
     assert readback.json()["configuration"]["collectMetrics"] is False
+
+
+def test_canonical_fallback_preserves_collect_metrics_false():
+    from app.models.workflow import WorkflowModel
+
+    wf = WorkflowModel(
+        id="wf-fallback-false",
+        name="Fallback False",
+        owner_id="owner-1",
+        configuration={"collectMetrics": False},
+        workflow_json=None,
+    )
+    payload = wf.to_canonical_dict()
+    assert payload["configuration"]["collectMetrics"] is False
+
+
+def test_canonical_fallback_preserves_collect_metrics_true():
+    from app.models.workflow import WorkflowModel
+
+    wf = WorkflowModel(
+        id="wf-fallback-true",
+        name="Fallback True",
+        owner_id="owner-1",
+        configuration={"collectMetrics": True},
+        workflow_json=None,
+    )
+    payload = wf.to_canonical_dict()
+    assert payload["configuration"]["collectMetrics"] is True
+
+
+def test_canonical_fallback_missing_collect_metrics_uses_default_true():
+    from app.models.workflow import WorkflowModel
+
+    wf = WorkflowModel(
+        id="wf-fallback-missing",
+        name="Fallback Missing",
+        owner_id="owner-1",
+        configuration={},
+        workflow_json=None,
+    )
+    payload = wf.to_canonical_dict()
+    assert payload["configuration"]["collectMetrics"] is True
+
+
+def test_canonical_with_workflow_json_preserves_collect_metrics_false():
+    from app.models.workflow import WorkflowModel
+
+    wf = WorkflowModel(
+        id="wf-json-false",
+        name="JSON False",
+        owner_id="owner-1",
+        configuration={"collectMetrics": False},
+        workflow_json={"nodes": [], "edges": [], "configuration": {"collectMetrics": False}},
+    )
+    payload = wf.to_canonical_dict()
+    assert payload["configuration"]["collectMetrics"] is False
