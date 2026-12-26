@@ -103,14 +103,17 @@ class CountingEngine:
         self.calls: list[dict] = []
         self._lock = threading.Lock()
 
-    async def execute(self, workflow=None, inputs=None, execution_id=None, **kwargs):
+    async def execute(self, workflow=None, inputs=None, execution_id=None, workflow_revision_id=None, **kwargs):
         with self._lock:
             self.calls.append(copy.deepcopy(workflow))
         if self.delay:
             await asyncio.sleep(self.delay)
-        return await self._real.execute(
+        report = await self._real.execute(
             workflow=workflow, inputs=inputs, execution_id=execution_id
         )
+        if workflow_revision_id is not None:
+            report.workflow_revision_id = workflow_revision_id
+        return report
 
 
 def _make_engine(db_path):
@@ -821,3 +824,407 @@ def test_missing_registered_graph_digest_currently_allowed_pending_m1_registry()
     reader = _reader_with_revision(_sample_snapshot())
     revision = reader.get_authorized_revision(alice, "wf-1", "rev-1")
     assert revision.id == "rev-1"
+
+
+# ---------------------------------------------------------------------------
+# Registered-case end-to-end acceptance tests (M5 registry -> M4 -> M1)
+# ---------------------------------------------------------------------------
+
+
+
+REG_BASELINE_ID = "bl-0123456789abcdef"
+REG_BASELINE_DIGEST = "a" * 64
+REG_NODES = copy.deepcopy(INPUT_OUTPUT_NODES)
+REG_EDGES = copy.deepcopy(INPUT_OUTPUT_EDGES)
+REG_PAYLOAD = {"in1": "registered-claim-🚀"}
+
+
+def _seed_registered_workflow(SessionLocal, owner, baseline_id=REG_BASELINE_ID, baseline_digest=REG_BASELINE_DIGEST):
+    session = SessionLocal()
+    try:
+        from app.schemas.canonical_workflow import RequirementsBaselineReference
+
+        workflow = WorkflowService(session).create_workflow(
+            WorkflowCreate(
+                name="Registered Claim WF",
+                nodes=copy.deepcopy(REG_NODES),
+                edges=copy.deepcopy(REG_EDGES),
+                requirements_baseline=RequirementsBaselineReference(
+                    baseline_id=baseline_id, baseline_digest=baseline_digest
+                ),
+            ),
+            creator_id=owner.principal_id,
+            principal=owner,
+        )
+        return workflow.id, workflow.active_revision_id
+    finally:
+        session.close()
+
+
+def _make_registered_definition(case_id="case-1", definition_revision_id="definition-case-1"):
+    from app.schemas.testing import TestCaseSchema as Member5TestCase
+    from app.schemas.testing import TypedOutputAssertion
+
+    case = Member5TestCase(
+        test_case_id=case_id,
+        name=case_id,
+        description="Registered claim acceptance case",
+        category="normal",
+        sample_input=copy.deepcopy(REG_PAYLOAD),
+        expected_behavior="Preserve the approved output",
+        criterion_id=f"criterion-{case_id}",
+        generation_source="structured_requirement",
+        typed_assertions=[
+            TypedOutputAssertion(assertion_type="exact_value", target_field="result", expected_value=REG_PAYLOAD["in1"])
+        ],
+    )
+    from app.services.repair.recovery_contracts import BaselineTest
+    from app.services.repair.receipt_verification import ImmutableTestDefinition
+    from app.services.testing.definition_digest import compute_test_definition_digest
+
+    reference = BaselineTest(test_id=case_id, definition_revision_id=definition_revision_id)
+    return ImmutableTestDefinition(reference, compute_test_definition_digest(case), case)
+
+
+def _make_registered_lookup(owner, scope, definition):
+    from app.services.repair.receipt_verification import RegisteredVerificationBaseline, VerificationBaseline
+    from app.services.testing.registered_case_registry import RegisteredTestCaseLookup
+
+    class HostBaselineSource:
+        def __init__(self, registered, scope):
+            self._registered = registered
+            self._scope = scope
+
+        def get_baseline(self, principal, scope):
+            if scope != self._scope:
+                return None
+            return self._registered
+
+        def get_candidate_run(self, principal, scope, candidate_revision_id):
+            return None
+
+    baseline = VerificationBaseline(
+        **scope.model_dump(), failed_tests=(), regression_tests=(definition.reference,)
+    )
+    registered = RegisteredVerificationBaseline(
+        owner.principal_id, baseline, (REG_BASELINE_ID, REG_BASELINE_DIGEST), (definition,)
+    )
+    return RegisteredTestCaseLookup(HostBaselineSource(registered, scope))
+
+
+def _resolve_registered(owner, scope, definition, definition_digest=None):
+    from app.services.member4_execution_bindings import resolve_registered_case_for_execution
+
+    return resolve_registered_case_for_execution(
+        lookup=_make_registered_lookup(owner, scope, definition),
+        principal=owner,
+        scope=scope,
+        baseline_id=REG_BASELINE_ID,
+        baseline_digest=REG_BASELINE_DIGEST,
+        case_id="case-1",
+        definition_digest=definition_digest or definition.digest,
+    )
+
+
+def _run_registered_claim(SessionLocal, owner, scope, definition, counting_engine=None):
+    import asyncio
+
+    from app.services.member4_execution_bindings import execute_registered_case
+    from app.services.member4_execution_bindings import M1AuthorizedRevisionReader, M1ExecutionReceiptStore
+    from app.services.workflow_service import WorkflowService
+
+    context = _resolve_registered(owner, scope, definition)
+    payload = copy.deepcopy(dict(context.input_payload))
+    session = SessionLocal()
+    try:
+        service = WorkflowService(session)
+        revisions = M1AuthorizedRevisionReader(service, require_registered_graph_digest=True)
+        receipts = M1ExecutionReceiptStore(WorkflowService(session), inputs=payload)
+        from app.services.member4_execution_bindings import M4EngineRunner
+
+        runner = counting_engine if counting_engine is not None else M4EngineRunner()
+        result = asyncio.run(
+            execute_registered_case(
+                lookup=_make_registered_lookup(owner, scope, definition),
+                principal=owner,
+                scope=scope,
+                baseline_id=REG_BASELINE_ID,
+                baseline_digest=REG_BASELINE_DIGEST,
+                case_id="case-1",
+                definition_digest=definition.digest,
+                receipts=receipts,
+                revisions=revisions,
+                runner=runner,
+            )
+        )
+        return result, context
+    finally:
+        session.close()
+
+
+def test_registered_case_end_to_end_successful_claim(db_env):
+    _engine, SessionLocal = db_env
+    from app.services.repair.recovery_contracts import RecoveryScope
+
+    alice = make_principal("alice")
+    workflow_id, revision_id = _seed_registered_workflow(SessionLocal, alice)
+    scope = RecoveryScope(
+        workflow_id=workflow_id, workflow_revision_id=revision_id, execution_run_id="reg-run-1"
+    )
+    definition = _make_registered_definition()
+    counting = CountingEngine()
+    result, context = _run_registered_claim(SessionLocal, alice, scope, definition, counting)
+
+    assert result.status == "SUCCESS"
+    assert result.execution_id
+    assert counting.calls and len(counting.calls) == 1
+
+    row = fetch_row(SessionLocal, result.execution_id)
+    assert row.case_id == "case-1"
+    assert row.definition_digest == definition.digest
+    assert row.definition_revision_id == definition.reference.definition_revision_id
+    assert row.revision_id == revision_id
+    from app.services.member4_execution_adapter import registered_case_claim_key
+
+    assert row.idempotency_key == registered_case_claim_key(
+        workflow_id, revision_id, "reg-run-1", "case-1"
+    )
+
+    session = SessionLocal()
+    try:
+        from app.services.workflow_service import WorkflowService
+
+        provenance = WorkflowService(session).get_registered_case_provenance(result.execution_id, alice)
+    finally:
+        session.close()
+    assert provenance is not None
+    assert provenance.case_id == "case-1"
+    assert provenance.definition_digest == definition.digest
+    assert provenance.definition_revision_id == definition.reference.definition_revision_id
+    assert provenance.workflow_revision_id == revision_id
+
+
+def test_registered_case_identical_replay_returns_existing_execution(db_env):
+    _engine, SessionLocal = db_env
+    from app.services.repair.recovery_contracts import RecoveryScope
+
+    alice = make_principal("alice")
+    workflow_id, revision_id = _seed_registered_workflow(SessionLocal, alice)
+    scope = RecoveryScope(
+        workflow_id=workflow_id, workflow_revision_id=revision_id, execution_run_id="reg-run-replay"
+    )
+    definition = _make_registered_definition()
+    counting = CountingEngine()
+
+    first, _ = _run_registered_claim(SessionLocal, alice, scope, definition, counting)
+    second, _ = _run_registered_claim(SessionLocal, alice, scope, definition, counting)
+
+    assert second.execution_id == first.execution_id
+    assert len(counting.calls) == 1
+
+    session = SessionLocal()
+    try:
+        rows = session.query(WorkflowExecutionModel).filter_by(
+            workflow_id=workflow_id
+        ).all()
+        rows = [r for r in rows if r.case_id == "case-1"]
+    finally:
+        session.close()
+    assert len(rows) == 1
+
+
+
+
+def test_registered_case_conflicting_replay_rejected(db_env):
+    _engine, SessionLocal = db_env
+    from app.services.repair.recovery_contracts import RecoveryScope
+
+    alice = make_principal("alice")
+    workflow_id, revision_id = _seed_registered_workflow(SessionLocal, alice)
+    scope = RecoveryScope(
+        workflow_id=workflow_id, workflow_revision_id=revision_id, execution_run_id="reg-run-conflict"
+    )
+    definition = _make_registered_definition()
+    first, _ = _run_registered_claim(SessionLocal, alice, scope, definition)
+
+    conflicting_definition = _make_registered_definition(definition_revision_id="definition-case-1-v2")
+    conflicting_lookup = _make_registered_lookup(alice, scope, conflicting_definition)
+
+    from app.services.member4_execution_bindings import resolve_registered_case_for_execution
+
+    context = resolve_registered_case_for_execution(
+        lookup=conflicting_lookup,
+        principal=alice,
+        scope=scope,
+        baseline_id=REG_BASELINE_ID,
+        baseline_digest=REG_BASELINE_DIGEST,
+        case_id="case-1",
+        definition_digest=conflicting_definition.digest,
+    )
+    assert context.definition_revision_id == "definition-case-1-v2"
+
+    from app.services.member4_execution_adapter import IdempotencyConflict
+    from app.services.member4_execution_bindings import execute_registered_case
+    from app.services.member4_execution_bindings import M1AuthorizedRevisionReader, M1ExecutionReceiptStore
+    from app.services.workflow_service import WorkflowService
+    import asyncio
+
+    payload = copy.deepcopy(dict(context.input_payload))
+    session = SessionLocal()
+    try:
+        service = WorkflowService(session)
+        revisions = M1AuthorizedRevisionReader(service, require_registered_graph_digest=True)
+        receipts = M1ExecutionReceiptStore(WorkflowService(session), inputs=payload)
+        from app.services.member4_execution_bindings import M4EngineRunner
+
+        with pytest.raises(IdempotencyConflict):
+            asyncio.run(
+                execute_registered_case(
+                    lookup=conflicting_lookup,
+                    principal=alice,
+                    scope=scope,
+                    baseline_id=REG_BASELINE_ID,
+                    baseline_digest=REG_BASELINE_DIGEST,
+                    case_id="case-1",
+                    definition_digest=conflicting_definition.digest,
+                    receipts=receipts,
+                    revisions=revisions,
+                    runner=M4EngineRunner(),
+                )
+            )
+    finally:
+        session.close()
+
+    session = SessionLocal()
+    try:
+        rows = session.query(WorkflowExecutionModel).filter_by(
+            workflow_id=workflow_id
+        ).all()
+        rows = [r for r in rows if r.case_id == "case-1"]
+        assert len(rows) == 1
+        row = rows[0]
+    finally:
+        session.close()
+    assert row.definition_revision_id == definition.reference.definition_revision_id
+
+
+def test_registered_case_missing_definition_revision_fails_closed(db_env):
+    _engine, SessionLocal = db_env
+    from app.services.repair.recovery_contracts import RecoveryScope
+
+    alice = make_principal("alice")
+    workflow_id, revision_id = _seed_registered_workflow(SessionLocal, alice)
+    scope = RecoveryScope(
+        workflow_id=workflow_id, workflow_revision_id=revision_id, execution_run_id="reg-run-missing"
+    )
+
+    before = SessionLocal()
+    try:
+        count_before = before.query(WorkflowExecutionModel).count()
+    finally:
+        before.close()
+
+    # A real M5 registry cannot emit an empty definition revision because
+    # Identifier strips and requires at least one character. Exercise the M4
+    # fail-closed validation with an incomplete context shape.
+    class IncompleteContext:
+        case_id = "case-1"
+        workflow_id = scope.workflow_id
+        workflow_revision_id = scope.workflow_revision_id
+        baseline_id = REG_BASELINE_ID
+        baseline_digest = REG_BASELINE_DIGEST
+        definition_digest = "b" * 64
+        definition_revision_id = None
+        input_payload = copy.deepcopy(REG_PAYLOAD)
+        input_digest = _input_digest(REG_PAYLOAD)
+        typed_assertions = ()
+
+    class IncompleteLookup:
+        def resolve_registered_case(self, *args, **kwargs):
+            return IncompleteContext()
+
+    from app.services.member4_execution_bindings import resolve_registered_case_for_execution
+    from app.services.member4_execution_adapter import ReceiptIntegrityError
+
+    with pytest.raises(ReceiptIntegrityError):
+        resolve_registered_case_for_execution(
+            lookup=IncompleteLookup(),
+            principal=alice,
+            scope=scope,
+            baseline_id=REG_BASELINE_ID,
+            baseline_digest=REG_BASELINE_DIGEST,
+            case_id="case-1",
+            definition_digest="b" * 64,
+        )
+
+    after = SessionLocal()
+    try:
+        count_after = after.query(WorkflowExecutionModel).count()
+    finally:
+        after.close()
+    assert count_after == count_before
+
+
+def test_registered_case_provenance_readback_and_authorization(db_env):
+    _engine, SessionLocal = db_env
+    from app.services.repair.recovery_contracts import RecoveryScope
+    from fastapi import HTTPException
+
+    alice = make_principal("alice")
+    bob = make_principal("bob")
+    workflow_id, revision_id = _seed_registered_workflow(SessionLocal, alice)
+    scope = RecoveryScope(
+        workflow_id=workflow_id, workflow_revision_id=revision_id, execution_run_id="reg-run-prov"
+    )
+    definition = _make_registered_definition()
+    result, _ = _run_registered_claim(SessionLocal, alice, scope, definition)
+
+    session = SessionLocal()
+    try:
+        from app.services.workflow_service import WorkflowService
+
+        provenance = WorkflowService(session).get_registered_case_provenance(result.execution_id, alice)
+    finally:
+        session.close()
+    assert provenance is not None
+    assert provenance.case_id == "case-1"
+    assert provenance.definition_digest == definition.digest
+    assert provenance.definition_revision_id == definition.reference.definition_revision_id
+    assert provenance.workflow_revision_id == revision_id
+
+    session = SessionLocal()
+    try:
+        from app.services.workflow_service import WorkflowService
+
+        with pytest.raises(HTTPException) as exc:
+            WorkflowService(session).get_registered_case_provenance(result.execution_id, bob)
+    finally:
+        session.close()
+    assert exc.value.status_code == 403
+
+
+def test_registered_case_durability_after_session_close(db_env):
+    _engine, SessionLocal = db_env
+    from app.services.repair.recovery_contracts import RecoveryScope
+
+    alice = make_principal("alice")
+    workflow_id, revision_id = _seed_registered_workflow(SessionLocal, alice)
+    scope = RecoveryScope(
+        workflow_id=workflow_id, workflow_revision_id=revision_id, execution_run_id="reg-run-durable"
+    )
+    definition = _make_registered_definition()
+    result, _ = _run_registered_claim(SessionLocal, alice, scope, definition)
+
+    session = SessionLocal()
+    try:
+        from app.services.workflow_service import WorkflowService
+
+        provenance = WorkflowService(session).get_registered_case_provenance(result.execution_id, alice)
+        row = session.query(WorkflowExecutionModel).filter_by(id=result.execution_id).one()
+    finally:
+        session.close()
+
+    assert row.case_id == "case-1"
+    assert row.definition_revision_id == definition.reference.definition_revision_id
+    assert provenance is not None
+    assert provenance.case_id == "case-1"

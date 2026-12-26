@@ -37,6 +37,7 @@ BASELINE_ID = "bl-0123456789abcdef"
 BASELINE_DIGEST = "a" * 64
 CASE_ID = "case-1"
 DEFINITION_DIGEST = "b" * 64
+DEFINITION_REVISION_ID = "defrev-1"
 SCOPE = RecoveryScope(
     workflow_id="wf-1", workflow_revision_id="rev-1", execution_run_id="orig-run"
 )
@@ -69,6 +70,7 @@ def make_context(**overrides):
         "baseline_id": BASELINE_ID,
         "baseline_digest": BASELINE_DIGEST,
         "definition_digest": DEFINITION_DIGEST,
+        "definition_revision_id": DEFINITION_REVISION_ID,
         "input_digest": _input_digest(PAYLOAD),
         "input_payload": copy.deepcopy(PAYLOAD),
         "typed_assertions": (),
@@ -244,3 +246,104 @@ def test_ordinary_execution_unaffected(db_env):
         session.close()
     assert result.status == "SUCCESS"
     assert result.receipt.is_trusted is True
+
+
+def test_definition_revision_extracted_from_context():
+    lookup = StubLookup(make_context())
+    context = resolve(lookup)
+    assert context.definition_revision_id == DEFINITION_REVISION_ID
+
+
+def test_missing_definition_revision_rejected():
+    ctx = make_context()
+    del ctx.definition_revision_id
+    with pytest.raises(ReceiptIntegrityError):
+        resolve(StubLookup(ctx))
+
+
+@pytest.mark.parametrize("value", ["", "   ", " bad", "bad ", "a" * 129, None, 123])
+def test_invalid_definition_revision_rejected(value):
+    ctx = make_context(definition_revision_id=value)
+    with pytest.raises(ReceiptIntegrityError):
+        resolve(StubLookup(ctx))
+
+
+def test_definition_revision_forwarded_to_claim():
+    import asyncio
+    from app.services.member4_execution_adapter import ClaimState, ExecutionClaim
+
+    class FakeReceipts:
+        def __init__(self):
+            self.claim_calls = []
+
+        def claim(self, **kwargs):
+            return None
+
+        def persist_terminal(self, claim, report):
+            return None
+
+        def get_authorized_receipt(self, principal, execution_id):
+            return None
+
+        def claim_registered_case(self, **kwargs):
+            self.claim_calls.append(kwargs)
+            return ExecutionClaim(
+                state=ClaimState.IN_PROGRESS,
+                execution_id="exec-1",
+                owner_id=kwargs["owner_id"],
+                workflow_id=kwargs["workflow_id"],
+                workflow_revision_id=kwargs["workflow_revision_id"],
+                idempotency_key=kwargs["idempotency_key"],
+                input_digest=kwargs["input_digest"],
+                case_id=kwargs["case_id"],
+                definition_digest=kwargs["definition_digest"],
+            )
+
+        def get_registered_case_provenance(self, principal, execution_id):
+            return None
+
+    from app.services.member4_execution_bindings import canonical_graph_digest
+
+    class FakeRevisions:
+        def get_authorized_revision(self, principal, workflow_id, revision_id):
+            snapshot = {
+                "id": workflow_id,
+                "name": "WF",
+                "nodes": NODES,
+                "edges": EDGES,
+                "metadata": {
+                    "requirements_baseline": {
+                        "baseline_id": BASELINE_ID,
+                        "baseline_digest": BASELINE_DIGEST,
+                    }
+                },
+            }
+            return SimpleNamespace(
+                id=revision_id,
+                workflow_id=workflow_id,
+                snapshot=snapshot,
+                is_candidate=False,
+                graph_digest=canonical_graph_digest(snapshot),
+                requirements_baseline={
+                    "baseline_id": BASELINE_ID,
+                    "baseline_digest": BASELINE_DIGEST,
+                },
+            )
+
+    receipts = FakeReceipts()
+    principal = make_principal()
+    asyncio.run(
+        execute_registered_case(
+            lookup=StubLookup(make_context()),
+            principal=principal,
+            scope=SCOPE,
+            baseline_id=BASELINE_ID,
+            baseline_digest=BASELINE_DIGEST,
+            case_id=CASE_ID,
+            definition_digest=DEFINITION_DIGEST,
+            receipts=receipts,
+            revisions=FakeRevisions(),
+        )
+    )
+    assert len(receipts.claim_calls) == 1
+    assert receipts.claim_calls[0]["definition_revision_id"] == DEFINITION_REVISION_ID

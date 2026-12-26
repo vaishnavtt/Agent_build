@@ -3,6 +3,7 @@ from .requirement_baseline import (
     RequirementBaselineModel,
     WorkflowBaselineBindingModel,
 )
+from .assertion_result import AssertionResultModel
 from .workflow import (
     OrphanedWorkflowExecutionModel,
     OrphanedWorkflowRecoveryModel,
@@ -20,4 +21,5 @@ __all__ = [
     "OrphanedWorkflowRecoveryModel",
     "RequirementBaselineModel",
     "WorkflowBaselineBindingModel",
+    "AssertionResultModel",
 ]

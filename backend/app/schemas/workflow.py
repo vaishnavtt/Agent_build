@@ -48,6 +48,10 @@ class WorkflowConfigurationSchema(BaseModel):
     maxRetries: int = Field(default=2, ge=0, le=5)
     autoRepairEnabled: bool = True
     executionMode: Literal["sequential", "dag", "langgraph"] = "langgraph"
+    collectMetrics: bool = Field(
+        default=True,
+        description="Enables runtime performance tracking (execution duration, node status, timestamps, latency)",
+    )
 
 
 class WorkflowBase(BaseModel):

@@ -45,7 +45,34 @@ from app.services.requirement_baseline_service import (
     BaselineReferenceError,
     RequirementBaselineService,
 )
-from app.services.member4_execution_adapter import _input_digest, RegisteredClaimProvenance
+from app.services.member4_execution_adapter import _input_digest
+
+
+def _is_valid_identifier(value) -> bool:
+    return isinstance(value, str) and bool(value) and len(value) <= 128 and value == value.strip()
+
+
+def _is_valid_digest(value) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class RegisteredClaimProvenance:
+    claim_id: str
+    execution_id: str
+    owner_id: str
+    workflow_id: str
+    workflow_revision_id: str
+    baseline_id: str
+    baseline_digest: str
+    case_id: str
+    definition_revision_id: str
+    definition_digest: str
+    input_digest: str
+    idempotency_key: str
+
 
 logger = logging.getLogger(__name__)
 
@@ -201,8 +228,36 @@ class WorkflowService:
         creator_id: str = "default-owner",
         *,
         principal: Optional[VerifiedPrincipal] = None,
+        idempotency_key: Optional[str] = None,
+        request_digest: Optional[str] = None,
     ) -> WorkflowModel:
         """Create a workflow with an authoritative ID and atomic initial immutable Revision 1."""
+        clean_key = str(idempotency_key).strip() if idempotency_key is not None else None
+        if clean_key == "":
+            clean_key = None
+        if clean_key is not None and request_digest is None:
+            request_digest = canonical_graph_digest(workflow_in.model_dump(mode="json"))
+
+        if clean_key is not None:
+            existing = (
+                self.db.query(WorkflowModel)
+                .filter(
+                    WorkflowModel.owner_id == creator_id,
+                    WorkflowModel.create_idempotency_key == clean_key,
+                )
+                .first()
+            )
+            if existing is not None:
+                if (
+                    existing.create_request_digest is not None
+                    and request_digest is not None
+                    and existing.create_request_digest != request_digest
+                ):
+                    raise IdempotencyConflictError(
+                        "Idempotency key was reused with a different workflow create request."
+                    )
+                return existing
+
         authoritative_id = str(uuid.uuid4())
         rev_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc)
@@ -240,6 +295,8 @@ class WorkflowService:
             tags=workflow_in.tags or [],
             created_at=now,
             updated_at=now,
+            create_idempotency_key=clean_key,
+            create_request_digest=request_digest if clean_key is not None else None,
         )
         db_obj.workflow_json = db_obj.to_canonical_dict()
         if metadata_pair is not None:
@@ -284,6 +341,28 @@ class WorkflowService:
             self.db.commit()
             self.db.refresh(db_obj)
             return db_obj
+        except IntegrityError as exc:
+            self.db.rollback()
+            if clean_key is not None:
+                existing = (
+                    self.db.query(WorkflowModel)
+                    .filter(
+                        WorkflowModel.owner_id == creator_id,
+                        WorkflowModel.create_idempotency_key == clean_key,
+                    )
+                    .first()
+                )
+                if existing is not None:
+                    if (
+                        existing.create_request_digest is not None
+                        and request_digest is not None
+                        and existing.create_request_digest != request_digest
+                    ):
+                        raise IdempotencyConflictError(
+                            "Idempotency key was reused with a different workflow create request."
+                        )
+                    return existing
+            raise
         except Exception as exc:
             self.db.rollback()
             if isinstance(exc, SQLAlchemyError):
@@ -1093,6 +1172,9 @@ class WorkflowService:
         case_id: Optional[str] = None,
         definition_digest: Optional[str] = None,
         definition_revision_id: Optional[str] = None,
+        baseline_id: Optional[str] = None,
+        baseline_digest: Optional[str] = None,
+        claim_id: Optional[str] = None,
     ) -> Optional[str]:
         """Return None when existing execution matches revision_id & input_digest, else a conflict reason."""
         if existing.revision_id != revision_id:
@@ -1106,8 +1188,8 @@ class WorkflowService:
                 f"Idempotency key '{existing.idempotency_key}' was already used with "
                 f"a different input payload (digest mismatch)."
             )
-        # Registered-case binding must match exactly.
-        if case_id is not None or definition_digest is not None:
+        # Registered-case identity must match exactly.
+        if case_id is not None or definition_digest is not None or definition_revision_id is not None:
             if (existing.case_id, existing.definition_digest) != (case_id, definition_digest):
                 return (
                     f"Idempotency key '{existing.idempotency_key}' was already used with "
@@ -1118,7 +1200,32 @@ class WorkflowService:
                     f"Idempotency key '{existing.idempotency_key}' was already used with "
                     f"a different definition revision."
                 )
-        elif existing.case_id is not None or existing.definition_digest is not None:
+            if baseline_id is not None and existing.baseline_id is None:
+                return (
+                    f"Idempotency key '{existing.idempotency_key}' was already used with "
+                    f"a missing baseline identity."
+                )
+            if baseline_id is not None and existing.baseline_id is not None and existing.baseline_id != baseline_id:
+                return (
+                    f"Idempotency key '{existing.idempotency_key}' was already used with "
+                    f"a different baseline identity."
+                )
+            if baseline_digest is not None and existing.baseline_digest is None:
+                return (
+                    f"Idempotency key '{existing.idempotency_key}' was already used with "
+                    f"a missing baseline digest."
+                )
+            if baseline_digest is not None and existing.baseline_digest is not None and existing.baseline_digest != baseline_digest:
+                return (
+                    f"Idempotency key '{existing.idempotency_key}' was already used with "
+                    f"a different baseline digest."
+                )
+            if claim_id is not None and existing.claim_id is not None and existing.claim_id != claim_id:
+                return (
+                    f"Idempotency key '{existing.idempotency_key}' was already used with "
+                    f"a different registered claim identity."
+                )
+        elif existing.case_id is not None or existing.definition_digest is not None or existing.definition_revision_id is not None:
             return (
                 f"Idempotency key '{existing.idempotency_key}' was already used with "
                 f"a registered case binding."
@@ -1140,11 +1247,16 @@ class WorkflowService:
         case_id: Optional[str] = None,
         definition_digest: Optional[str] = None,
         definition_revision_id: Optional[str] = None,
+        baseline_id: Optional[str] = None,
+        baseline_digest: Optional[str] = None,
+        claim_id: Optional[str] = None,
     ) -> ExecutionClaimResponse:
         conflict_reason = self._evaluate_idempotency_match(
             existing, revision_id=revision_id, input_digest=input_digest,
             case_id=case_id, definition_digest=definition_digest,
             definition_revision_id=definition_revision_id,
+            baseline_id=baseline_id, baseline_digest=baseline_digest,
+            claim_id=claim_id,
         )
         exec_read = WorkflowExecutionRead.model_validate(existing)
         if conflict_reason is not None:
@@ -1213,39 +1325,116 @@ class WorkflowService:
 
         input_digest = compute_input_digest(claim_in.input_payload)
 
-        # Both-or-neither for registered-case binding.
+        # Registered-case identity is all-or-nothing.
+        registered_case = (
+            case_id is not None
+            or definition_digest is not None
+            or definition_revision_id is not None
+            or claim_id is not None
+            or baseline_id is not None
+            or baseline_digest is not None
+        )
         if (case_id is None) != (definition_digest is None):
             raise HTTPException(
                 status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="case_id and definition_digest must be both present or both absent.",
             )
+        if registered_case and (case_id is None or definition_digest is None or definition_revision_id is None):
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Registered-case claims require case_id, definition_digest and definition_revision_id.",
+            )
+        if definition_revision_id is not None and not registered_case:
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="definition_revision_id is only valid for registered-case claims.",
+            )
+        # Ordinary claims must not carry registered-case-only identity.
+        if not registered_case and (claim_id is not None or baseline_id is not None or baseline_digest is not None):
+            raise HTTPException(
+                status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Registered-case identity fields are not valid for ordinary execution claims.",
+            )
         if case_id is not None:
-            if claim_id is None:
-                claim_id = claim_in.idempotency_key
-            if definition_revision_id is None:
+            if not _is_valid_identifier(case_id):
                 raise HTTPException(
                     status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="definition_revision_id is required for registered-case execution.",
+                    detail="case_id must be a valid identifier.",
                 )
-            from app.services.member4_execution_adapter import _is_valid_identifier
+            if not _is_valid_digest(definition_digest):
+                raise HTTPException(
+                    status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="definition_digest must be a valid SHA-256 digest.",
+                )
             if not _is_valid_identifier(definition_revision_id):
                 raise HTTPException(
                     status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
                     detail="definition_revision_id must be a valid identifier.",
                 )
-            # Derive baseline identity from the revision when not supplied.
-            rev_for_binding = self.get_revision(workflow_id, claim_in.revision_id) if claim_in.revision_id else None
-            if rev_for_binding is not None:
+            if claim_id is None:
+                claim_id = claim_in.idempotency_key
+            if baseline_id is not None and not _is_valid_identifier(baseline_id):
+                raise HTTPException(
+                    status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="baseline_id must be a valid identifier.",
+                )
+            if baseline_digest is not None and not _is_valid_digest(baseline_digest):
+                raise HTTPException(
+                    status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="baseline_digest must be a valid SHA-256 digest.",
+                )
+            if claim_in.revision_id is None:
+                raise HTTPException(
+                    status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="revision_id is required for registered-case execution.",
+                )
+            # Derive and validate baseline identity against the immutable revision.
+            rev_for_binding = self.get_revision(workflow_id, claim_in.revision_id)
+            if rev_for_binding is None:
+                raise HTTPException(
+                    status_code=http_status.HTTP_404_NOT_FOUND,
+                    detail=f"Revision '{claim_in.revision_id}' not found for workflow '{workflow_id}'.",
+                )
+            revision_baseline_id = getattr(rev_for_binding, "baseline_id", None)
+            revision_baseline_digest = getattr(rev_for_binding, "baseline_digest", None)
+            rb = getattr(rev_for_binding, "requirements_baseline", None)
+            if isinstance(rb, dict):
+                if revision_baseline_id is None:
+                    revision_baseline_id = rb.get("baseline_id")
+                if revision_baseline_digest is None:
+                    revision_baseline_digest = rb.get("baseline_digest")
+            # Validate supplied baseline identity against the immutable revision.
+            revision_has_baseline = (
+                revision_baseline_id is not None or revision_baseline_digest is not None
+            )
+            if revision_has_baseline:
+                # Malformed revision baseline association.
+                if (revision_baseline_id is None) != (revision_baseline_digest is None):
+                    raise HTTPException(
+                        status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Registered-case baseline association is malformed.",
+                    )
+                if baseline_id is not None and baseline_id != revision_baseline_id:
+                    raise HTTPException(
+                        status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="baseline_id contradicts the workflow revision baseline.",
+                    )
+                if baseline_digest is not None and baseline_digest != revision_baseline_digest:
+                    raise HTTPException(
+                        status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="baseline_digest contradicts the workflow revision baseline.",
+                    )
                 if baseline_id is None:
-                    baseline_id = getattr(rev_for_binding, "baseline_id", None)
+                    baseline_id = revision_baseline_id
                 if baseline_digest is None:
-                    baseline_digest = getattr(rev_for_binding, "baseline_digest", None)
-                rb = getattr(rev_for_binding, "requirements_baseline", None)
-                if isinstance(rb, dict):
-                    if baseline_id is None:
-                        baseline_id = rb.get("baseline_id")
-                    if baseline_digest is None:
-                        baseline_digest = rb.get("baseline_digest")
+                    baseline_digest = revision_baseline_digest
+            else:
+                # Historical revisions without baseline association remain valid.
+                if baseline_id is not None or baseline_digest is not None:
+                    raise HTTPException(
+                        status_code=http_status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="baseline_id contradicts the workflow revision baseline.",
+                    )
 
         existing = (
             self.db.query(WorkflowExecutionModel)
@@ -1264,6 +1453,9 @@ class WorkflowService:
                 case_id=case_id,
                 definition_digest=definition_digest,
                 definition_revision_id=definition_revision_id,
+                baseline_id=baseline_id,
+                baseline_digest=baseline_digest,
+                claim_id=claim_id,
             )
 
         exec_obj = WorkflowExecutionModel(
@@ -1315,6 +1507,9 @@ class WorkflowService:
                     case_id=case_id,
                     definition_digest=definition_digest,
                     definition_revision_id=definition_revision_id,
+                    baseline_id=baseline_id,
+                    baseline_digest=baseline_digest,
+                    claim_id=claim_id,
                 )
             raise
         except SQLAlchemyError as exc:
@@ -1525,17 +1720,45 @@ class WorkflowService:
         if owner_id is None:
             return None
         claim_id = record.claim_id or record.idempotency_key or record.id
-        baseline_id = record.baseline_id
-        baseline_digest = record.baseline_digest
-        if baseline_id is None or baseline_digest is None:
-            rev = self.get_revision(record.workflow_id, record.revision_id) if record.revision_id else None
-            if rev is not None:
-                baseline_id = baseline_id or getattr(rev, "baseline_id", None)
-                baseline_digest = baseline_digest or getattr(rev, "baseline_digest", None)
-                rb = getattr(rev, "requirements_baseline", None)
-                if isinstance(rb, dict):
-                    baseline_id = baseline_id or rb.get("baseline_id")
-                    baseline_digest = baseline_digest or rb.get("baseline_digest")
+        stored_baseline_id = record.baseline_id
+        stored_baseline_digest = record.baseline_digest
+
+        # Resolve the authoritative revision baseline for validation/fallback.
+        rev = self.get_revision(record.workflow_id, record.revision_id) if record.revision_id else None
+        revision_baseline_id = None
+        revision_baseline_digest = None
+        if rev is not None:
+            revision_baseline_id = getattr(rev, "baseline_id", None)
+            revision_baseline_digest = getattr(rev, "baseline_digest", None)
+            rb = getattr(rev, "requirements_baseline", None)
+            if isinstance(rb, dict):
+                revision_baseline_id = revision_baseline_id or rb.get("baseline_id")
+                revision_baseline_digest = revision_baseline_digest or rb.get("baseline_digest")
+
+        stored_present = stored_baseline_id is not None or stored_baseline_digest is not None
+        if stored_present:
+            # Stored baseline information must be complete.
+            if stored_baseline_id is None or stored_baseline_digest is None:
+                return None
+            # Validate against the authoritative revision when available.
+            revision_present = (
+                revision_baseline_id is not None or revision_baseline_digest is not None
+            )
+            if revision_present:
+                if revision_baseline_id is None or revision_baseline_digest is None:
+                    return None
+                if stored_baseline_id != revision_baseline_id:
+                    return None
+                if stored_baseline_digest != revision_baseline_digest:
+                    return None
+            baseline_id = stored_baseline_id
+            baseline_digest = stored_baseline_digest
+        else:
+            # Legacy fallback is permitted only when stored baseline is absent.
+            if revision_baseline_id is None or revision_baseline_digest is None:
+                return None
+            baseline_id = revision_baseline_id
+            baseline_digest = revision_baseline_digest
         if baseline_id is None or baseline_digest is None:
             return None
         definition_revision_id = record.definition_revision_id

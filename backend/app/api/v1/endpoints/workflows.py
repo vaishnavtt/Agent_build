@@ -90,13 +90,19 @@ def create_workflow(
     workflow_in: WorkflowCreate,
     db: Session = Depends(get_db),
     principal: VerifiedPrincipal = Depends(require_permission(PERM_WORKFLOW_WRITE)),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ) -> WorkflowRead:
     service = WorkflowService(db)
     try:
         workflow = service.create_workflow(
-            workflow_in, creator_id=principal.principal_id, principal=principal
+            workflow_in,
+            creator_id=principal.principal_id,
+            principal=principal,
+            idempotency_key=idempotency_key,
         )
         return _workflow_read(workflow, RequirementBaselineService(db))
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
     except RevisionEligibilityError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
     except BaselineAuthorizationError as exc:

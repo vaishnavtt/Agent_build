@@ -6,6 +6,8 @@ from app.core.config import settings
 from app.core.logging import configure_logging
 from app.database.session import engine, init_db
 from app.api.v1.router import api_v1_router, create_api_router
+from app.services.authorized_plan_reader import M1AuthorizedPlanReader
+from app.services.assertion_result_store import M1AssertionResultStore
 
 
 @asynccontextmanager
@@ -13,6 +15,9 @@ async def lifespan(app: FastAPI):
     """Lifecycle events: configure redacted logging and run fail-closed database migrations."""
     configure_logging(settings.LOG_LEVEL)
     init_db(engine)
+    import app.database.session as _session_module
+    app.state.authorized_plan_reader = M1AuthorizedPlanReader(session_factory=_session_module.SessionLocal)
+    app.state.assertion_result_store = M1AssertionResultStore(session_factory=_session_module.SessionLocal)
     yield
 
 

@@ -12,6 +12,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Index,
+    text,
     UniqueConstraint,
     CheckConstraint,
 )
@@ -60,6 +61,17 @@ class WorkflowModel(Base):
 
     __tablename__ = "workflows"
 
+    __table_args__ = (
+        Index(
+            "uq_workflows_owner_create_idempotency",
+            "owner_id",
+            "create_idempotency_key",
+            unique=True,
+            sqlite_where=text("create_idempotency_key IS NOT NULL"),
+            postgresql_where=text("create_idempotency_key IS NOT NULL"),
+        ),
+    )
+
     id = Column(String(36), primary_key=True, default=generate_uuid, index=True)
     name = Column(String(120), nullable=False, index=True)
     description = Column(Text, nullable=True)
@@ -69,6 +81,10 @@ class WorkflowModel(Base):
 
     # Ownership & Security
     owner_id = Column(String(100), default="default-owner", nullable=False, index=True)
+
+    # Durable Create idempotency
+    create_idempotency_key = Column(String(255), nullable=True, index=True)
+    create_request_digest = Column(String(64), nullable=True)
 
     # Revisions tracking
     active_revision_id = Column(String(36), nullable=True, index=True)
