@@ -7,7 +7,7 @@ import pytest
 from app.schemas.testing import TestCaseSchema as WorkflowTestCase, TypedOutputAssertion
 from app.services.member4_execution_adapter import _input_digest
 from app.services.repair.receipt_verification import ImmutableTestDefinition
-from app.services.repair.recovery_contracts import BaselineTest, RecoveryScope
+from app.services.repair.recovery_contracts import BaselineTest, RecoveryScope, VerificationBaseline
 from app.services.testing.definition_digest import compute_test_definition_digest
 from app.services.testing.registered_case_registry import RegisteredTestCaseLookup
 
@@ -21,11 +21,12 @@ def registered_case():
     )
     reference = BaselineTest(test_id='case-1', definition_revision_id='definition-revision-17')
     definition = ImmutableTestDefinition(reference, compute_test_definition_digest(case), case)
-    baseline = SimpleNamespace(subject_id='owner', requirements_reference=('baseline-1', 'a' * 64),
-                               definitions=(definition,))
-    source = SimpleNamespace(get_baseline=lambda principal, scope: baseline)
     principal = SimpleNamespace(principal_id='owner', is_authenticated=True)
     scope = RecoveryScope(workflow_id='workflow', workflow_revision_id='revision', execution_run_id='run')
+    coverage = VerificationBaseline(**scope.model_dump(), failed_tests=(reference,), regression_tests=())
+    baseline = SimpleNamespace(subject_id='owner', baseline=coverage,
+                               requirements_reference=('baseline-1', 'a' * 64), definitions=(definition,))
+    source = SimpleNamespace(get_baseline=lambda principal, scope: baseline)
     kwargs = dict(baseline_id='baseline-1', baseline_digest='a' * 64,
                   case_id='case-1', definition_digest=definition.digest)
     return SimpleNamespace(case=case, reference=reference, definition=definition, baseline=baseline,
@@ -66,6 +67,7 @@ def test_revision_identity_is_not_part_of_canonical_definition_digest(registered
     original_digest = compute_test_definition_digest(f.case)
     other_reference = BaselineTest(test_id=f.reference.test_id, definition_revision_id='another-authoritative-revision')
     f.baseline.definitions = (replace(f.definition, reference=other_reference),)
+    f.baseline.baseline = f.baseline.baseline.model_copy(update={'failed_tests': (other_reference,)})
     context = RegisteredTestCaseLookup(f.source).resolve_registered_case(f.principal, f.scope, **f.kwargs)
     assert context is not None and context.definition_revision_id == other_reference.definition_revision_id
     assert context.definition_digest == original_digest == compute_test_definition_digest(f.case)
@@ -108,10 +110,31 @@ def test_existing_reliability_scenario_consumer_accepts_extended_context(registe
     from app.services.reliability.orchestration import ReliabilityOrchestrator
 
     f = registered_case
-    f.baseline.baseline = SimpleNamespace(workflow_id=f.scope.workflow_id, workflow_revision_id=f.scope.workflow_revision_id)
     scenarios = ReliabilityOrchestrator(f.source).scenarios(f.principal, f.scope)
     assert scenarios is not None and len(scenarios) == 1
     assert scenarios[0].case_id == f.case.test_case_id
     assert scenarios[0].definition_digest == f.definition.digest
     assert scenarios[0].typed_assertions == tuple(f.case.typed_assertions)
     assert scenarios[0].status == 'NOT_RUN'
+
+
+def test_nested_inputs_and_assertion_models_are_isolated(registered_case):
+    f = registered_case
+    f.case.sample_input['nested'] = {'items': ['original']}
+    definition = replace(f.definition, digest=compute_test_definition_digest(f.case))
+    f.baseline.definitions = (definition,)
+    kwargs = {**f.kwargs, 'definition_digest': definition.digest}
+    context = RegisteredTestCaseLookup(f.source).resolve_registered_case(f.principal, f.scope, **kwargs)
+    assert context is not None
+    context.input_payload['nested']['items'].append('changed')
+    context.typed_assertions[0].required_fields.append('changed')
+    assert f.case.sample_input['nested']['items'] == ['original']
+    assert 'changed' not in f.case.typed_assertions[0].required_fields
+
+
+def test_direct_lookup_rejects_wrong_scope_and_missing_case_coverage(registered_case):
+    f = registered_case
+    lookup = RegisteredTestCaseLookup(f.source)
+    assert lookup.resolve_registered_case(f.principal, f.scope.model_copy(update={'execution_run_id': 'other'}), **f.kwargs) is None
+    f.baseline.baseline = f.baseline.baseline.model_copy(update={'failed_tests': ()})
+    assert lookup.resolve_registered_case(f.principal, f.scope, **f.kwargs) is None

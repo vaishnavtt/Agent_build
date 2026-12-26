@@ -3,12 +3,28 @@
 This is a provider-backed boundary: callers supply no definition payload; the
 registered immutable baseline is the sole source of inputs and assertions.
 """
+from copy import deepcopy
 from dataclasses import dataclass
 
+from pydantic import TypeAdapter, ValidationError
+
+from app.schemas.repair import Identifier
 from app.services.member4_execution_adapter import HostPrincipal, Member4AuthorizedExecutionAdapter, _input_digest
 from app.services.repair.receipt_verification import VerificationEvidenceSource
 from app.services.repair.recovery_contracts import BaselineTest, RecoveryScope
 from app.services.testing.definition_digest import compute_test_definition_digest
+
+_IDENTIFIER = TypeAdapter(Identifier)
+
+
+def _valid_identifier(value: object) -> bool:
+    """Use the shared identifier contract without normalizing supplied identity."""
+    if not isinstance(value, str):
+        return False
+    try:
+        return _IDENTIFIER.validate_python(value, strict=True) == value
+    except ValidationError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -54,11 +70,21 @@ class RegisteredTestCaseLookup:
         M4 recomputes ``input_digest`` from the returned defensive input copy
         before execution; no caller-provided input metadata is trusted here.
         """
-        if (not Member4AuthorizedExecutionAdapter._valid_digest(baseline_digest)
+        subject = getattr(principal, "principal_id", None)
+        if (getattr(principal, "is_authenticated", False) is not True
+                or not isinstance(subject, str) or not subject or subject != subject.strip()
+                or not Member4AuthorizedExecutionAdapter._valid_digest(baseline_digest)
                 or not Member4AuthorizedExecutionAdapter._valid_digest(definition_digest)):
             return None
         registered = self._source.get_baseline(principal, scope)
         if registered is None or registered.subject_id != principal.principal_id:
+            return None
+        baseline = getattr(registered, "baseline", None)
+        if (baseline is None
+                or (getattr(baseline, "workflow_id", None),
+                    getattr(baseline, "workflow_revision_id", None),
+                    getattr(baseline, "execution_run_id", None))
+                != (scope.workflow_id, scope.workflow_revision_id, scope.execution_run_id)):
             return None
         reference = registered.requirements_reference
         if (not isinstance(reference, tuple) or len(reference) != 2
@@ -75,9 +101,21 @@ class RegisteredTestCaseLookup:
             if not isinstance(definition_reference, BaselineTest):
                 return None
             revision_id = getattr(definition_reference, "definition_revision_id", None)
-            if (getattr(definition_reference, "test_id", None) != case.test_case_id
-                    or not isinstance(revision_id, str) or not revision_id
-                    or revision_id != revision_id.strip() or len(revision_id) > 128):
+            if (not _valid_identifier(getattr(definition_reference, "test_id", None))
+                    or definition_reference.test_id != case.test_case_id
+                    or not _valid_identifier(revision_id)):
+                return None
+            failed = getattr(baseline, "failed_tests", ())
+            regression = getattr(baseline, "regression_tests", ())
+            if not isinstance(failed, tuple) or not isinstance(regression, tuple):
+                return None
+            coverage = failed + regression
+            if (any(not isinstance(item, BaselineTest)
+                    or not _valid_identifier(getattr(item, "test_id", None))
+                    or not _valid_identifier(getattr(item, "definition_revision_id", None))
+                    for item in coverage)
+                    or len({item.test_id for item in coverage}) != len(coverage)
+                    or definition_reference not in coverage):
                 return None
             actual_definition = compute_test_definition_digest(case)
             actual_input = _input_digest(case.sample_input)
@@ -89,6 +127,6 @@ class RegisteredTestCaseLookup:
                 workflow_revision_id=scope.workflow_revision_id,
                 baseline_id=baseline_id, baseline_digest=baseline_digest,
                 definition_revision_id=revision_id, definition_digest=actual_definition, input_digest=actual_input,
-                input_payload=dict(case.sample_input), typed_assertions=tuple(case.typed_assertions),
+                input_payload=deepcopy(case.sample_input), typed_assertions=deepcopy(tuple(case.typed_assertions)),
             )
         return None

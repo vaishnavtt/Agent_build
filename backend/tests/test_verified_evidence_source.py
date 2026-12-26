@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.services.reliability.verified_evidence_source import VerifiedEvidenceSource
+from app.services.repair.recovery_contracts import BaselineTest
 from app.services.testing.registered_case_registry import RegisteredTestCaseLookup
 from tests.test_receipt_verification import setup
 
@@ -63,3 +64,28 @@ def test_provider_error_fails_closed(setup):
     source = VerifiedEvidenceSource(Broken())
     assert source.get_baseline(setup.principal, setup.scope) is None
     assert source.get_candidate_run(setup.principal, setup.scope, "candidate") is None
+
+
+@pytest.mark.parametrize("revision", [None, "", " padded ", "x" * 129, 7])
+def test_malformed_reference_cannot_match_itself_in_coverage(setup, revision):
+    registered = setup.readers.baseline
+    definition = registered.definitions[0]
+    reference = BaselineTest.model_construct(test_id=definition.reference.test_id, definition_revision_id=revision)
+    setup.readers.baseline = replace(
+        registered,
+        baseline=registered.baseline.model_copy(update={"failed_tests": (reference,)}),
+        definitions=(replace(definition, reference=reference), *registered.definitions[1:]),
+    )
+    assert VerifiedEvidenceSource(setup.readers).get_baseline(setup.principal, setup.scope) is None
+
+
+def test_identifier_contract_permits_non_ascii_and_internal_space(setup):
+    registered = setup.readers.baseline
+    definition = registered.definitions[0]
+    reference = BaselineTest(test_id=definition.reference.test_id, definition_revision_id="révision 17")
+    setup.readers.baseline = replace(
+        registered,
+        baseline=registered.baseline.model_copy(update={"failed_tests": (reference,)}),
+        definitions=(replace(definition, reference=reference), *registered.definitions[1:]),
+    )
+    assert VerifiedEvidenceSource(setup.readers).get_baseline(setup.principal, setup.scope) is not None

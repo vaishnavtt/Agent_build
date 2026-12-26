@@ -15,6 +15,7 @@ from app.services.repair.receipt_verification import (
 )
 from app.services.repair.recovery_contracts import BaselineTest, VerificationBaseline
 from app.services.testing.definition_digest import compute_test_definition_digest
+from app.services.testing.registered_case_registry import _valid_identifier
 
 
 class VerifiedEvidenceSource:
@@ -54,7 +55,12 @@ class VerifiedEvidenceSource:
                 return None
             refs = (*baseline.failed_tests, *baseline.regression_tests)
             # Case IDs must be unique even across different definition revisions.
-            if (not baseline.failed_tests or len({ref.test_id for ref in refs}) != len(refs)
+            if (not baseline.failed_tests
+                    or any(not isinstance(ref, BaselineTest)
+                           or not _valid_identifier(getattr(ref, "test_id", None))
+                           or not _valid_identifier(getattr(ref, "definition_revision_id", None))
+                           for ref in refs)
+                    or len({ref.test_id for ref in refs}) != len(refs)
                     or len(record.definitions) != len(refs)):
                 return None
             expected = {(ref.test_id, ref.definition_revision_id) for ref in refs}
@@ -63,6 +69,9 @@ class VerifiedEvidenceSource:
                 if not isinstance(definition, ImmutableTestDefinition) or not isinstance(definition.reference, BaselineTest):
                     return None
                 ref = definition.reference
+                if (not _valid_identifier(getattr(ref, "test_id", None))
+                        or not _valid_identifier(getattr(ref, "definition_revision_id", None))):
+                    return None
                 key = (ref.test_id, ref.definition_revision_id)
                 if (key in actual or ref.test_id != definition.case.test_case_id
                         or not Member4AuthorizedExecutionAdapter._valid_digest(definition.digest)
