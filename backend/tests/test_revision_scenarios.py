@@ -1,6 +1,8 @@
 """Ordinary read-only scenario export with controlled revision-scoped readers."""
 
 from dataclasses import replace
+import hashlib
+import json
 
 import pytest
 
@@ -51,6 +53,14 @@ def test_route_exports_revision_scoped_not_run_definitions(client, setup, monkey
     assert {case['definition_revision_id'] for case in cases} == {
         definition.reference.definition_revision_id for definition in definitions.value}
     assert all(case['status'] == 'NOT_RUN' for case in cases)
+    authoritative_inputs = {definition.reference.test_id: definition.case.sample_input
+                            for definition in definitions.value}
+    for case in cases:
+        authoritative_input = authoritative_inputs[case['case_id']]
+        canonical = json.dumps(authoritative_input, sort_keys=True, separators=(',', ':'),
+                               ensure_ascii=False, allow_nan=False).encode('utf-8')
+        assert case['sample_input'] == authoritative_input
+        assert case['input_digest'] == hashlib.sha256(canonical).hexdigest()
     assert baselines.calls == [(workflow['id'], workflow['active_revision_id'])]
     assert definitions.calls == [(workflow['id'], workflow['active_revision_id'], *pair)]
 
