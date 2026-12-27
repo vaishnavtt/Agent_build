@@ -94,6 +94,7 @@ function Probe({ authorize = true }: { authorize?: boolean }) {
       <output data-testid="probe-state">
         {JSON.stringify({
           lifecycle: workflow.reliabilityLab?.lifecycle ?? null,
+          generatedScenarios: workflow.reliabilityLab?.generatedScenarios ?? null,
           score: workflow.reliabilityLab?.score ?? null,
           snapshotKey: workflow.reliabilityLab?.snapshotKey ?? null,
           blocked: workflow.reliabilityLab?.blockedScenarios ?? null,
@@ -554,9 +555,24 @@ it('consumes the actual authorized backend route serialization without inventing
 }, 60000);
 
 
-it.each(['status', 'identity', 'validation', 'baseline', 'count', 'groups', 'definition_digest', 'input_digest', 'baseline_digest'])(
+it('accepts an empty registered-scenario response', async () => {
+  const data = {kind: 'registered_scenarios', workflow_id: 'workflow-a', workflow_revision_id: 'revision-a',
+    baseline_id: 'baseline', baseline_digest: 'c'.repeat(64), validation_evidence: null,
+    total_scenarios: 0, scenarios_by_category: {normal: [], robustness: [], edge: []}};
+  installMember5Fetch({});
+  const fallback = globalThis.fetch;
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+    String(input).includes('/reliability/scenarios') ? Promise.resolve(jsonResponse(data)) : fallback(input, init)));
+  renderHarness();
+  fireEvent.click(screen.getByText('probe-generate'));
+  await waitFor(() => expect(state().lifecycle).toBe('NOT_RUN'));
+  expect(state().generatedScenarios).toBe(0);
+  expect(state().score).toBeNull();
+});
+
+it.each(['status', 'identity', 'validation', 'baseline', 'count', 'groups', 'definition_revision_id', 'definition_digest', 'input_digest', 'baseline_digest'])(
   'rejects malformed registered scenario response: %s', async (defect) => {
-    const item = {scenario_id: 'case-a', case_id: 'case-a', definition_digest: 'a'.repeat(64), input_digest: 'b'.repeat(64), sample_input: {}, typed_assertions: [], status: 'NOT_RUN'};
+    const item = {scenario_id: 'case-a', case_id: 'case-a', definition_revision_id: 'definition-revision-a', definition_digest: 'a'.repeat(64), input_digest: 'b'.repeat(64), sample_input: {}, typed_assertions: [], status: 'NOT_RUN'};
     const data: any = {kind: 'registered_scenarios', workflow_id: 'workflow-a', workflow_revision_id: 'revision-a', baseline_id: 'baseline', baseline_digest: 'c'.repeat(64), validation_evidence: null, total_scenarios: 1, scenarios_by_category: {normal: [item], robustness: [], edge: []}};
     if (defect === 'status') item.status = 'PASSED';
     if (defect === 'identity') item.case_id = 'other';
@@ -564,6 +580,7 @@ it.each(['status', 'identity', 'validation', 'baseline', 'count', 'groups', 'def
     if (defect === 'baseline') data.baseline_id = '';
     if (defect === 'count') data.total_scenarios = '1';
     if (defect === 'groups') delete data.scenarios_by_category.edge;
+    if (defect === 'definition_revision_id') item.definition_revision_id = '';
     if (defect === 'definition_digest') item.definition_digest = 'G'.repeat(64);
     if (defect === 'input_digest') item.input_digest = '0'.repeat(63);
     if (defect === 'baseline_digest') data.baseline_digest = '0'.repeat(64) + '\n';

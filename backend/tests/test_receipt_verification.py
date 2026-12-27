@@ -539,8 +539,17 @@ def test_export_registered_scenarios_for_frontend(setup, client, monkeypatch):
     setup.readers.baseline = replace(setup.readers.baseline, subject_id=make_test_principal().principal_id,
         baseline=setup.readers.baseline.baseline.model_copy(update={'workflow_id': workflow['id'],
             'workflow_revision_id': workflow['active_revision_id']}))
-    monkeypatch.setattr(app.state, 'reliability_orchestrator',
-                        ReliabilityOrchestrator(setup.readers), raising=False)
+    from app.services.reliability.revision_scenarios import RevisionDefinitionInventory, RevisionScenarioService
+    class Baselines:
+        def read_revision_baseline(self, principal, *, workflow_id, workflow_revision_id):
+            return setup.readers.baseline.requirements_reference
+    class Definitions:
+        def read_registered_definitions(self, principal, *, workflow_id, workflow_revision_id,
+                                        baseline_id, baseline_digest):
+            return RevisionDefinitionInventory(principal.principal_id, workflow_id, workflow_revision_id,
+                                               baseline_id, baseline_digest, setup.readers.baseline.definitions, True)
+    monkeypatch.setattr(app.state, 'revision_scenario_service',
+                        RevisionScenarioService(Baselines(), Definitions()), raising=False)
     response = client.post(f"/api/v1/workflows/{workflow['id']}/reliability/scenarios",
         json={'workflow_revision_id': workflow['active_revision_id']})
     assert response.status_code == 200

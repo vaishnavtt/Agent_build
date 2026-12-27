@@ -28,13 +28,13 @@ def _valid_identifier(value: object) -> bool:
         return False
 
 
-def _valid_inventory(baseline: object, definitions: object) -> bool:
-    """Validate complete recovery coverage against existing immutable models."""
+def _valid_inventory(baseline: object, definitions: object, *, require_failed: bool = True) -> bool:
+    """Validate complete coverage; recovery also requires a failed case."""
     if not isinstance(baseline, VerificationBaseline) or type(definitions) is not tuple:
         return False
     failed = getattr(baseline, "failed_tests", None)
     regression = getattr(baseline, "regression_tests", None)
-    if type(failed) is not tuple or type(regression) is not tuple or not failed:
+    if type(failed) is not tuple or type(regression) is not tuple or (require_failed and not failed):
         return False
     refs = failed + regression
     if any(not isinstance(ref, BaselineTest)
@@ -139,7 +139,7 @@ class RegisteredTestCaseLookup:
                 or reference != (baseline_id, baseline_digest)):
             return None
         definitions = getattr(registered, "definitions", None)
-        if not _valid_inventory(baseline, definitions):
+        if not _valid_inventory(baseline, definitions, require_failed=False):
             return None
         matches = [definition for definition in definitions
                    if definition.case.test_case_id == case_id]

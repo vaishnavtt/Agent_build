@@ -24,6 +24,17 @@ def test_valid_complete_inventory_supports_direct_and_wrapped_lookup(setup):
     assert _resolve(setup, VerifiedEvidenceSource(setup.readers)) is not None
 
 
+def test_regression_only_inventory_supports_ordinary_lookup_but_not_recovery(setup):
+    original = setup.readers.baseline
+    references = tuple(definition.reference for definition in original.definitions)
+    baseline = original.baseline.model_copy(update={'failed_tests': (), 'regression_tests': references})
+    setup.readers.baseline = replace(original, baseline=baseline)
+    context = _resolve(setup, setup.readers)
+    assert context is not None
+    assert context.definition_revision_id == original.definitions[0].reference.definition_revision_id
+    assert VerifiedEvidenceSource(setup.readers).get_baseline(setup.principal, setup.scope) is None
+
+
 def test_unrelated_definition_digest_is_checked_for_direct_lookup(setup):
     baseline = setup.readers.baseline
     unrelated = replace(baseline.definitions[1], digest="0" * 64)
