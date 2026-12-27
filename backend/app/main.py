@@ -57,6 +57,30 @@ def _resolve_m1_authorized_plan_reader() -> Optional[AuthorizedPlanSource]:
         return None
 
 
+def _resolve_m1_authoritative_baseline_registrar() -> Optional[Any]:
+    """
+    Instantiate the M2-owned adapter that binds Alan's authoritative DB-backed
+    RequirementBaselineService to the Member 2 AuthoritativeBaselineRegistrar protocol.
+    Returns None cleanly when the required provider implementation is unavailable.
+    """
+    try:
+        from app.services.authorized_plan_registrar import M1AuthoritativeBaselineRegistrar
+    except Exception:
+        return None
+    try:
+        # Verify Alan's provider is actually published; fail closed when missing.
+        __import__(
+            "app.services.requirement_baseline_service",
+            fromlist=["RequirementBaselineService"],
+        )
+    except ImportError:
+        return None
+    try:
+        return M1AuthoritativeBaselineRegistrar()
+    except Exception:
+        return None
+
+
 def configure_authorized_plan_reader(
     app: FastAPI,
     *,
@@ -88,11 +112,33 @@ def configure_authorized_plan_reader(
     return reader
 
 
+def configure_authoritative_baseline_registrar(
+    app: FastAPI,
+    *,
+    authorized_baseline_registrar: Optional[Any] = None,
+) -> Optional[Any]:
+    """
+    Mount `app.state.authorized_baseline_registrar` using the first available real provider:
+    1. An explicit registrar passed by the caller (isolated test injection).
+    2. The M2 adapter backed by Alan's authoritative RequirementBaselineService.
+    Falls back to None so registration/generation fails closed when no real provider is available.
+    Never substitutes an in-memory or fake production store.
+    """
+    registrar = (
+        authorized_baseline_registrar
+        if authorized_baseline_registrar is not None
+        else _resolve_m1_authoritative_baseline_registrar()
+    )
+    app.state.authorized_baseline_registrar = registrar
+    return registrar
+
+
 def create_app(
     *,
     assembly_routes: bool = True,
     authorized_plan_reader: Optional[AuthorizedPlanSource] = None,
     authoritative_baseline_lookup: Optional[Callable[[Request, str, str], Optional[Any]]] = None,
+    authorized_baseline_registrar: Optional[Any] = None,
 ) -> FastAPI:
     app = FastAPI(
         title=settings.PROJECT_NAME,
@@ -116,6 +162,10 @@ def create_app(
         app,
         authorized_plan_reader=authorized_plan_reader,
         authoritative_baseline_lookup=authoritative_baseline_lookup,
+    )
+    configure_authoritative_baseline_registrar(
+        app,
+        authorized_baseline_registrar=authorized_baseline_registrar,
     )
 
     @app.get("/", include_in_schema=False)

@@ -119,6 +119,44 @@ class SqliteBackedAuthorizedPlanSource:
         return ExecutionPlanResponse.model_validate(json.loads(plan_json))
 
 
+class _SqliteTestRegistrar:
+    """Explicit test-only registrar over the SQLite harness (isolated injection, never automatic)."""
+
+    def __init__(self, source: SqliteBackedAuthorizedPlanSource, owner_id: str):
+        self._source = source
+        self._owner_id = owner_id
+
+    def register(self, envelope: dict) -> dict:
+        conn = sqlite3.connect(self._source.db_path)
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO auth_baselines (baseline_id, baseline_digest, owner_id, plan_json) VALUES (?, ?, ?, ?)",
+                (
+                    envelope["baseline_id"],
+                    envelope["baseline_digest"],
+                    self._owner_id,
+                    json.dumps(envelope["plan_snapshot"], sort_keys=True),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return {
+            "baseline_id": envelope["baseline_id"],
+            "baseline_digest": envelope["baseline_digest"],
+        }
+
+
+class _ReceiptOnlyTestRegistrar:
+    """Explicit test-only registrar for readback-hardening tests (no persistence claims)."""
+
+    def register(self, envelope: dict) -> dict:
+        return {
+            "baseline_id": envelope["baseline_id"],
+            "baseline_digest": envelope["baseline_digest"],
+        }
+
+
 def test_1_official_ready_echo_plan_ids_exclusions_and_v1_payload():
     plan = analyze_offline(ECHO_PROMPT)
     assert plan.schema_version == "1.1.0"
@@ -213,8 +251,11 @@ def test_4_authorized_plan_source_end_to_end_echo_repeat_restart_and_denial(tmp_
     assert envelope["baseline_digest"] == plan.baseline_digest
 
     # Boot 1: Authorized generation, repeat reads, and denials
-    app1 = create_app()
-    app1.state.authorized_plan_reader = reader_boot1
+    # Explicit test-provider injection is intentional here; automatic startup acceptance is separate.
+    app1 = create_app(
+        authorized_plan_reader=reader_boot1,
+        authorized_baseline_registrar=_SqliteTestRegistrar(reader_boot1, owner_id="alice"),
+    )
     with TestClient(app1) as client1:
         assert callable(getattr(client1.app.state.authorized_plan_reader, "read", None))
 
@@ -268,8 +309,10 @@ def test_4_authorized_plan_source_end_to_end_echo_repeat_restart_and_denial(tmp_
 
     # Boot 2 (simulated process restart using fresh FastAPI app and fresh reader over persisted SQLite DB)
     reader_boot2 = SqliteBackedAuthorizedPlanSource(db_file)
-    app2 = create_app()
-    app2.state.authorized_plan_reader = reader_boot2
+    app2 = create_app(
+        authorized_plan_reader=reader_boot2,
+        authorized_baseline_registrar=_SqliteTestRegistrar(reader_boot2, owner_id="alice"),
+    )
     with TestClient(app2) as client2:
         readback = reader_boot2.read(
             SimpleNamespace(state=SimpleNamespace(verified_principal=SimpleNamespace(subject="alice"))),
@@ -457,7 +500,8 @@ def test_9_authorized_plan_adapter_hardening_rejects_corrupt_and_nonready_snapsh
     b_digest = ready_plan.baseline_digest
 
     # 1. Valid ready plan succeeds and generates workflow (HTTP 201)
-    app = create_app()
+    # Explicit test-provider injection is intentional for adapter hardening; no automatic startup claims.
+    app = create_app(authorized_baseline_registrar=_ReceiptOnlyTestRegistrar())
     app.state.authorized_plan_reader = Member1AuthorizedPlanAdapter(lookup_fn=lambda req, bid, bdig: ready_json)
     with TestClient(app) as client:
         ok = client.post("/api/v1/workflows/generate", json=ready_json, headers={"Authorization": "Bearer " + _sign_jwt(supabase_auth_env["priv1"], sub="alice")})
