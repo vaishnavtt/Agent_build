@@ -9,10 +9,11 @@ from dataclasses import dataclass
 from pydantic import TypeAdapter, ValidationError
 
 from app.schemas.repair import Identifier
+from app.schemas.testing import TestCaseSchema, TypedOutputAssertion
 from app.services.member4_execution_adapter import HostPrincipal, Member4AuthorizedExecutionAdapter, _input_digest
-from app.services.repair.receipt_verification import VerificationEvidenceSource
-from app.services.repair.recovery_contracts import BaselineTest, RecoveryScope
-from app.services.testing.definition_digest import compute_test_definition_digest
+from app.services.repair.receipt_verification import ImmutableTestDefinition, VerificationEvidenceSource
+from app.services.repair.recovery_contracts import BaselineTest, RecoveryScope, VerificationBaseline
+from app.services.testing.definition_digest import DefinitionDigestError, compute_test_definition_digest
 
 _IDENTIFIER = TypeAdapter(Identifier)
 
@@ -25,6 +26,52 @@ def _valid_identifier(value: object) -> bool:
         return _IDENTIFIER.validate_python(value, strict=True) == value
     except ValidationError:
         return False
+
+
+def _valid_inventory(baseline: object, definitions: object) -> bool:
+    """Validate complete recovery coverage against existing immutable models."""
+    if not isinstance(baseline, VerificationBaseline) or type(definitions) is not tuple:
+        return False
+    failed = getattr(baseline, "failed_tests", None)
+    regression = getattr(baseline, "regression_tests", None)
+    if type(failed) is not tuple or type(regression) is not tuple or not failed:
+        return False
+    refs = failed + regression
+    if any(not isinstance(ref, BaselineTest)
+           or not _valid_identifier(getattr(ref, "test_id", None))
+           or not _valid_identifier(getattr(ref, "definition_revision_id", None)) for ref in refs):
+        return False
+    if len({ref.test_id for ref in refs}) != len(refs) or len(definitions) != len(refs):
+        return False
+    expected = {(ref.test_id, ref.definition_revision_id) for ref in refs}
+    actual = set()
+    for definition in definitions:
+        if not isinstance(definition, ImmutableTestDefinition):
+            return False
+        ref, case = definition.reference, definition.case
+        if (not isinstance(ref, BaselineTest)
+                or not _valid_identifier(getattr(ref, "test_id", None))
+                or not _valid_identifier(getattr(ref, "definition_revision_id", None))
+                or not isinstance(case, TestCaseSchema)
+                or any(not hasattr(case, field) for field in TestCaseSchema.model_fields)
+                or not isinstance(case.sample_input, dict)
+                or not isinstance(case.typed_assertions, list)
+                or any(not isinstance(assertion, TypedOutputAssertion)
+                       for assertion in case.typed_assertions)
+                or case.test_case_id != ref.test_id
+                or not Member4AuthorizedExecutionAdapter._valid_digest(definition.digest)):
+            return False
+        key = (ref.test_id, ref.definition_revision_id)
+        if key in actual:
+            return False
+        try:
+            digest = compute_test_definition_digest(case)
+        except (DefinitionDigestError, TypeError, ValueError):
+            return False
+        if digest != definition.digest:
+            return False
+        actual.add(key)
+    return actual == expected
 
 
 @dataclass(frozen=True)
@@ -77,7 +124,7 @@ class RegisteredTestCaseLookup:
                 or not Member4AuthorizedExecutionAdapter._valid_digest(definition_digest)):
             return None
         registered = self._source.get_baseline(principal, scope)
-        if registered is None or registered.subject_id != principal.principal_id:
+        if getattr(registered, "subject_id", None) != subject:
             return None
         baseline = getattr(registered, "baseline", None)
         if (baseline is None
@@ -86,12 +133,15 @@ class RegisteredTestCaseLookup:
                     getattr(baseline, "execution_run_id", None))
                 != (scope.workflow_id, scope.workflow_revision_id, scope.execution_run_id)):
             return None
-        reference = registered.requirements_reference
+        reference = getattr(registered, "requirements_reference", None)
         if (not isinstance(reference, tuple) or len(reference) != 2
                 or not Member4AuthorizedExecutionAdapter._valid_digest(reference[1])
                 or reference != (baseline_id, baseline_digest)):
             return None
-        matches = [definition for definition in registered.definitions
+        definitions = getattr(registered, "definitions", None)
+        if not _valid_inventory(baseline, definitions):
+            return None
+        matches = [definition for definition in definitions
                    if definition.case.test_case_id == case_id]
         if len(matches) != 1:
             return None
@@ -105,19 +155,8 @@ class RegisteredTestCaseLookup:
                     or definition_reference.test_id != case.test_case_id
                     or not _valid_identifier(revision_id)):
                 return None
-            failed = getattr(baseline, "failed_tests", ())
-            regression = getattr(baseline, "regression_tests", ())
-            if not isinstance(failed, tuple) or not isinstance(regression, tuple):
-                return None
-            coverage = failed + regression
-            if (any(not isinstance(item, BaselineTest)
-                    or not _valid_identifier(getattr(item, "test_id", None))
-                    or not _valid_identifier(getattr(item, "definition_revision_id", None))
-                    for item in coverage)
-                    or len({item.test_id for item in coverage}) != len(coverage)
-                    or definition_reference not in coverage):
-                return None
-            actual_definition = compute_test_definition_digest(case)
+            # The complete inventory check already recomputed this canonical digest.
+            actual_definition = definition.digest
             actual_input = _input_digest(case.sample_input)
             if (not Member4AuthorizedExecutionAdapter._valid_digest(definition.digest)
                     or definition.digest != actual_definition or definition_digest != actual_definition):
