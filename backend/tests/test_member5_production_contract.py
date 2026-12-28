@@ -54,8 +54,7 @@ def _context(setup):
 def test_production_assertion_requires_exact_committed_readback(setup, defect):
     context = _context(setup)
     original = setup.readers.receipts["original-run"]
-    receipt = SimpleNamespace(**vars(original), metrics=original.metrics,
-        definition_revision_id=setup.failed.reference.definition_revision_id)
+    receipt = SimpleNamespace(**{**vars(original), "definition_revision_id": setup.failed.reference.definition_revision_id})
     if defect == "wrong_receipt_revision": receipt.definition_revision_id = "other"
     if defect == "wrong_receipt_case": receipt.case_id = "other"
     if defect == "untrusted": receipt.is_trusted = False
@@ -106,8 +105,7 @@ def test_candidate_coverage_requires_complete_bound_durable_evidence(setup, defe
         association = setup.cases[ref]
         for run_id in (association.run.original_scope.execution_run_id, association.run.execution.run_id):
             old = setup.readers.receipts[run_id]
-            setup.readers.receipts[run_id] = SimpleNamespace(**vars(old), metrics=old.metrics,
-                definition_revision_id=ref.definition_revision_id)
+            setup.readers.receipts[run_id] = SimpleNamespace(**{**vars(old), "definition_revision_id": ref.definition_revision_id})
     contexts = {}
     for definition in definitions:
         baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
@@ -165,8 +163,7 @@ def test_original_context_preflight_rejects_all_before_side_effects(setup, defec
         ref = definition.reference
         for rid in (setup.cases[ref].run.original_scope.execution_run_id, setup.cases[ref].run.execution.run_id):
             receipt = setup.readers.receipts[rid]
-            setup.readers.receipts[rid] = SimpleNamespace(**vars(receipt), metrics=receipt.metrics,
-                definition_revision_id=ref.definition_revision_id)
+            setup.readers.receipts[rid] = SimpleNamespace(**{**vars(receipt), "definition_revision_id": ref.definition_revision_id})
         baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
         original = RegisteredTestCaseLookup(setup.readers).resolve_registered_case(setup.principal, setup.scope,
             baseline_id=baseline_id, baseline_digest=baseline_digest, case_id=ref.test_id,
@@ -208,8 +205,7 @@ def test_candidate_uses_one_isolated_verified_receipt(setup, change):
         ref = definition.reference
         for rid in (setup.cases[ref].run.original_scope.execution_run_id, setup.cases[ref].run.execution.run_id):
             receipt = setup.readers.receipts[rid]
-            setup.readers.receipts[rid] = SimpleNamespace(**vars(receipt), metrics=receipt.metrics,
-                definition_revision_id=ref.definition_revision_id)
+            setup.readers.receipts[rid] = SimpleNamespace(**{**vars(receipt), "definition_revision_id": ref.definition_revision_id})
         baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
         original = RegisteredTestCaseLookup(setup.readers).resolve_registered_case(setup.principal, setup.scope,
             baseline_id=baseline_id, baseline_digest=baseline_digest, case_id=ref.test_id,
@@ -278,8 +274,7 @@ def test_protected_evidence_pipeline(setup, defect):
             old = setup.readers.receipts[rid]
             output = deepcopy(old.output_result)
             output["nested"] = {"list": [1, {"value": "original"}]}
-            setup.readers.receipts[rid] = SimpleNamespace(**{**vars(old), "output_result": output}, metrics=old.metrics,
-                definition_revision_id=ref.definition_revision_id)
+            setup.readers.receipts[rid] = SimpleNamespace(**{**vars(old), "output_result": output, "definition_revision_id": ref.definition_revision_id})
         baseline_id, baseline_digest = setup.readers.baseline.requirements_reference
         original = RegisteredTestCaseLookup(setup.readers).resolve_registered_case(setup.principal, setup.scope,
             baseline_id=baseline_id, baseline_digest=baseline_digest, case_id=ref.test_id,
