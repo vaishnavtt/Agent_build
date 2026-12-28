@@ -1209,6 +1209,12 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       showToast('Open Saved Workflow', 'Enter a saved workflow ID.', 'warning');
       return;
     }
+    const view = workflowView.current;
+    const signature = canvas.current;
+    const session = getApiSessionRevision();
+    if (savedGraph.current && savedGraph.current.signature !== signature &&
+        !window.confirm('Open the saved workflow and discard your unsaved edits?')) return;
+
     savedOpen.current?.abort();
     savedWrite.current?.abort();
     savedWrite.current = null;
@@ -1216,7 +1222,9 @@ export const WorkflowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     savedOpen.current = request;
     try {
       const opened = await openSavedRevision(workflowId.trim(), request.signal);
-      if (savedOpen.current !== request || request.signal.aborted) return;
+      if (savedOpen.current !== request || request.signal.aborted ||
+          workflowView.current !== view || canvas.current !== signature ||
+          getApiSessionRevision() !== session) return;
       const { snapshot, revision } = opened;
       const pending = pendingCreate.current;
       if (pending?.session === getApiSessionRevision() && pending.attempt.identity?.workflowId === revision.workflow_id) {
